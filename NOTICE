@@ -1,0 +1,58 @@
+CaDt-Perch（栖木）
+Copyright 2026 CandySweet
+https://gitee.com/candysweet-cdt/CaDt-Perch
+
+This product includes software developed by third parties. The notices
+below are provided in accordance with their respective licenses.
+
+----------------------------------------------------------------------
+serde / serde_json / serde_derive / serde_core
+Copyright (c) 2014 The Rust Project Developers
+https://github.com/serde-rs/serde
+Licensed under the MIT License or the Apache License, Version 2.0.
+
+----------------------------------------------------------------------
+windows-sys / windows-link
+Copyright (c) Microsoft Corporation
+https://github.com/microsoft/windows-rs
+Licensed under the MIT License or the Apache License, Version 2.0.
+
+----------------------------------------------------------------------
+itoa
+Copyright (c) 2016 Itoa Developers
+https://github.com/dtolnay/itoa
+Licensed under the MIT License or the Apache License, Version 2.0.
+
+----------------------------------------------------------------------
+memchr
+Copyright (c) 2015 Andrew Gallant
+https://github.com/BurntSushi/memchr
+Licensed under the MIT License or the Unlicense.
+
+----------------------------------------------------------------------
+proc-macro2 / quote / syn
+Copyright (c) 2014-2026 David Tolnay and contributors
+https://github.com/dtolnay/proc-macro2
+https://github.com/dtolnay/quote
+https://github.com/dtolnay/syn
+Licensed under the MIT License or the Apache License, Version 2.0.
+
+----------------------------------------------------------------------
+unicode-ident
+Copyright (c) 2014-2026 David Tolnay and contributors
+https://github.com/dtolnay/unicode-ident
+Licensed under the MIT License, the Apache License, Version 2.0, or the
+Unicode License v3.
+
+----------------------------------------------------------------------
+zmij
+Copyright (c) 2026 David Tolnay
+https://github.com/dtolnay/zmij
+Licensed under the MIT License.
+
+The full dependency list with exact versions is in Cargo.lock.
+
+----------------------------------------------------------------------
+Microsoft YaHei UI
+The application requests the system font "Microsoft YaHei UI" at run time.
+No font file is bundled or redistributed with this project.
