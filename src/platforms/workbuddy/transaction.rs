@@ -1,0 +1,417 @@
+//! Auth/marker form one recoverable write. Never close the vendor client or touch its device ID.
+use super::{
+    identity::identify,
+    paths::{Locations, auth_file_name, marker_for},
+};
+use crate::core::{model::Edition, platform::PlatformError, secret};
+use serde::Serialize;
+use std::{
+    fs,
+    io::{self, Read},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf, Prefix},
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+
+pub(super) const AUTH_MAX: u64 = 4 * 1024 * 1024;
+const MARKER_MAX: u64 = 64 * 1024;
+pub(super) const RECOVERY_FILE: &str = "login-recovery-v2.dpapi";
+const LOCK_FILE: &str = "perch-login-v2.lock";
+
+pub(super) fn message(text: &str) -> PlatformError {
+    PlatformError::Message(text.into())
+}
+fn changed() -> PlatformError {
+    message("客户端登录文件或迁移位置在操作期间改变，未覆盖新状态。请关闭客户端后刷新。")
+}
+fn pending() -> PlatformError {
+    message(
+        "登录文件操作未能确认收尾，栖木保留了加密恢复记录。请关闭客户端并联系支持；不要再次切换或删除记录。",
+    )
+}
+
+/// Never follow a link, junction, mapped drive or alternate data stream into a directory.
+pub(super) fn checked_entry(path: &Path) -> Result<bool, PlatformError> {
+    let bad = || message("无法核实操作目标是本机普通文件，已停止。");
+    let mut iter = path.components();
+    let Some(Component::Prefix(prefix)) = iter.next() else {
+        return Err(bad());
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return Err(bad());
+    };
+    if iter.next() != Some(Component::RootDir) {
+        return Err(bad());
+    }
+    let root = [u16::from(drive), 58, 92, 0];
+    // SAFETY: fixed, NUL-terminated drive root. 3 is DRIVE_FIXED.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+        return Err(bad());
+    }
+    let mut cursor = PathBuf::from(prefix.as_os_str());
+    cursor.push(r"\");
+    let mut parts = iter.peekable();
+    let mut missing = false;
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(bad());
+        };
+        let name_text = name.to_string_lossy();
+        let stem = name_text
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|index| {
+                matches!(
+                    index,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        });
+        if reserved
+            || name.encode_wide().any(|v| [0, 58].contains(&v))
+            || name_text.ends_with([' ', '.'])
+        {
+            return Err(bad());
+        }
+        cursor.push(name);
+        if missing {
+            continue;
+        }
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta)
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    && if parts.peek().is_some() {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    } => {}
+            Ok(_) => return Err(bad()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing = true,
+            Err(_) => return Err(bad()),
+        }
+    }
+    Ok(!missing)
+}
+
+pub(super) fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, PlatformError> {
+    if !checked_entry(path)? {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(limit + 1).read_to_end(&mut out))
+        .map_err(|_| PlatformError::System)?;
+    if out.len() as u64 > limit {
+        return Err(message("本机登录状态文件过大；未写入。"));
+    }
+    Ok(Some(out))
+}
+
+pub(super) fn remove_owned(path: &Path) -> Result<(), PlatformError> {
+    if checked_entry(path)? {
+        fs::remove_file(path).map_err(|_| PlatformError::System)?;
+    }
+    Ok(())
+}
+
+/// Per-edition lock shared by all Perch processes. File existence is not the semaphore.
+pub(super) fn acquire(loc: &Locations) -> Result<fs::File, PlatformError> {
+    let lock = loc.state.join(LOCK_FILE);
+    checked_entry(&lock)?;
+    let dir = lock.parent().ok_or(PlatformError::System)?;
+    fs::create_dir_all(dir).map_err(|_| PlatformError::System)?;
+    checked_entry(&lock)?;
+    let handle = fs::OpenOptions::new()
+        .share_mode(0)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+        .map_err(|_| message("另一栖木实例正在操作，或无法锁定本机目录。请稍后重试。"))?;
+    if checked_entry(&loc.state.join(RECOVERY_FILE))? {
+        return Err(pending());
+    }
+    Ok(handle)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+enum Slot {
+    Legacy,
+    Current,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct Snapshot {
+    auth: Option<Vec<u8>>,
+    marker: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct Recovery<'a> {
+    version: u8,
+    edition: &'a str,
+    slot: Slot,
+    before: &'a Snapshot,
+    after: &'a Snapshot,
+}
+
+struct Files<'a> {
+    loc: &'a Locations,
+    edition: Edition,
+    slot: Slot,
+    auth: PathBuf,
+    marker: PathBuf,
+    established: bool,
+}
+
+impl<'a> Files<'a> {
+    fn locate(loc: &'a Locations, edition: Edition) -> Result<Self, PlatformError> {
+        let file = auth_file_name(edition);
+        let current = loc.data_dir(edition).join("auth").join(file);
+        let legacy = loc
+            .local
+            .join(r"CodeBuddyExtension\Data\Public\auth")
+            .join(file);
+        let current_auth = checked_entry(&current)?;
+        let current_marker = checked_entry(&marker_for(&current))?;
+        let migrated = checked_entry(&current.with_file_name(format!("{file}.migrated")))?;
+        let legacy_auth = checked_entry(&legacy)?;
+        let legacy_marker = checked_entry(&marker_for(&legacy))?;
+        if (current_auth || current_marker) && (legacy_auth || legacy_marker) && !migrated {
+            return Err(message(
+                "新旧目录同时包含登录状态，无法确认实际生效位置，未写入。",
+            ));
+        }
+        let (slot, auth) = if current_auth || current_marker || migrated {
+            (Slot::Current, current)
+        } else {
+            (Slot::Legacy, legacy)
+        };
+        let marker = marker_for(&auth);
+        Ok(Self {
+            loc,
+            edition,
+            slot,
+            auth,
+            marker,
+            established: current_auth || current_marker || migrated || legacy_auth || legacy_marker,
+        })
+    }
+
+    fn check_slot(&self) -> Result<(), PlatformError> {
+        let located = Self::locate(self.loc, self.edition)?;
+        if located.slot != self.slot || located.auth != self.auth {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, PlatformError> {
+        Ok(Snapshot {
+            auth: read(&self.auth, AUTH_MAX)?,
+            marker: read(&self.marker, MARKER_MAX)?,
+        })
+    }
+
+    /// Compare content immediately before replacing it, including on rollback.
+    fn replace(
+        &self,
+        path: &Path,
+        limit: u64,
+        expected: Option<&[u8]>,
+        wanted: Option<&[u8]>,
+    ) -> Result<(), PlatformError> {
+        self.check_slot()?;
+        if read(path, limit)?.as_deref() != expected {
+            return Err(changed());
+        }
+        if wanted == expected {
+            return Ok(());
+        }
+        match wanted {
+            Some(bytes) => secret::write_atomic(path, bytes)?,
+            None => remove_owned(path)?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum Operation<'a> {
+    Add,
+    Switch { key: &'a str, auth: &'a [u8] },
+}
+
+/// Caller holds the per-edition lock. Check down-state before snapshot, immediately before each
+/// write, and again before spawning. The official process can still race between OS calls;
+/// never restore over content it or another program has changed.
+pub(super) fn run(
+    loc: &Locations,
+    edition: Edition,
+    operation: Operation<'_>,
+    mut stopped: impl FnMut() -> Result<(), PlatformError>,
+    save_current: impl FnOnce(&[u8]) -> Result<(), PlatformError>,
+    launch: impl FnOnce() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    stopped()?;
+    let files = Files::locate(loc, edition)?;
+    let before = files.snapshot()?;
+    if !files.established {
+        return match operation {
+            Operation::Add => {
+                stopped()?;
+                files.check_slot()?;
+                if files.snapshot()? != before {
+                    return Err(changed());
+                }
+                launch()
+            }
+            Operation::Switch { .. } => Err(message(
+                "尚未确认此版本使用的登录文件位置，请先在客户端登录一次，退出后再试。",
+            )),
+        };
+    }
+    if before.marker.is_none()
+        && let Some(raw) = &before.auth
+    {
+        let identity = identify(raw, edition)
+            .map_err(|_| message("当前登录不完整，无法先保存；请在客户端核对登录或退出。"))?;
+        if let Operation::Switch { key, .. } = operation
+            && key == identity.key
+        {
+            // The saved snapshot must not overwrite current, newer credentials.
+            stopped()?;
+            files.check_slot()?;
+            if files.snapshot()? != before {
+                return Err(changed());
+            }
+            return launch();
+        }
+        save_current(raw)?;
+    }
+    let after = match operation {
+        Operation::Add => Snapshot {
+            auth: None,
+            marker: Some(
+                before
+                    .marker
+                    .clone()
+                    .unwrap_or_else(|| b"cadt-perch: awaiting manual login".to_vec()),
+            ),
+        },
+        Operation::Switch { auth, .. } => {
+            if auth.len() as u64 > AUTH_MAX {
+                return Err(message("要切换的快照过大，未写入。"));
+            }
+            Snapshot {
+                auth: Some(auth.to_vec()),
+                marker: None,
+            }
+        }
+    };
+    // Add pins the migration decision by writing its marker before deleting auth.
+    // Switch writes auth before removing the marker. Rollback uses the reverse order.
+    let marker_first = matches!(operation, Operation::Add);
+    let recovery = loc.state.join(RECOVERY_FILE);
+    let mut progress = [false, false];
+    stopped()?;
+    files.check_slot()?;
+    if files.snapshot()? != before {
+        return Err(changed());
+    }
+    if before == after {
+        return launch();
+    }
+    if checked_entry(&recovery)? {
+        return Err(pending());
+    }
+    let bytes = serde_json::to_vec(&Recovery {
+        version: 2,
+        edition: super::paths::state_tag(edition),
+        slot: files.slot,
+        before: &before,
+        after: &after,
+    })
+    .map_err(|_| PlatformError::System)?;
+    secret::write_atomic(&recovery, &secret::protect(&bytes)?)?;
+
+    let change = |marker: bool, a: &Snapshot, b: &Snapshot| {
+        if marker {
+            files.replace(
+                &files.marker,
+                MARKER_MAX,
+                a.marker.as_deref(),
+                b.marker.as_deref(),
+            )
+        } else {
+            files.replace(&files.auth, AUTH_MAX, a.auth.as_deref(), b.auth.as_deref())
+        }
+    };
+    let order = [marker_first, !marker_first];
+    let check_snapshot = |progress: [bool; 2]| -> Result<(), PlatformError> {
+        files.check_slot()?;
+        let actual = files.snapshot()?;
+        let auth_written = progress[usize::from(marker_first)];
+        let marker_written = progress[usize::from(!marker_first)];
+        if actual.auth.as_deref()
+            != if auth_written {
+                after.auth.as_deref()
+            } else {
+                before.auth.as_deref()
+            }
+            || actual.marker.as_deref()
+                != if marker_written {
+                    after.marker.as_deref()
+                } else {
+                    before.marker.as_deref()
+                }
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    let result = (|| {
+        for (index, marker) in order.into_iter().enumerate() {
+            stopped()?;
+            check_snapshot(progress)?;
+            change(marker, &before, &after)?;
+            progress[index] = true;
+        }
+        stopped()?;
+        check_snapshot(progress)?;
+        launch()
+    })();
+    match result {
+        Ok(()) => remove_owned(&recovery).map_err(|_| pending()),
+        Err(original) => {
+            if !progress.iter().any(|step| *step) {
+                remove_owned(&recovery).map_err(|_| pending())?;
+                return Err(original);
+            }
+            let rollback = (|| {
+                for (i, marker) in order.into_iter().enumerate().rev() {
+                    if progress[i] {
+                        stopped()?;
+                        check_snapshot(progress)?;
+                        change(marker, &after, &before)?;
+                        progress[i] = false;
+                    }
+                }
+                check_snapshot(progress)?;
+                remove_owned(&recovery)
+            })();
+            if rollback.is_err() {
+                return Err(pending());
+            }
+            Err(original)
+        }
+    }
+}

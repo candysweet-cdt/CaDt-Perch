@@ -1,0 +1,439 @@
+//! WorkBuddy（国内版 + WorkBuddy AI 国际版）适配器。
+//! 平台差异（凭据位置、域名、安装目录、运行时载荷）都在本目录内消化，UI 只看到 `Platform` trait。
+
+pub mod credits;
+pub mod identity;
+pub mod paths;
+pub mod store;
+mod transaction;
+
+use self::{
+    credits::{CheckinResult, CreditResult, MODE_NAMES, MODE_PHONES},
+    identity::{domain_of, enterprise_id, plain_personal},
+    paths::{ClientPresence, Install, Locations, Payload},
+    store::{AccountStore, masked_phone},
+};
+use crate::core::{
+    model::{
+        Account, CheckinState, ClaimOutcome, Credits, CreditsState, Edition, PlatformId,
+        PlatformKind,
+    },
+    platform::{Installation, Platform, PlatformError},
+    process,
+};
+use serde_json::{Map, Value, json};
+use std::time::SystemTime;
+
+const MAX_NAME_CHARS: usize = 80;
+
+pub struct WorkBuddy {
+    edition: Edition,
+    locations: Locations,
+    store: AccountStore,
+    #[cfg(test)]
+    fixture_client: Option<tests::FixtureClient>,
+}
+
+impl WorkBuddy {
+    pub fn new(edition: Edition) -> Result<Self, PlatformError> {
+        let locations = Locations::for_edition(edition)?;
+        Ok(Self::from_locations(locations, edition))
+    }
+
+    /// 用指定路径构造（测试与只读探针可把状态目录指到临时位置）。
+    pub fn from_locations(locations: Locations, edition: Edition) -> Self {
+        let store = AccountStore::new(locations.clone(), edition);
+        Self {
+            edition,
+            locations,
+            store,
+            #[cfg(test)]
+            fixture_client: None,
+        }
+    }
+
+    pub fn edition(&self) -> Edition {
+        self.edition
+    }
+
+    pub fn store(&self) -> &AccountStore {
+        &self.store
+    }
+
+    fn locate(&self) -> Result<Install, PlatformError> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture_client {
+            return Ok(fixture.install.clone());
+        }
+        self.locations
+            .locate(self.edition)?
+            .ok_or(PlatformError::NotInstalled)
+    }
+
+    fn locate_and_remember(&self) -> Result<Install, PlatformError> {
+        let install = self.locate()?;
+        // 记住位置是为了下次客户端未运行时也能找到；失败不影响本次操作。
+        let _ = self.locations.remember_install(&install);
+        Ok(install)
+    }
+
+    /// 找到可用的 Electron 载荷（可能没有安装，返回 None 而不是报错）。
+    fn payload(&self) -> Result<Option<Payload>, PlatformError> {
+        let Some(install) = self.locations.locate(self.edition)? else {
+            return Ok(None);
+        };
+        Ok(paths::electron_payload(&install, self.edition))
+    }
+
+    /// 积分与签到字段：与旧版一致，普通个人账号或带企业 ID 的账号才参与。
+    fn query_field(&self, account_id: &str) -> Result<Value, PlatformError> {
+        let value = self.store.credential(account_id)?;
+        network_field(&value, self.edition)
+            .ok_or_else(|| PlatformError::Message("该账号类型暂不支持积分与签到查询。".into()))
+    }
+
+    fn edit_login(
+        &self,
+        install: &Install,
+        operation: transaction::Operation<'_>,
+    ) -> Result<(), PlatformError> {
+        transaction::run(
+            &self.locations,
+            self.edition,
+            operation,
+            || match self.client_presence(install)? {
+                ClientPresence::Stopped => Ok(()),
+                _ => Err(transaction::message(
+                    "无法确认该区服客户端已退出。请先保存工作，在客户端手动退出后再试；栖木不会关闭或强制结束进程。",
+                )),
+            },
+            |raw| self.store.save_snapshot(raw, false).map(|_| ()),
+            || self.start_client(install),
+        )
+    }
+
+    fn client_presence(&self, install: &Install) -> Result<ClientPresence, PlatformError> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture_client {
+            return (fixture.presence)();
+        }
+        paths::client_presence(install, self.edition)
+    }
+
+    fn start_client(&self, install: &Install) -> Result<(), PlatformError> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture_client {
+            return (fixture.launch)();
+        }
+        if !transaction::checked_entry(&install.executable)? {
+            return Err(PlatformError::NotInstalled);
+        }
+        process::launch(&install.executable, None, Some(&install.root))?;
+        Ok(())
+    }
+}
+
+fn field_map(account_id: &str, field: Value) -> Value {
+    let mut map = Map::new();
+    map.insert(account_id.to_string(), field);
+    Value::Object(map)
+}
+
+fn network_field(value: &Value, edition: Edition) -> Option<Value> {
+    if !plain_personal(value) && enterprise_id(value).is_empty() {
+        return None;
+    }
+    Some(json!({
+        "userId": value["account"]["uid"],
+        "enterpriseId": enterprise_id(value),
+        "domain": domain_of(value, edition),
+        "accessToken": value["auth"]["accessToken"],
+    }))
+}
+
+fn to_credits_state(result: CreditResult) -> CreditsState {
+    let updated_at = SystemTime::now();
+    match result {
+        CreditResult::Amount(total) => CreditsState::Ready(Credits {
+            total,
+            unlimited: false,
+            updated_at,
+        }),
+        CreditResult::Unlimited => CreditsState::Ready(Credits {
+            total: 0.0,
+            unlimited: true,
+            updated_at,
+        }),
+        CreditResult::NeedsLogin => CreditsState::NeedsLogin,
+        CreditResult::Unavailable => CreditsState::Unavailable("积分暂不可用，稍后再试。".into()),
+    }
+}
+
+fn to_checkin_state(result: CheckinResult) -> CheckinState {
+    match result {
+        CheckinResult::Available => CheckinState::Available,
+        CheckinResult::Claimed => CheckinState::Claimed,
+        _ => CheckinState::Unavailable,
+    }
+}
+
+impl Platform for WorkBuddy {
+    fn id(&self) -> PlatformId {
+        PlatformId::new(PlatformKind::WorkBuddy, self.edition)
+    }
+
+    fn detect(&self) -> Result<Installation, PlatformError> {
+        let install = self.locate()?;
+        let version = paths::electron_payload(&install, self.edition)
+            .map(|payload| payload.version)
+            .unwrap_or_default();
+        let running = match self.client_presence(&install)? {
+            ClientPresence::Running => true,
+            ClientPresence::Stopped => false,
+            ClientPresence::Unverified => {
+                return Err(transaction::message(
+                    "无法核实该区服运行中的客户端位置，请从开始菜单核对。",
+                ));
+            }
+        };
+        Ok(Installation { version, running })
+    }
+
+    fn accounts(&self) -> Result<Vec<Account>, PlatformError> {
+        // 刷新列表时自动捕获客户端当前登录（只读客户端凭据、写入栖木自己的状态目录）：
+        // 尊重登出标记与解绑墓碑；凭据未写完/无权限等失败静默降级，不影响已保存账号的列表。
+        let _ = self.store.sync_current(false);
+        let mut entries = self.store.entries()?;
+        // 加密的手机号/昵称字段需要客户端运行时解密；无安装或失败时保持空值，不阻断列表。
+        let mut phones = Map::new();
+        let mut names = Map::new();
+        for entry in &entries {
+            if let Some(field) = &entry.phone_field {
+                phones.insert(entry.account.id.clone(), field.clone());
+            }
+            if let Some(field) = &entry.name_field {
+                names.insert(entry.account.id.clone(), field.clone());
+            }
+        }
+        if (!phones.is_empty() || !names.is_empty())
+            && let Some(payload) = self.payload()?
+        {
+            if !phones.is_empty() {
+                let decoded =
+                    credits::decrypt_fields(&payload, &Value::Object(phones), MODE_PHONES);
+                for entry in &mut entries {
+                    if entry.account.detail.is_empty()
+                        && let Some(phone) = decoded
+                            .get(&entry.account.id)
+                            .and_then(|raw| masked_phone(raw))
+                    {
+                        entry.account.detail = phone;
+                    }
+                }
+            }
+            if !names.is_empty() {
+                let decoded = credits::decrypt_fields(&payload, &Value::Object(names), MODE_NAMES);
+                for entry in &mut entries {
+                    if entry.account.label.is_empty()
+                        && let Some(name) = decoded
+                            .get(&entry.account.id)
+                            .map(|raw| raw.trim())
+                            .filter(|name| {
+                                !name.is_empty() && name.chars().count() <= MAX_NAME_CHARS
+                            })
+                    {
+                        entry.account.label = name.to_string();
+                    }
+                }
+            }
+        }
+        Ok(entries.into_iter().map(|entry| entry.account).collect())
+    }
+
+    /// 显式导入当前登录（允许重新绑定已解绑账号）；普通刷新由 `accounts()` 自动捕获（不复活解绑）。
+    fn import_current(&mut self) -> Result<Account, PlatformError> {
+        if self.store.marker_path().exists() {
+            return Err(PlatformError::NotLoggedIn);
+        }
+        let key = self
+            .store
+            .sync_current(true)?
+            .ok_or(PlatformError::NotLoggedIn)?;
+        // 返回已补全昵称/手机号的视图，与随后 accounts() 的列表保持一致。
+        self.accounts()?
+            .into_iter()
+            .find(|account| account.id == key)
+            .ok_or(PlatformError::AccountNotFound)
+    }
+
+    fn switch(&mut self, account_id: &str) -> Result<(), PlatformError> {
+        let _guard = transaction::acquire(&self.locations)?;
+        let install = self.locate_and_remember()?;
+        let raw = self.store.saved_raw(account_id)?;
+        self.edit_login(
+            &install,
+            transaction::Operation::Switch {
+                key: account_id,
+                auth: &raw,
+            },
+        )?;
+        // 展示字段的写入失败不能诱导用户再次启动客户端。
+        let _ = self.store.mark_started(account_id);
+        Ok(())
+    }
+
+    fn refresh_credits(&mut self, account_id: &str) -> Result<CreditsState, PlatformError> {
+        let field = self.query_field(account_id)?;
+        let Some(payload) = self.payload()? else {
+            return Ok(CreditsState::Unavailable(
+                "未找到客户端运行时，积分暂不可用。".into(),
+            ));
+        };
+        let result = credits::fetch_credits(&payload, &field_map(account_id, field));
+        Ok(result
+            .get(account_id)
+            .copied()
+            .map(to_credits_state)
+            .unwrap_or_else(|| CreditsState::Unavailable("积分暂不可用，稍后再试。".into())))
+    }
+
+    fn refresh_checkin(&mut self, account_id: &str) -> Result<CheckinState, PlatformError> {
+        let field = self.query_field(account_id)?;
+        let Some(payload) = self.payload()? else {
+            return Ok(CheckinState::Unavailable);
+        };
+        let result = credits::fetch_checkin(&payload, &field_map(account_id, field));
+        Ok(result
+            .get(account_id)
+            .copied()
+            .map(to_checkin_state)
+            .unwrap_or(CheckinState::Unavailable))
+    }
+
+    fn claim_daily(&mut self, account_id: &str) -> Result<ClaimOutcome, PlatformError> {
+        let field = self.query_field(account_id)?;
+        let payload = self.payload()?.ok_or(PlatformError::Unavailable)?;
+        let result = credits::claim_daily(&payload, &field_map(account_id, field));
+        match result.get(account_id).map(|report| report.status) {
+            Some(credits::ClaimStatus::Claimed) => Ok(ClaimOutcome::Claimed),
+            Some(credits::ClaimStatus::AlreadyClaimed) => Ok(ClaimOutcome::AlreadyClaimed),
+            Some(credits::ClaimStatus::NeedsLogin) => Err(PlatformError::NotLoggedIn),
+            _ => Err(PlatformError::Unavailable),
+        }
+    }
+
+    fn rename(&mut self, account_id: &str, label: &str) -> Result<(), PlatformError> {
+        self.store.rename(account_id, label)
+    }
+
+    /// Only prepare the login state after the user has saved work and exited.
+    fn begin_add_account(&mut self) -> Result<(), PlatformError> {
+        let _guard = transaction::acquire(&self.locations)?;
+        let install = self.locate_and_remember()?;
+        self.edit_login(&install, transaction::Operation::Add)
+    }
+
+    fn remove(&mut self, account_id: &str) -> Result<(), PlatformError> {
+        self.store.unbind(account_id)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod live_probe {
+    //! 真实环境只读探针：默认忽略，手动运行
+    //! `cargo test --locked live_probe_read_only -- --ignored --nocapture`。
+    //! 只读客户端凭据并把快照写进临时状态目录；不切换账号、不领取、不打印凭据原文。
+
+    use super::*;
+    use crate::core::model::CreditsState;
+    use crate::core::platform::Platform;
+
+    #[test]
+    #[ignore = "需要本机真实 WorkBuddy 安装与登录；只读探测，结果只打印脱敏摘要"]
+    fn live_probe_read_only() {
+        let scratch = std::env::temp_dir().join(format!(
+            "cadt-perch-live-{}",
+            crate::core::secret::random_hex(6).unwrap_or_default()
+        ));
+        for edition in [Edition::China, Edition::International] {
+            let tag = paths::state_tag(edition);
+            println!("=== {tag} ===");
+            let mut locations = match Locations::for_edition(edition) {
+                Ok(locations) => locations,
+                Err(error) => {
+                    println!("locations: {error}");
+                    continue;
+                }
+            };
+            locations.state = scratch.join(tag);
+            let mut workbuddy = WorkBuddy::from_locations(locations, edition);
+            match workbuddy.detect() {
+                Ok(install) => {
+                    println!(
+                        "detect: version={} running={}",
+                        install.version, install.running
+                    );
+                }
+                Err(error) => println!("detect: {error}"),
+            }
+            match workbuddy.import_current() {
+                Ok(account) => println!(
+                    "import: key_kind={} label_chars={} detail_masked={}",
+                    if account.id.starts_with("identity-") {
+                        "hashed"
+                    } else {
+                        "uid"
+                    },
+                    account.label.chars().count(),
+                    account.detail.contains('*') || account.detail.is_empty()
+                ),
+                Err(error) => println!("import: {error}"),
+            }
+            let accounts = match workbuddy.accounts() {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    println!("accounts: {error}");
+                    continue;
+                }
+            };
+            for account in &accounts {
+                println!(
+                    "account: key_kind={} label_present={} detail_present={} detail_masked={} current={} started={}",
+                    if account.id.starts_with("identity-") {
+                        "hashed"
+                    } else {
+                        "uid"
+                    },
+                    !account.label.is_empty(),
+                    !account.detail.is_empty(),
+                    account.detail.contains('*') || account.detail.is_empty(),
+                    account.current,
+                    account.last_started_at.is_some()
+                );
+                match workbuddy.refresh_credits(&account.id) {
+                    Ok(CreditsState::Ready(credits)) => println!(
+                        "credits: ok total={} unlimited={}",
+                        credits.total, credits.unlimited
+                    ),
+                    Ok(CreditsState::NeedsLogin) => println!("credits: needs_login"),
+                    Ok(CreditsState::Unavailable(reason)) => {
+                        println!("credits: unavailable({reason})")
+                    }
+                    Ok(CreditsState::Unknown) => println!("credits: unknown"),
+                    Err(error) => println!("credits: error({error})"),
+                }
+                match workbuddy.refresh_checkin(&account.id) {
+                    Ok(CheckinState::Available) => println!("checkin: available"),
+                    Ok(CheckinState::Claimed) => println!("checkin: claimed"),
+                    Ok(CheckinState::Unavailable) => println!("checkin: unavailable"),
+                    Ok(CheckinState::Unknown) => println!("checkin: unknown"),
+                    Err(error) => println!("checkin: error({error})"),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+}

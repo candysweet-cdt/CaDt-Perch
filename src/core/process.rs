@@ -1,0 +1,298 @@
+//! 进程边界：枚举本机进程、按镜像名或完整路径匹配及启动客户端。
+//! 不终止外部进程。登录文件的写方在平台层核验客户端已由用户自行退出。
+
+use super::wide_os;
+use std::{
+    mem::size_of,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+        Threading::{
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, OpenProcess, PROCESS_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTUPINFOW,
+        },
+    },
+};
+
+/// 等待进程句柄所需的访问位（`SYNCHRONIZE`，与 FILE_ACCESS_RIGHTS 中的值相同）。
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessError {
+    /// 无法枚举本机进程。
+    Enumerate,
+    /// 可执行文件无效或系统拒绝启动。
+    Launch,
+    /// 路径或参数含 NUL 等无效字符。
+    InvalidPath,
+}
+
+impl std::fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Enumerate => "无法读取本机进程列表，请稍后重试。",
+            Self::Launch => "无法启动客户端，请确认程序位置有效并且可以执行。",
+            Self::InvalidPath => "程序路径或参数无效（包含不允许的字符）。",
+        })
+    }
+}
+
+impl std::error::Error for ProcessError {}
+
+/// 一个进程的可见信息。受保护进程可能拿不到完整路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    /// 镜像名（如 `WorkBuddy.exe`）。
+    pub image_name: String,
+    /// 完整可执行路径；取不到时为 None。
+    pub executable: Option<PathBuf>,
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: 只关闭由 OpenProcess 返回、且仅由本结构拥有的句柄。
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 枚举当前会话可见的全部进程；拿不到完整路径的进程仍会列出（`executable` 为 None）。
+pub fn list_processes() -> Result<Vec<ProcessInfo>, ProcessError> {
+    // SAFETY: 快照句柄由本函数持有并在枚举结束后关闭。
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return Err(ProcessError::Enumerate);
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut processes = Vec::new();
+    // SAFETY: entry 大小已按结构体设置，结构体由本函数持有。
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while more != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let image_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        let pid = entry.th32ProcessID;
+        processes.push(ProcessInfo {
+            pid,
+            image_name,
+            executable: executable_of(pid),
+        });
+        // SAFETY: 同上，entry 在下一次调用期间保持有效。
+        more = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    // SAFETY: GetLastError 只读当前线程状态；必须在 CloseHandle 之前读取枚举结果。
+    let end = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // SAFETY: snapshot 来自 CreateToolhelp32Snapshot，此后不再使用。
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    if end != windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES || processes.is_empty() {
+        return Err(ProcessError::Enumerate);
+    }
+    Ok(processes)
+}
+
+/// 镜像名匹配（不区分大小写），如 `WorkBuddy.exe`。
+pub fn find_by_image(image_name: &str) -> Result<Vec<ProcessInfo>, ProcessError> {
+    Ok(list_processes()?
+        .into_iter()
+        .filter(|process| process.image_name.eq_ignore_ascii_case(image_name))
+        .collect())
+}
+
+/// 完整可执行路径匹配（不区分大小写）。同一 Electron 安装会有多个进程，全部返回。
+pub fn find_by_executable(executable: &Path) -> Result<Vec<ProcessInfo>, ProcessError> {
+    Ok(list_processes()?
+        .into_iter()
+        .filter(|process| {
+            process
+                .executable
+                .as_deref()
+                .is_some_and(|path| same_executable(path, executable))
+        })
+        .collect())
+}
+
+/// 启动可执行文件，不等待其退出；返回新进程的 pid。
+/// `args` 为附加命令行参数（不含程序路径），原样传入；调用方负责保证内容可信。
+pub fn launch(
+    executable: &Path,
+    args: Option<&str>,
+    working_dir: Option<&Path>,
+) -> Result<u32, ProcessError> {
+    spawn(executable, args, working_dir, CREATE_UNICODE_ENVIRONMENT)
+}
+
+fn spawn(
+    executable: &Path,
+    args: Option<&str>,
+    working_dir: Option<&Path>,
+    flags: u32,
+) -> Result<u32, ProcessError> {
+    let app = wide_os(executable.as_os_str()).ok_or(ProcessError::InvalidPath)?;
+    let mut command: Vec<u16> = Vec::new();
+    command.push(u16::from(b'"'));
+    command.extend(executable.as_os_str().encode_wide());
+    command.push(u16::from(b'"'));
+    if let Some(args) = args.filter(|args| !args.is_empty()) {
+        if args.encode_utf16().any(|unit| unit == 0) {
+            return Err(ProcessError::InvalidPath);
+        }
+        command.push(u16::from(b' '));
+        command.extend(args.encode_utf16());
+    }
+    if command.contains(&0) {
+        return Err(ProcessError::InvalidPath);
+    }
+    command.push(0);
+    let cwd = match working_dir {
+        Some(dir) => Some(wide_os(dir.as_os_str()).ok_or(ProcessError::InvalidPath)?),
+        None => None,
+    };
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: 所有字符串以 NUL 结尾且在调用期间存活；command 为可写缓冲区；输出结构由本函数持有。
+    let ok = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            command.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            flags,
+            ptr::null(),
+            cwd.as_ref().map_or(ptr::null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(ProcessError::Launch);
+    }
+    let pid = info.dwProcessId;
+    // SAFETY: 成功返回后两个句柄由本函数关闭。
+    unsafe {
+        if !info.hThread.is_null() {
+            CloseHandle(info.hThread);
+        }
+        if !info.hProcess.is_null() {
+            CloseHandle(info.hProcess);
+        }
+    }
+    Ok(pid)
+}
+
+fn executable_of(pid: u32) -> Option<PathBuf> {
+    // SAFETY: 只请求查询权限，句柄在本函数结束时关闭。
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let handle = OwnedHandle(raw);
+    let mut buffer = vec![0u16; 1024];
+    let mut len = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: 缓冲区长度由 len 说明，函数最多写入 len 个 UTF-16 单元。
+    let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buffer[..len as usize],
+    )))
+}
+
+fn same_executable(left: &Path, right: &Path) -> bool {
+    left.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system_exe(name: &str) -> Option<PathBuf> {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from)?;
+        let path = root.join("System32").join(name);
+        path.is_file().then_some(path)
+    }
+
+    #[test]
+    fn own_process_is_listed_with_executable() {
+        let me = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let list = list_processes().unwrap();
+        let found = list
+            .iter()
+            .find(|process| process.pid == me)
+            .expect("当前进程应在列表中");
+        assert!(found.image_name.to_ascii_lowercase().ends_with(".exe"));
+        assert!(
+            found
+                .executable
+                .as_deref()
+                .is_some_and(|path| same_executable(path, &exe))
+        );
+        assert!(
+            find_by_image(&found.image_name)
+                .unwrap()
+                .iter()
+                .any(|process| process.pid == me)
+        );
+        assert!(
+            find_by_executable(&exe)
+                .unwrap()
+                .iter()
+                .any(|process| process.pid == me)
+        );
+    }
+
+    #[test]
+    fn missing_executable_matches_nothing() {
+        let missing = Path::new(r"C:\cadt-perch-does-not-exist\missing.exe");
+        assert!(find_by_executable(missing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn launch_rejects_embedded_nul_arguments() {
+        let Some(cmd) = system_exe("cmd.exe") else {
+            return;
+        };
+        assert_eq!(
+            launch(&cmd, Some("/c\0whoami"), None).unwrap_err(),
+            ProcessError::InvalidPath
+        );
+    }
+
+    #[test]
+    fn invalid_executable_path_fails_to_launch() {
+        let missing = Path::new(r"C:\cadt-perch-does-not-exist\missing.exe");
+        assert_eq!(
+            launch(missing, None, None).unwrap_err(),
+            ProcessError::Launch
+        );
+    }
+}

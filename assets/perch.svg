@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256" width="256" height="256" stroke-linejoin="round" stroke-linecap="round">
+  <title>Perch / Tangerine at the bough</title>
+  <defs>
+    <linearGradient id="rose" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffb4c7"/><stop offset="0.55" stop-color="#ff95b1"/><stop offset="1" stop-color="#e96891"/>
+    </linearGradient>
+    <linearGradient id="orange" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffca51"/><stop offset="1" stop-color="#ff751e"/>
+    </linearGradient>
+    <linearGradient id="iris" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#402338"/><stop offset="0.65" stop-color="#62303a"/><stop offset="1" stop-color="#aa493e"/>
+    </linearGradient>
+    <g id="ear">
+      <path d="M34 83 Q26 57 28 36 Q53 37 77 58 Q48 68 34 83Z" fill="#ffe8de" stroke="#c45578" stroke-width="4"/>
+      <path d="M46 80 Q35 75 39 66 Q32 58 41 52 Q56 58 62 69Z" fill="#fff7ed"/>
+    </g>
+    <g id="eye">
+      <ellipse cx="89" cy="147" rx="22" ry="23" fill="#ffffff"/>
+      <ellipse cx="91" cy="148" rx="17" ry="22" fill="url(#iris)" stroke="#4a2638" stroke-width="3"/>
+      <path d="M67 145 C71 119 96 119 106 135" fill="none" stroke="#492639" stroke-width="6"/>
+      <path d="M81 155 Q89 162 102 154 Q98 166 91 166 Q84 166 81 155Z" fill="#f99b65"/>
+      <circle cx="86" cy="140" r="6" fill="#ffffff"/>
+      <circle cx="99" cy="151" r="2.5" fill="#fff7ea"/>
+      <ellipse cx="74" cy="174" rx="13" ry="5" fill="#ffb4ac"/>
+    </g>
+    <g id="lock">
+      <path d="M17 124 Q19 76 76 51 Q38 82 34 120 Q27 159 44 182 Q23 169 17 146Z" fill="#ffb1c3"/>
+      <path d="M49 142 Q43 169 58 187 Q36 174 40 150" fill="#ee7797"/>
+      <path d="M46 90 L54 81 M60 76 L66 72" fill="none" stroke="#ffdae0" stroke-width="6"/>
+    </g>
+    <g id="hand">
+      <path d="M70 223 C69 200 97 198 105 216 C111 235 101 241 88 240 Q68 241 70 223Z" fill="#fff4dc" stroke="#583346" stroke-width="5"/>
+      <path d="M78 218 Q82 211 89 212" fill="none" stroke="#ffffff" stroke-width="4"/>
+    </g>
+  </defs>
+  <!-- The peach-pink bob with an open, cut-paper silhouette. -->
+  <path d="M26 91 Q8 50 17 25 Q18 21 25 21 Q57 21 88 43 Q128 33 168 43 Q199 21 231 21 Q238 21 239 25 Q248 50 230 91 Q241 110 244 131 Q260 195 193 207 Q184 211 173 209 L83 209 Q72 211 63 207 Q-4 195 12 131 Q15 110 26 91Z" fill="url(#rose)" stroke="#532d44" stroke-width="6"/>
+  <use xlink:href="#ear"/><use xlink:href="#ear" transform="matrix(-1 0 0 1 256 0)"/>
+  <path d="M74 225 Q80 194 110 193 H146 Q176 194 182 225Z" fill="#ff9db8" stroke="#583346" stroke-width="5"/>
+  <path d="M107 229 L104 194 L116 190 Q128 206 140 190 L152 194 L149 229Z" fill="#fff8e1" stroke="#bf6275" stroke-width="4"/>
+  <path d="M53 117 C43 171 55 195 128 195 C201 195 213 171 203 117 Q176 107 164 88 Q160 114 144 114 H112 Q96 114 92 88 Q80 107 53 117Z" fill="#fff5de" stroke="#824058" stroke-width="5"/>
+  <path d="M60 122 Q80 116 92 100 Q98 119 110 120 H146 Q158 119 164 100 Q176 116 196 122 L196 120 Q173 110 164 96 Q158 117 145 117 H111 Q98 117 92 96 Q78 113 60 120Z" fill="#ffc6b9"/>
+  <use xlink:href="#lock"/><use xlink:href="#lock" transform="matrix(-1 0 0 1 256 0)"/>
+  <use xlink:href="#eye"/><use xlink:href="#eye" transform="matrix(-1 0 0 1 256 0)"/>
+  <path d="M117 169 Q128 180 139 169" fill="none" stroke="#9d4255" stroke-width="4.6"/>
+  <!-- Citrus crown. -->
+  <path d="M128 23 C163 17 169 69 128 69 C87 69 93 17 128 23Z" fill="url(#orange)" stroke="#703745" stroke-width="5.5"/>
+  <path d="M129 24 Q126 13 139 8" fill="none" stroke="#34584c" stroke-width="6"/>
+  <path d="M128 23 Q107 29 101 9 Q122 4 128 23Z" fill="#9ada7e" stroke="#315447" stroke-width="4.5"/>
+  <path d="M109 41 Q111 35 117 34" fill="none" stroke="#fff4b6" stroke-width="5"/>
+  <!-- A live branch rather than a tile or a monogram. -->
+  <path d="M37 216 Q142 228 212 213 Q219 206 225 209 Q231 213 227 222 Q219 237 161 241 Q87 249 35 233 Q26 227 30 220 Q32 216 37 216Z" fill="#267460" stroke="#193e3a" stroke-width="5.5"/>
+  <path d="M45 222 Q110 232 201 221" fill="none" stroke="#72be91" stroke-width="4"/>
+  <path d="M198 220 Q194 193 236 185 Q237 218 198 220Z" fill="#96d980" stroke="#1b5143" stroke-width="5"/>
+  <path d="M199 220 L218 203" fill="none" stroke="#1b5143" stroke-width="4"/>
+  <use xlink:href="#hand"/><use xlink:href="#hand" transform="matrix(-1 0 0 1 256 0)"/>
+</svg>

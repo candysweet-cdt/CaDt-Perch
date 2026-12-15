@@ -1,0 +1,384 @@
+//! 适配器行为测试：刷新自动捕获当前登录、尊重解绑墓碑与登出标记、失败降级。
+//! 全部使用临时目录里的合成凭据，不读写真实客户端。
+
+use super::{WorkBuddy, paths::Locations};
+use crate::core::{
+    model::{Edition, PlatformKind},
+    platform::Platform,
+};
+use serde_json::json;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cadt-perch-workbuddy-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(name: &str) -> (TempDir, WorkBuddy) {
+    let dir = TempDir::new(name);
+    let locations = Locations {
+        home: dir.0.join("home"),
+        local: dir.0.join("local"),
+        program_dirs: Vec::new(),
+        state: dir.0.join("state"),
+    };
+    let platform = WorkBuddy::from_locations(locations, Edition::China);
+    (dir, platform)
+}
+
+fn credential(uid: &str, token: &str, nickname: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "account": {
+            "uid": uid,
+            "type": "personal",
+            "nickname": nickname,
+            "enterpriseName": "测试企业",
+        },
+        "auth": { "accessToken": token, "domain": "www.workbuddy.cn" }
+    }))
+    .unwrap()
+}
+
+/// 写入国内版旧位置的客户端登录文件（与 `Locations::auth` 选出的路径一致）。
+fn write_auth(platform: &WorkBuddy, raw: &[u8]) {
+    let path = platform.store().auth_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, raw).unwrap();
+}
+
+#[test]
+fn refresh_auto_captures_current_login_and_keeps_alias() {
+    let (_dir, mut platform) = fixture("auto-capture");
+    write_auth(&platform, &credential("user-1", "token-1", "昵称甲"));
+
+    // 第一次刷新：自动捕获当前登录，无需手动导入
+    let accounts = platform.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "user-1");
+    assert_eq!(accounts[0].label, "测试企业");
+    assert!(accounts[0].current);
+    let accounts_dir = platform.store().locations().accounts_dir();
+    assert!(accounts_dir.join("user-1.dpapi").is_file());
+    assert!(accounts_dir.join("user-1.json").is_file());
+
+    // 用户改名后，客户端刷新 token：自动同步更新快照但保留别名
+    platform.rename("user-1", "别名甲").unwrap();
+    write_auth(&platform, &credential("user-1", "token-2", "昵称甲"));
+    let accounts = platform.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].label, "别名甲");
+    assert!(accounts[0].current);
+    let saved = platform.store().saved_raw("user-1").unwrap();
+    assert!(String::from_utf8_lossy(&saved).contains("token-2"));
+
+    // 再刷新不重复追加
+    let accounts = platform.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+}
+
+#[test]
+fn unbound_account_is_not_auto_revived_until_explicit_import() {
+    let (_dir, mut platform) = fixture("unbound");
+    write_auth(&platform, &credential("user-1", "token-1", "昵称甲"));
+    assert_eq!(platform.accounts().unwrap().len(), 1);
+
+    platform.remove("user-1").unwrap();
+    // 客户端仍登录该账号，但刷新不会把它自动拉回来
+    assert!(platform.accounts().unwrap().is_empty());
+    assert!(platform.accounts().unwrap().is_empty());
+
+    // 显式「导入当前账号」才重新绑定
+    let revived = platform.import_current().unwrap();
+    assert_eq!(revived.id, "user-1");
+    assert!(revived.current);
+    let accounts = platform.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert!(accounts[0].current);
+}
+
+#[test]
+fn logged_out_marker_and_incomplete_login_do_not_capture() {
+    let (_dir, mut platform) = fixture("logged-out");
+    write_auth(&platform, &credential("user-1", "token-1", "昵称甲"));
+    let marker = platform.store().marker_path();
+    fs::write(&marker, b"fixture").unwrap();
+    // 有登出标记：即使凭据文件仍在也不捕获
+    assert!(platform.accounts().unwrap().is_empty());
+
+    fs::remove_file(&marker).unwrap();
+    // 客户端写到一半的凭据（缺 token）：静默忽略，不报错
+    write_auth(
+        &platform,
+        &serde_json::to_vec(&json!({ "account": { "uid": "user-1" }, "auth": {} })).unwrap(),
+    );
+    assert!(platform.accounts().unwrap().is_empty());
+    assert!(platform.import_current().is_err());
+
+    // 凭据完整后下一次刷新自动捕获
+    write_auth(&platform, &credential("user-2", "token-2", "昵称乙"));
+    let accounts = platform.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "user-2");
+    assert!(accounts[0].current);
+}
+
+#[test]
+fn saved_accounts_stay_listed_when_current_login_is_incomplete() {
+    let (_dir, platform) = fixture("degrade");
+    write_auth(&platform, &credential("user-1", "token-1", "昵称甲"));
+    assert_eq!(platform.accounts().unwrap().len(), 1);
+
+    // 当前登录被写坏：已保存账号仍列出，只是没有“当前使用”标记
+    write_auth(
+        &platform,
+        &serde_json::to_vec(&json!({ "account": { "uid": "user-1" }, "auth": {} })).unwrap(),
+    );
+    let accounts = platform.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "user-1");
+    assert!(!accounts[0].current);
+    assert_eq!(
+        platform.id(),
+        crate::core::model::PlatformId::new(PlatformKind::WorkBuddy, Edition::China)
+    );
+}
+
+pub(super) struct FixtureClient {
+    pub(super) install: super::Install,
+    pub(super) presence:
+        Box<dyn Fn() -> Result<super::ClientPresence, super::PlatformError> + Send>,
+    pub(super) launch: Box<dyn Fn() -> Result<(), super::PlatformError> + Send>,
+}
+
+fn set_client(
+    wb: &mut WorkBuddy,
+    state: impl Fn() -> Result<super::ClientPresence, super::PlatformError> + Send + 'static,
+    launch: impl Fn() -> Result<(), super::PlatformError> + Send + 'static,
+) {
+    let root = wb.locations.local.join("OnlyASyntheticClient");
+    wb.fixture_client = Some(FixtureClient {
+        install: super::Install {
+            executable: root.join("WorkBuddy.exe"),
+            root,
+        },
+        presence: Box::new(state),
+        launch: Box::new(launch),
+    });
+}
+
+fn stopped() -> Result<super::ClientPresence, super::PlatformError> {
+    Ok(super::ClientPresence::Stopped)
+}
+fn failed() -> Result<(), super::PlatformError> {
+    Err(super::PlatformError::System)
+}
+fn never() -> Result<(), super::PlatformError> {
+    panic!("unexpected client launch");
+}
+fn recovery(wb: &WorkBuddy) -> PathBuf {
+    wb.locations.state.join(super::transaction::RECOVERY_FILE)
+}
+
+#[test]
+fn live_client_blocks_switch_and_add_without_changing_auth() {
+    let (_dir, mut wb) = fixture("process-gate");
+    let target = credential("target", "secret-fixture-1", "目标");
+    let current = credential("source", "secret-fixture-2", "起点");
+    write_auth(&wb, &target);
+    wb.store.sync_current(false).unwrap();
+    write_auth(&wb, &current);
+
+    for presence in [
+        super::ClientPresence::Running,
+        super::ClientPresence::Unverified,
+    ] {
+        set_client(&mut wb, move || Ok(presence), never);
+        assert!(
+            wb.switch("target")
+                .unwrap_err()
+                .to_string()
+                .contains("手动退出")
+        );
+        assert!(wb.begin_add_account().is_err());
+        assert_eq!(fs::read(wb.store.auth_path()).unwrap(), current);
+        assert!(!wb.store.marker_path().exists());
+        assert!(!recovery(&wb).exists());
+    }
+}
+
+#[test]
+fn switching_success_and_launch_failure_only_touch_the_pinned_login_files() {
+    let (_dir, mut wb) = fixture("switch-rollback");
+    let target = credential("target", "fixture-token-1", "目标");
+    let current = credential("source", "fixture-token-2", "起点");
+    write_auth(&wb, &target);
+    wb.store.sync_current(false).unwrap();
+    write_auth(&wb, &current);
+    let path = wb.store.auth_path();
+    let marker = wb.store.marker_path();
+    fs::write(&marker, b"preexisting").unwrap();
+    set_client(&mut wb, stopped, failed);
+    assert_eq!(wb.switch("target"), Err(super::PlatformError::System));
+    assert_eq!(fs::read(&path).unwrap(), current);
+    assert_eq!(fs::read(&marker).unwrap(), b"preexisting");
+    assert!(!recovery(&wb).exists());
+
+    fs::remove_file(&marker).unwrap();
+    let observe = path.clone();
+    let expected = target.clone();
+    set_client(&mut wb, stopped, move || {
+        assert_eq!(fs::read(&observe).unwrap(), expected);
+        Ok(())
+    });
+    wb.switch("target").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), target);
+    assert_eq!(wb.store.saved_raw("source").unwrap(), current);
+    assert!(!marker.exists());
+    assert!(!recovery(&wb).exists());
+    assert!(!wb.locations.backups_dir().join("auth.1.bak").exists());
+}
+
+#[test]
+fn adding_on_current_layout_uses_its_marker_even_when_auth_was_the_only_path_evidence() {
+    let (_dir, mut wb) = fixture("new-layout-marker");
+    let file = super::paths::auth_file_name(Edition::China);
+    let path = wb.store.data_dir().join("auth").join(file);
+    let marker = super::paths::marker_for(&path);
+    let legacy_marker = wb.store.marker_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let current = credential("source", "fixture-token", "起点");
+    fs::write(&path, &current).unwrap();
+
+    set_client(&mut wb, stopped, failed);
+    assert_eq!(wb.begin_add_account(), Err(super::PlatformError::System));
+    assert_eq!(fs::read(&path).unwrap(), current);
+    assert!(!marker.exists());
+    assert!(!legacy_marker.exists());
+    assert!(!recovery(&wb).exists());
+
+    let pinned = marker.clone();
+    set_client(&mut wb, stopped, move || {
+        assert!(pinned.is_file());
+        Ok(())
+    });
+    wb.begin_add_account().unwrap();
+    assert!(!path.exists());
+    assert!(marker.is_file());
+    assert!(!legacy_marker.exists());
+    assert_eq!(wb.store.saved_raw("source").unwrap(), current);
+    assert!(!recovery(&wb).exists());
+}
+
+#[test]
+fn unclear_layout_or_unsavable_current_stops_without_replacing_auth() {
+    let (_dir, mut wb) = fixture("unclear-layout");
+    let current = credential("source", "fixture-token", "起点");
+    let legacy = wb.store.auth_path();
+    write_auth(&wb, &current);
+    let current_path = wb
+        .store
+        .data_dir()
+        .join("auth")
+        .join(super::paths::auth_file_name(Edition::China));
+    fs::create_dir_all(current_path.parent().unwrap()).unwrap();
+    fs::write(&current_path, &current).unwrap();
+    set_client(&mut wb, stopped, never);
+    assert!(wb.begin_add_account().is_err());
+    assert_eq!(fs::read(&legacy).unwrap(), current);
+    assert_eq!(fs::read(&current_path).unwrap(), current);
+    fs::remove_file(&current_path).unwrap();
+    fs::write(&legacy, b"incomplete").unwrap();
+    assert!(wb.begin_add_account().is_err());
+    assert_eq!(fs::read(&legacy).unwrap(), b"incomplete");
+    assert!(!recovery(&wb).exists());
+}
+
+#[test]
+fn competing_change_after_write_is_preserved_and_recovery_is_encrypted() {
+    let (_dir, mut wb) = fixture("pending-recovery");
+    let old = credential("source", "original-fixture", "旧状态");
+    let newest = credential("new", "new-fixture", "并发变化");
+    write_auth(&wb, &old);
+    let path = wb.store.auth_path();
+    let observe = path.clone();
+    let write = newest.clone();
+    set_client(&mut wb, stopped, move || {
+        fs::write(&observe, &write).unwrap();
+        failed()
+    });
+    assert!(
+        wb.begin_add_account()
+            .unwrap_err()
+            .to_string()
+            .contains("恢复记录")
+    );
+    assert_eq!(fs::read(path).unwrap(), newest);
+    let sealed = fs::read(recovery(&wb)).unwrap();
+    let clear = crate::core::secret::unprotect(&sealed).unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&clear).unwrap();
+    assert_eq!(journal["version"], 2);
+    assert_eq!(journal["before"]["auth"], json!(old));
+    assert!(serde_json::from_slice::<serde_json::Value>(&sealed).is_err());
+    assert!(wb.begin_add_account().is_err());
+    assert!(wb.store.rename("source", "blocked").is_err());
+}
+
+#[test]
+fn concurrent_perch_instance_lock_prevents_mutation_until_holder_releases_it() {
+    let (_dir, mut wb) = fixture("locked");
+    set_client(&mut wb, stopped, never);
+    let held = super::transaction::acquire(&wb.locations).unwrap();
+    assert!(
+        wb.begin_add_account()
+            .unwrap_err()
+            .to_string()
+            .contains("锁定")
+    );
+    assert!(wb.store.sync_current(false).is_err());
+    drop(held);
+    assert!(super::transaction::acquire(&wb.locations).is_ok());
+}
+
+#[test]
+fn intermediate_failure_restores_first_changed_file_without_spawning() {
+    let (_dir, mut wb) = fixture("partial");
+    let original = credential("source", "token-fixture", "旧状态");
+    write_auth(&wb, &original);
+    let calls = AtomicU32::new(0);
+    set_client(
+        &mut wb,
+        move || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 3 {
+                failed().map(|_| super::ClientPresence::Stopped)
+            } else {
+                stopped()
+            }
+        },
+        never,
+    );
+    let marker = wb.store.marker_path();
+    assert_eq!(wb.begin_add_account(), Err(super::PlatformError::System));
+    assert_eq!(fs::read(wb.store.auth_path()).unwrap(), original);
+    assert!(!marker.exists());
+    assert!(!recovery(&wb).exists());
+}

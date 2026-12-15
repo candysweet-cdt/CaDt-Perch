@@ -1,0 +1,12 @@
+# 统一换行：源码与文档以 LF 入库，避免 Windows 下 core.autocrlf 产生整文件差异
+* text=auto eol=lf
+
+# 二进制资源不做任何换行/编码转换
+*.png binary
+*.ico binary
+*.exe binary
+*.pdb binary
+
+# Windows 原生工具链读取的脚本与资源，保持 CRLF
+*.ps1 text eol=crlf
+*.rc text eol=crlf
