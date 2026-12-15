@@ -255,7 +255,7 @@ CaDt-Perch/
 Rust 侧依赖的完整版本清单见 [Cargo.toml](Cargo.toml) / [Cargo.lock](Cargo.lock)。
 
 <div align="center">
-  <img src="assets/perch.png" width="96" alt="甜澄栖枝">
+  <img src="docs/brand/banner.png" width="60%" alt="CandySweet">
   <p>
     <sub>OraSkyC · CandySweet</sub><br>
     <sub>Copyright © 2026 CandySweet · All Rights Reserved</sub>
