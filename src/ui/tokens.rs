@@ -1,16 +1,22 @@
-//! 栖木 · 茶纸与松针。这里是唯一的产品色板，布局单位为 DIP，不存物理像素。
+//! 栖木 · 茶纸与松针。这里是唯一的产品色板；界面其余模块只引用这些令牌。
+use egui::Color32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ink(pub(super) u32);
 
 impl Ink {
     const fn hex(rgb: u32) -> Self {
         let [_, r, g, b] = rgb.to_be_bytes();
-        Self(u32::from_le_bytes([r, g, b, 0]))
+        Self(u32::from_le_bytes([r, g, b, 255]))
     }
 
-    /// Win32 COLORREF 是 0x00BBGGRR。系统传来的颜色不做二次换序。
-    pub const fn color_ref(self) -> u32 {
-        self.0
+    pub fn color32(self) -> Color32 {
+        let [r, g, b, _] = self.0.to_le_bytes();
+        Color32::from_rgb(r, g, b)
+    }
+
+    pub fn from_channels(r: u8, g: u8, b: u8) -> Self {
+        Self(u32::from_le_bytes([r, g, b, 255]))
     }
 }
 
@@ -98,104 +104,61 @@ pub fn resolve(theme: Theme, system_dark: bool, high_contrast: Option<Palette>) 
     })
 }
 
+/// 字号与字重（DIP）。行高由 egui 字体度量决定。
 #[derive(Clone, Copy, Debug)]
 pub struct Type {
-    pub size: i32,
-    pub line: i32,
+    pub size: f32,
     pub weight: i32,
 }
 
 pub const FAMILY: &str = "Microsoft YaHei UI";
 pub const TITLE: Type = Type {
-    size: 24,
-    line: 36,
+    size: 24.0,
     weight: 600,
 };
 pub const HEADING: Type = Type {
-    size: 18,
-    line: 28,
+    size: 18.0,
     weight: 600,
 };
 pub const BODY: Type = Type {
-    size: 14,
-    line: 22,
+    size: 14.0,
     weight: 400,
 };
 pub const STRONG: Type = Type {
+    size: 14.0,
     weight: 600,
-    ..BODY
 };
 pub const CAPTION: Type = Type {
-    size: 12,
-    line: 18,
+    size: 12.0,
     weight: 400,
 };
+/// 标题栏品牌名称：介于 HEADING 与 TITLE 之间，配 36 DIP 图标在 216 DIP 侧栏头中留出足够上边距。
+pub const BRAND: Type = Type {
+    size: 20.0,
+    weight: 600,
+};
 
-pub const SPACE: [i32; 7] = [0, 4, 8, 12, 16, 24, 32];
-pub const FOCUS_WIDTH: i32 = 2;
-pub const FOCUS_OFFSET: i32 = 2;
-pub const RADIUS: i32 = 6;
-pub const GLYPH: i32 = 16;
-pub const MASCOT: i32 = 128;
-pub const CLIENT: (i32, i32) = (960, 640);
-pub const MIN_CLIENT: (i32, i32) = (360, 300);
-pub const TRANSITION_MS: u32 = 120;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub enum Density {
-    #[default]
-    Regular,
-    Compact,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Metrics {
-    pub control: i32,
-    pub row: i32,
-    pub inset: i32,
-    pub gap: i32,
-}
-
-impl Density {
-    pub const fn metrics(self) -> Metrics {
-        match self {
-            Self::Regular => Metrics {
-                control: 36,
-                row: 60,
-                inset: SPACE[5],
-                gap: SPACE[3],
-            },
-            Self::Compact => Metrics {
-                control: 32,
-                row: 52,
-                inset: SPACE[4],
-                gap: SPACE[2],
-            },
-        }
-    }
-}
-
-/// 缩放绝对边界后再作差。负值（如字体高度）也按最近像素取整。
-#[derive(Clone, Copy, Debug)]
-pub struct Scale(u32);
-
-impl Scale {
-    pub const fn new(dpi: u32) -> Self {
-        Self(if dpi == 0 { 96 } else { dpi })
-    }
-
-    pub fn px(self, dip: i32) -> i32 {
-        let x = i64::from(dip) * i64::from(self.0);
-        ((x + x.signum() * 48) / 96).clamp(i32::MIN as i64, i32::MAX as i64) as i32
-    }
-}
+pub const SPACE: [f32; 7] = [0.0, 4.0, 8.0, 12.0, 16.0, 24.0, 32.0];
+pub const RADIUS: u8 = 8;
+pub const FOCUS_WIDTH: f32 = 2.0;
+pub(super) const GLYPH_STROKE: f32 = 1.5;
+/// 融合标题栏高度：容纳 36 DIP 品牌图标（上下各留 18 DIP，上边距不挤）与 20 DIP 名称。
+pub const TITLEBAR: f32 = 72.0;
+pub const CAPTION_BUTTON: f32 = 46.0;
+/// 宽窗左侧栏宽度；宽窗时标题栏品牌（图标 + 文字）在这 216 DIP 内水平居中。
+pub const RAIL_WIDTH: f32 = 216.0;
+/// 标题栏品牌图标边长：标题栏高 72 DIP，上下各留 18 DIP，不贴窗口上沿。
+pub const BRAND_MARK: f32 = 36.0;
+/// 初始与最小客户区（含 72 DIP 融合标题栏）。
+pub const CLIENT: (f32, f32) = (920.0, 600.0);
+pub const MIN_CLIENT: (f32, f32) = (360.0, 340.0);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn luminance(ink: Ink) -> f64 {
-        let [r, g, b, _] = ink.color_ref().to_le_bytes();
+        let [r, g, b, _] = ink.0.to_le_bytes();
         let linear = |byte: u8| {
             let v = f64::from(byte) / 255.;
             if v <= 0.04045 {
@@ -245,21 +208,18 @@ mod tests {
         assert_eq!(resolve(Theme::System, false, None).text, LIGHT.text);
         assert_eq!(resolve(Theme::Light, true, None).text, LIGHT.text);
         assert_eq!(resolve(Theme::Dark, false, Some(LIGHT)).text, LIGHT.text);
-        assert_eq!(c(0x123456).color_ref(), 0x563412);
+        assert_eq!(c(0x123456).color32(), Color32::from_rgb(0x12, 0x34, 0x56));
     }
 
     #[test]
     fn sizes_and_targets_stay_readable() {
-        for (dpi, expected) in [(0, 14), (96, 14), (120, 18), (144, 21), (192, 28)] {
-            let scale = Scale::new(dpi);
-            assert_eq!(scale.px(BODY.size), expected);
-            assert_eq!(scale.px(-BODY.size), -expected);
-            for density in [Density::Regular, Density::Compact] {
-                let m = density.metrics();
-                assert!(m.control >= 32 && m.row >= BODY.line + CAPTION.line + SPACE[2]);
-                assert!(m.gap >= 2 * (FOCUS_OFFSET + FOCUS_WIDTH));
-                assert!(m.inset >= m.gap);
-            }
-        }
+        let tag = std::hint::black_box("readable");
+        let sizes = std::hint::black_box([BODY.size, CAPTION.size, TITLE.size, SPACE[2], SPACE[6]]);
+        let (client, minimum) = std::hint::black_box((CLIENT, MIN_CLIENT));
+        let radius = std::hint::black_box(RADIUS);
+        assert!(tag.is_empty() || sizes[0] >= sizes[1] && sizes[2] >= sizes[0]);
+        assert!(sizes[4] > sizes[3]);
+        assert!(radius > 0);
+        assert!(client.0 >= minimum.0 && client.1 >= minimum.1);
     }
 }

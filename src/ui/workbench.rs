@@ -1,371 +1,1341 @@
-//! 主窗口只读应用状态；同步 Win32 操作不持有 &mut AppContext。
-//! 子控件可重入发送 WM_DRAWITEM，绘制只借用已完成的布局快照。
-mod commands;
-mod controls;
-pub(crate) use commands::{on_command, pretranslate};
+//! 主窗口界面状态与事件分发：只读应用状态渲染，收集用户意图后再修改应用状态。
 
 use super::{
-    dialog,
-    draw::{self, ButtonState, Canvas, Style},
-    layout::{self, Bounds, Layout},
-    surface, system,
-    tokens::Scale,
+    actions::{self, Actions, Confirmation, Target},
+    analysis_page, board, capability, dialogs, menu, proxy_page, system, theme,
+    theme::Fonts,
+    tokens::{self as t, Palette},
     view::{self, Mode},
+    widgets::{self, BtnKind},
 };
 use crate::{
-    AppContext,
-    app::{
-        Workbench,
-        types::{InstallView, PlatformState},
+    app::{App, Workbench, official},
+    core::model::{PlatformId, PlatformKind},
+};
+use eframe::egui::{
+    self, Align, Align2, Frame, Key, Layout, Margin, Pos2, Rect, Role, Sense, TextureHandle,
+    TextureOptions, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
+};
+use eframe::egui::{ResizeDirection, ViewportCommand as Cmd};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MenuKind {
+    Installation,
+    Picker,
+    Manage,
+    More,
+}
+
+/// 与具体平台无关的顶层工具页面。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ToolPage {
+    Analysis,
+    Proxy,
+}
+
+pub(crate) struct OpenMenu {
+    pub kind: MenuKind,
+    pub state: menu::State,
+}
+
+#[derive(Clone)]
+pub(crate) enum Modal {
+    Confirm {
+        conf: Confirmation,
+        focus: bool,
     },
-    core::model::{CheckinState, PlatformId},
-    wide,
-};
-use controls::Controls;
-use std::{
-    cell::{Cell, OnceCell, RefCell},
-    ptr,
-};
-use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{CreateSolidBrush, DT_LEFT, DeleteObject, HBRUSH, HDC, InvalidateRect},
-    UI::{
-        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
-        HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus},
-        WindowsAndMessaging::*,
+    ClaimPlan {
+        platform: PlatformId,
+        account_id: String,
+        account_label: String,
+        offers: Vec<crate::core::model::ClaimOffer>,
+        focus: bool,
     },
-};
-
-const ID_REFRESH: u32 = 101;
-const ID_IMPORT: u32 = 102;
-const ID_ADD: u32 = 103;
-const ID_CLAIM: u32 = 104;
-const ID_SWITCH: u32 = 105;
-const ID_RENAME: u32 = 106;
-const ID_REMOVE: u32 = 107;
-const ID_MORE: u32 = 108;
-const ID_PICKER: u32 = 109;
-const ID_MANAGE: u32 = 110;
-const ID_SUBTITLE: u32 = 111;
-const ID_NOTICE: u32 = 112;
-const ID_EMPTY: u32 = 113;
-const ID_PLATFORM_BASE: u32 = 200;
-const ID_LIST: u32 = 300;
-
-#[derive(Default)]
-pub(crate) struct WorkbenchUi {
-    controls: OnceCell<Controls>,
-    layout: RefCell<Option<Layout>>,
-    brush: Cell<HBRUSH>,
-    items: RefCell<Vec<(String, String)>>,
-    modal: Cell<bool>,
+    Rename {
+        target: Target,
+        text: String,
+        focus: bool,
+    },
+    ApiAccount {
+        platform: PlatformId,
+        label: String,
+        base_url: String,
+        api_key: String,
+        model: String,
+        focus: bool,
+    },
 }
 
-#[derive(Debug)]
-struct Actions {
-    mode: Mode,
-    refresh: bool,
-    import: bool,
-    add: bool,
-    manage: bool,
-    switch: bool,
-    claim: bool,
-    unverified: bool,
-    open_label: &'static str,
-    claim_label: &'static str,
+pub(crate) struct RowDrag {
+    pub platform: PlatformId,
+    pub keys: Vec<String>,
+    pub source: usize,
+    pub start: Pos2,
+    pub moved: bool,
+    pub drop: Option<(usize, bool)>,
 }
 
-impl Actions {
-    fn new(id: PlatformId, s: &PlatformState) -> Self {
-        let mode = view::mode(id);
-        let account = view::selected(s);
-        let unlocked = s.global_busy.is_none() && s.busy.is_empty() && !s.accounts_loading;
-        let ready = unlocked && s.accounts_error.is_none();
-        let installed = matches!(s.install, InstallView::Present(_));
-        let current = mode == Mode::Accounts && account.is_some_and(|a| a.current);
-        let running = current && matches!(&s.install, InstallView::Present(i) if i.running);
-        let manage = mode != Mode::Guide && ready && account.is_some();
-        let status = account.and_then(|a| s.statuses.get(&a.id));
-        let claimed = status.is_some_and(|v| v.checkin == CheckinState::Claimed);
-        let checking = status.is_some_and(|v| v.loading);
-        let open_label = if mode == Mode::Profiles {
-            "打开终端"
-        } else if running {
-            "正在使用"
-        } else if current {
-            "启动客户端"
-        } else {
-            "切换并启动"
-        };
-        let unverified = !status.is_some_and(|v| v.checkin == CheckinState::Available);
-        let claim_label = if checking {
-            "查询中"
-        } else if claimed {
-            "今日已领取"
-        } else if !unverified {
-            "领取积分"
-        } else {
-            "尝试领取"
-        };
-        Self {
-            mode,
-            refresh: unlocked && !s.statuses.values().any(|v| v.loading),
-            import: mode == Mode::Accounts && ready,
-            add: mode != Mode::Guide && ready && installed,
-            manage,
-            switch: manage && installed && !running,
-            claim: manage && mode == Mode::Accounts && !claimed && !checking,
-            open_label,
-            claim_label,
-            unverified,
-        }
-    }
+#[derive(Clone)]
+pub(crate) enum UiEvent {
+    SelectPlatform(PlatformId),
+    SelectAccount(PlatformId, String),
+    ToggleCodexNav,
+    ClaimAll(PlatformId),
+    ClaimChoose(PlatformId, String, String),
+    CodexUsage(PlatformId, String),
+    CodexDesktop(PlatformId),
+    MiniMaxPage(PlatformId, official::MiniMaxPage),
+    MiniMaxOAuth(PlatformId),
+    MiniMaxOAuthCancel(PlatformId),
+    MiniMaxOAuthOpen(PlatformId),
+    OAuthOpen(PlatformId),
+    OAuthCancel(PlatformId),
+    OAuthSubmit(PlatformId, String),
+    UseResetCredit(PlatformId, String, String),
+    CloseResetCards(PlatformId),
+    ApiAccountSubmit(PlatformId, String, String, String, String),
+    SelectTool(ToolPage),
+    RefreshAnalysis,
+    ProxyStart,
+    ProxyStop,
+    ProxyNextStrategy,
+    ProxyNewKey,
+    ProxySetPort(u16),
+    Action(u32, Target),
+    Reorder(PlatformId, crate::app::Place),
+    Confirm(Confirmation),
+    RenameCommit(Target, String),
 }
 
-impl WorkbenchUi {
-    pub(crate) fn attach(&self, hwnd: HWND, wb: &Workbench) -> bool {
-        let Some(controls) = Controls::create(hwnd, wb) else {
-            return false;
-        };
-        if self.controls.set(controls).is_err() {
-            return false;
-        }
-        self.relayout(hwnd, wb);
-        true
-    }
-    pub(crate) fn relayout(&self, hwnd: HWND, wb: &Workbench) {
-        let Some(ctl) = self.controls.get() else {
-            return;
-        };
-        let mut client = RECT::default();
-        // SAFETY: 所有句柄属于同一窗口线程，查询结果为物理像素。
-        let dpi = unsafe {
-            GetClientRect(hwnd, &mut client);
-            GetDpiForWindow(hwnd)
-        };
-        if client.right <= 0 || client.bottom <= 0 {
-            return;
-        }
-        let l = layout::compute(
-            client.right,
-            client.bottom,
-            Scale::new(dpi),
-            ctl.platforms.len(),
+pub(crate) struct UiState {
+    pub(crate) fonts: Fonts,
+    icon: Option<TextureHandle>,
+    brand: Option<TextureHandle>,
+    pub(crate) menu: Option<OpenMenu>,
+    pub(crate) modal: Option<Modal>,
+    pub(crate) drag: Option<RowDrag>,
+    /// 左侧栏 Codex 分组是否展开（账号 / 分析 / API 反代）。
+    pub(super) codex_nav_expanded: bool,
+    pub(crate) oauth_input: String,
+    pub(crate) tool: Option<ToolPage>,
+    pub(crate) analysis_metric_cost: bool,
+    proxy_port_text: String,
+    proxy_port_synced: bool,
+    last_dark: Option<bool>,
+    last_contrast: Option<bool>,
+    last_poll: std::time::Instant,
+}
+
+impl UiState {
+    pub(crate) fn new(ctx: &egui::Context) -> Self {
+        let fonts = theme::install_fonts(ctx);
+        let icon = load_texture(
+            ctx,
+            "perch-mascot",
+            include_bytes!("../../assets/perch.png"),
         );
-        self.layout.replace(Some(l));
-        self.sync(hwnd, wb);
-    }
-    pub(crate) fn theme_changed(&self) {
-        let brush = self.brush.replace(ptr::null_mut());
-        // SAFETY: 只删除本实例持有的画刷，不删除系统画刷。
-        if !brush.is_null() {
-            unsafe {
-                DeleteObject(brush);
-            }
+        // 标题栏只画 24 DIP：用 96 px 小尺寸专稿，避免把 768 px 大图直接缩小后糊成一团。
+        let brand = load_texture(
+            ctx,
+            "perch-brand",
+            include_bytes!("../../assets/perch-small.png"),
+        );
+        Self {
+            fonts,
+            icon,
+            brand,
+            menu: None,
+            modal: None,
+            drag: None,
+            codex_nav_expanded: true,
+            oauth_input: String::new(),
+            tool: None,
+            analysis_metric_cost: true,
+            proxy_port_text: String::new(),
+            proxy_port_synced: false,
+            last_dark: None,
+            last_contrast: None,
+            last_poll: std::time::Instant::now(),
         }
     }
-    pub(crate) fn list_background(&self) -> HBRUSH {
-        if self.brush.get().is_null() {
-            // SAFETY: 画刷在换色或窗口销毁时释放。
-            self.brush
-                .set(unsafe { CreateSolidBrush(system::palette().surface.color_ref()) });
-        }
-        self.brush.get()
+
+    pub(crate) fn icon_id(&self) -> Option<egui::TextureId> {
+        self.icon.as_ref().map(TextureHandle::id)
     }
-    pub(crate) fn sync(&self, hwnd: HWND, wb: &Workbench) {
-        let (Some(ctl), Some(s), Some(l)) = (
-            self.controls.get(),
-            wb.active_state(),
-            self.layout.borrow().clone(),
-        ) else {
-            return;
-        };
-        let id = wb.active();
-        let actions = Actions::new(id, s);
-        let rows = actions.mode != Mode::Guide && !s.accounts.is_empty();
-        // SAFETY: 仅同步现有 HWND 的状态；列表内的字符串由 LISTBOX 复制，不保留借用。
-        unsafe {
-            let focus = GetFocus();
-            let had_focus = IsChild(hwnd, focus) != 0;
-            ctl.update(wb, s, &l, &actions, rows);
-            let items = if rows {
-                s.accounts
-                    .iter()
-                    .map(|a| {
-                        (
-                            a.id.clone(),
-                            view::accessible_row(
-                                actions.mode,
-                                a,
-                                s.statuses.get(&a.id),
-                                s.busy.get(&a.id).copied(),
-                            ),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let list = ctl.list;
-            let selected = items
-                .iter()
-                .position(|(id, _)| Some(id) == s.selected.as_ref())
-                .unwrap_or(usize::MAX);
-            let rebuild = items != *self.items.borrow();
-            if rebuild {
-                let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
-                let anchor = self
-                    .items
-                    .borrow()
-                    .get(top)
-                    .and_then(|(id, _)| items.iter().position(|(item, _)| item == id));
-                let old_selected = self
-                    .items
-                    .borrow()
-                    .get(SendMessageW(list, LB_GETCURSEL, 0, 0) as usize)
-                    .map(|(id, _)| id.clone());
-                SendMessageW(list, LB_RESETCONTENT, 0, 0);
-                for (i, (_, label)) in items.iter().enumerate() {
-                    if SendMessageW(list, LB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM)
-                        != i as isize
-                    {
-                        // 不允许部分创建失败后行号指向另一个账号。
-                        SendMessageW(list, LB_RESETCONTENT, 0, 0);
-                        self.items.replace(Vec::new());
-                        return;
-                    }
-                }
-                self.items.replace(items);
-                SendMessageW(list, LB_SETCURSEL, selected, 0);
-                if old_selected == s.selected
-                    && let Some(top) = anchor
-                {
-                    SendMessageW(list, LB_SETTOPINDEX, top, 0);
-                }
-            } else if SendMessageW(list, LB_GETCURSEL, 0, 0) as usize != selected {
-                SendMessageW(list, LB_SETCURSEL, selected, 0);
-            }
-            if had_focus
-                && IsWindowEnabled(hwnd) != 0
-                && (IsWindowVisible(focus) == 0 || IsWindowEnabled(focus) == 0)
-            {
-                let target = if focus == ctl.picker || ctl.platforms.contains(&focus) || !rows {
-                    ctl.navigator(wb, &l)
-                } else {
-                    list
-                };
-                SetFocus(target);
-            }
-        }
-        self.redraw(hwnd);
+
+    pub(crate) fn brand_id(&self) -> Option<egui::TextureId> {
+        self.brand.as_ref().map(TextureHandle::id)
     }
-    pub(crate) fn redraw(&self, hwnd: HWND) {
-        // SAFETY: 一次失效整个子树，不同步更新 HWND，重绘走正常消息队列。
-        unsafe {
-            InvalidateRect(hwnd, ptr::null(), 0);
-            if let Some(ctl) = self.controls.get() {
-                for child in ctl.all() {
-                    InvalidateRect(child, ptr::null(), 0);
-                }
-            }
+
+    pub(crate) fn show(&mut self, app: &mut App, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let dark = ctx
+            .system_theme()
+            .map_or_else(system::apps_dark, |theme| theme == egui::Theme::Dark);
+        let contrast = system::appearance().contrast;
+        let polled = self.last_poll.elapsed() >= std::time::Duration::from_secs(1);
+        if polled {
+            self.last_poll = std::time::Instant::now();
         }
-    }
-    pub(crate) fn paint(&self, hwnd: HWND, dc: HDC, wb: &Workbench) {
-        let mut client = RECT::default();
-        // SAFETY: 绘制期间 hwnd 与 dc 都属于当前线程。
-        let dpi = unsafe {
-            GetClientRect(hwnd, &mut client);
-            GetDpiForWindow(hwnd)
-        };
-        if let Some(l) = self.layout.borrow().as_ref() {
-            surface::paint_view(dc, &client, l, wb, &system::palette(), dpi);
+        if polled || self.last_dark != Some(dark) || self.last_contrast != Some(contrast) {
+            self.last_dark = Some(dark);
+            self.last_contrast = Some(contrast);
+            system::refresh();
         }
-    }
-    pub(crate) fn on_draw_item(&self, d: &DRAWITEMSTRUCT, wb: &Workbench) {
-        let Some(s) = wb.active_state() else { return };
-        let id = wb.active();
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let p = system::palette();
-        // SAFETY: DRAWITEMSTRUCT、句柄和设备上下文仅在 WM_DRAWITEM 内使用。
-        let c = Canvas {
-            dc: d.hDC,
-            p: &p,
-            dpi: unsafe { GetDpiForWindow(d.hwndItem) },
+        theme::apply(&ctx, &p, dark, self.fonts);
+        let _ = app.drain();
+        let oauth_active = app.workbench().active_state().is_some_and(|state| {
+            state.minimax.oauth().is_some() || state.oauth.is_some() || state.reset_cards.open
+        });
+        if self.modal.is_none() && self.menu.is_none() && !oauth_active {
+            handle_resize(&ctx);
+        }
+        let mut events: Vec<UiEvent> = Vec::new();
+        // 菜单打开时先消费导航/确认键，避免仍持有焦点的背景按钮先抢到 Enter/空格。
+        let menu_keys = if self.menu.is_some() {
+            let mut keys = menu::Keys::default();
+            ctx.input_mut(|i| {
+                keys.escape = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                keys.enter = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                keys.space = i.consume_key(egui::Modifiers::NONE, Key::Space);
+                keys.up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
+                keys.down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+                keys.home = i.consume_key(egui::Modifiers::NONE, Key::Home);
+                keys.end = i.consume_key(egui::Modifiers::NONE, Key::End);
+            });
+            keys
+        } else {
+            menu::Keys::default()
         };
-        let rc = d.rcItem;
-        let b = Bounds::new(rc.left, rc.top, rc.right, rc.bottom);
-        let pressed = d.itemState & ODS_SELECTED != 0;
-        let focused = d.itemState & ODS_FOCUS != 0;
-        let state = ButtonState {
-            pressed,
-            focused,
-            hot: controls::hot(d.hwndItem),
-            disabled: d.itemState & ODS_DISABLED != 0,
-        };
-        match d.CtlID {
-            ID_LIST => {
-                if let Some(a) = s.accounts.get(d.itemID as usize) {
-                    draw::row(
-                        c,
-                        b,
-                        draw::Row {
-                            account: a,
-                            status: s.statuses.get(&a.id),
-                            busy: s.busy.get(&a.id).copied(),
-                            selected: pressed,
-                            focused,
-                            mode: view::mode(id),
-                        },
-                    );
-                } else {
-                    c.box_(b, p.surface);
-                }
+        {
+            let wb = app.workbench();
+            let screen = ctx.content_rect();
+            let count = wb.navigation_ids().len();
+            let wide =
+                screen.width() >= 840.0 && screen.height() >= 156.0 + (count + 3) as f32 * 42.0;
+            let compact = screen.width() < 640.0 || screen.height() < 480.0;
+            let margin = if compact { 16 } else { 24 };
+            let top = if compact { 8 } else { 24 };
+            let tool_page = self.tool;
+            egui::Panel::top("perch-titlebar")
+                .exact_size(t::TITLEBAR)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(p.surface.color32()))
+                .show(ui, |ui| self.titlebar(ui, &p, wide));
+            if wide {
+                egui::Panel::left("perch-rail")
+                    .exact_size(t::RAIL_WIDTH)
+                    .resizable(false)
+                    .frame(Frame::new().fill(p.canvas.color32()))
+                    .show(ui, |ui| self.rail(ui, &p, wb, tool_page, &mut events));
             }
-            ID_EMPTY => surface::empty(c, b, id, s),
-            ID_NOTICE => surface::notice(c, b, id, s),
-            ID_SUBTITLE => {
-                c.box_(b, p.surface);
-                c.line(
-                    b,
-                    &view::install(id, s),
-                    super::tokens::CAPTION,
-                    p.secondary,
-                    DT_LEFT,
+            egui::CentralPanel::no_frame()
+                .frame(Frame::new().fill(p.surface.color32()).inner_margin(Margin {
+                    left: margin,
+                    right: margin,
+                    top,
+                    bottom: 12,
+                }))
+                .show(ui, |ui| {
+                    if let Some(page) = tool_page {
+                        if !wide {
+                            let resp = widgets::button(
+                                ui,
+                                &p,
+                                self.fonts,
+                                "选择平台",
+                                BtnKind::Picker,
+                                true,
+                            );
+                            if widgets::activated(ui, &resp) {
+                                self.menu = Some(OpenMenu {
+                                    kind: MenuKind::Picker,
+                                    state: menu::State {
+                                        anchor: resp.rect,
+                                        ..Default::default()
+                                    },
+                                });
+                            }
+                            ui.add_space(t::SPACE[2]);
+                        }
+                        match page {
+                            ToolPage::Analysis => analysis_page::show(
+                                ui,
+                                &p,
+                                self.fonts,
+                                app.analysis_snapshot(),
+                                app.analysis_loading(),
+                                app.analysis_error(),
+                                &mut self.analysis_metric_cost,
+                                &mut events,
+                            ),
+                            ToolPage::Proxy => {
+                                let view = app.proxy_view();
+                                proxy_page::show(
+                                    ui,
+                                    &p,
+                                    self.fonts,
+                                    &view,
+                                    &mut self.proxy_port_text,
+                                    &mut self.proxy_port_synced,
+                                    &mut events,
+                                );
+                            }
+                        }
+                    } else {
+                        board::central(ui, &p, wb, self, &mut events, wide, compact)
+                    }
+                });
+            if tool_page.is_none()
+                && self.modal.is_none()
+                && self.menu.is_none()
+                && !oauth_active
+                && ctx.input(|i| i.key_pressed(Key::F5))
+                && let Some(target) = Target::read(wb)
+            {
+                events.push(UiEvent::Action(actions::ID_REFRESH, target));
+            }
+            if self.menu.is_some() {
+                self.show_menu(&ctx, &p, wb, menu_keys, &mut events);
+            }
+            if tool_page.is_none() {
+                let icon = self.icon_id();
+                let oauth = app
+                    .workbench()
+                    .active_state()
+                    .and_then(|state| state.minimax.oauth().cloned())
+                    .map(|view| (wb.active(), view));
+                let generic_oauth = app
+                    .workbench()
+                    .active_state()
+                    .and_then(|state| state.oauth.clone())
+                    .map(|view| (wb.active(), view));
+                let reset_cards = app
+                    .workbench()
+                    .active_state()
+                    .filter(|state| state.reset_cards.open)
+                    .map(|state| (wb.active(), state.reset_cards.clone()));
+                dialogs::show(
+                    &ctx,
+                    &p,
+                    self.fonts,
+                    icon.as_ref(),
+                    &mut self.modal,
+                    oauth.as_ref(),
+                    generic_oauth.as_ref(),
+                    reset_cards.as_ref(),
+                    &mut self.oauth_input,
+                    &mut events,
                 );
             }
-            ID_PLATFORM_BASE..ID_LIST => {
-                if let Some(target) = wb.platform_ids().nth((d.CtlID - ID_PLATFORM_BASE) as usize) {
-                    draw::platform(c, b, target, target == id, state);
+        }
+        if !events.is_empty() {
+            for event in events {
+                self.apply(app, event);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn titlebar(&mut self, ui: &mut Ui, p: &Palette, wide: bool) {
+        let ctx = ui.ctx().clone();
+        let bar = ui.max_rect();
+        if wide {
+            ui.painter().rect_filled(
+                Rect::from_min_max(bar.min, pos2(bar.left() + t::RAIL_WIDTH, bar.bottom())),
+                0.0,
+                p.canvas.color32(),
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(bar.left() + t::RAIL_WIDTH - 0.5, bar.top()),
+                    pos2(bar.left() + t::RAIL_WIDTH - 0.5, bar.bottom()),
+                ],
+                egui::Stroke::new(1.0, p.divider.color32()),
+            );
+        }
+        // 宽窗时品牌（图标 + 「栖木」）在左侧栏整幅宽度内水平居中、标题栏内垂直居中；
+        // 窄窗没有侧栏，靠左留白即可。先量文字宽度，再按整体宽度求居中起点。
+        // 名称用 BRAND（20 / 600），图标 36 DIP：做成明确的侧栏垛头，上下各留 18 DIP。
+        let ink = p.text.color32();
+        let title =
+            ui.painter()
+                .layout_no_wrap("栖木".to_owned(), self.fonts.strong(t::BRAND.size), ink);
+        let gap = t::SPACE[3];
+        let cluster = t::BRAND_MARK + gap + title.size().x;
+        let left = if wide {
+            bar.left() + ((t::RAIL_WIDTH - cluster) / 2.0).max(t::SPACE[4])
+        } else {
+            bar.left() + t::SPACE[4]
+        };
+        let mark = Rect::from_min_size(
+            pos2(left, bar.center().y - t::BRAND_MARK / 2.0),
+            vec2(t::BRAND_MARK, t::BRAND_MARK),
+        );
+        widgets::mascot(ui, self.brand_id().as_ref(), mark, p);
+        // 雅黑中文字形墨迹中心比行盒中心低约 1 DIP，上移一点做视觉居中。
+        ui.painter().galley(
+            pos2(
+                mark.right() + gap,
+                bar.center().y - 1.0 - title.size().y / 2.0,
+            ),
+            title,
+            ink,
+        );
+        let buttons_left = bar.right() - 3.0 * t::CAPTION_BUTTON;
+        let drag_rect =
+            Rect::from_min_max(bar.min, pos2(buttons_left.max(bar.left()), bar.bottom()));
+        let drag = ui.interact(
+            drag_rect,
+            ui.make_persistent_id("perch-titlebar-drag"),
+            Sense::click_and_drag(),
+        );
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maxed));
+        }
+        let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let close_rect =
+            Rect::from_min_max(pos2(bar.right() - t::CAPTION_BUTTON, bar.top()), bar.max);
+        let max_rect = Rect::from_min_max(
+            pos2(bar.right() - 2.0 * t::CAPTION_BUTTON, bar.top()),
+            pos2(bar.right() - t::CAPTION_BUTTON, bar.bottom()),
+        );
+        let min_rect = Rect::from_min_max(
+            pos2(bar.right() - 3.0 * t::CAPTION_BUTTON, bar.top()),
+            pos2(bar.right() - 2.0 * t::CAPTION_BUTTON, bar.bottom()),
+        );
+        if widgets::caption_button(ui, p, min_rect, 0, "最小化").clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        let max_label = if maxed { "还原" } else { "最大化" };
+        if widgets::caption_button(ui, p, max_rect, if maxed { 3 } else { 1 }, max_label).clicked()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maxed));
+        }
+        if widgets::caption_button(ui, p, close_rect, 2, "关闭").clicked() {
+            // 点击关闭收进系统托盘（反代/分析等继续运行）；真正退出在托盘右键菜单。
+            if crate::core::tray::active() {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                crate::core::tray::notify_hidden();
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+        }
+    }
+
+    fn rail(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        wb: &Workbench,
+        tool_page: Option<ToolPage>,
+        events: &mut Vec<UiEvent>,
+    ) {
+        let fonts = self.fonts;
+        let codex_expanded = self.codex_nav_expanded;
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(widgets::rich(
+                "平台",
+                fonts.regular(t::CAPTION.size),
+                p.secondary.color32(),
+            ));
+        });
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let active = wb.active();
+        for id in wb.navigation_ids() {
+            if id.kind == PlatformKind::Codex {
+                let account_active = tool_page.is_none() && active == id;
+                let child_active = account_active
+                    || matches!(tool_page, Some(ToolPage::Analysis | ToolPage::Proxy));
+                // Codex 分组标题：点击折叠/展开子页面，不直接切换平台。
+                let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
+                let row_id = ui.make_persistent_id(("rail-group", id.kind));
+                let resp = ui.interact(rect, row_id, Sense::click());
+                let mut label = String::from("Codex 分组");
+                label.push_str(if codex_expanded {
+                    "，已展开"
+                } else {
+                    "，已折叠"
+                });
+                resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &label));
+                let body = rect.shrink2(vec2(8.0, 2.0));
+                if resp.hovered() {
+                    ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+                }
+                let ink = if child_active {
+                    p.accent.color32()
+                } else {
+                    p.text.color32()
+                };
+                widgets::label_at(
+                    ui,
+                    pos2(rect.left() + 24.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Codex",
+                    if child_active {
+                        fonts.strong(t::BODY.size)
+                    } else {
+                        fonts.regular(t::BODY.size)
+                    },
+                    ink,
+                );
+                let arrow = pos2(rect.right() - 22.0, rect.center().y);
+                let arrow_ink = if child_active || resp.hovered() {
+                    p.accent.color32()
+                } else {
+                    p.secondary.color32()
+                };
+                if codex_expanded {
+                    widgets::arrow_down(ui, arrow, arrow_ink);
+                } else {
+                    widgets::arrow_right(ui, arrow, arrow_ink);
+                }
+                if widgets::activated(ui, &resp) {
+                    resp.request_focus();
+                    events.push(UiEvent::ToggleCodexNav);
+                }
+                if codex_expanded {
+                    let children: [(&str, Option<ToolPage>, &str); 3] = [
+                        ("账号", None, "Codex 账号"),
+                        ("分析", Some(ToolPage::Analysis), "Codex 分析"),
+                        ("API 反代", Some(ToolPage::Proxy), "Codex API 反代"),
+                    ];
+                    for (index, (child_label, page, accessible_name)) in
+                        children.into_iter().enumerate()
+                    {
+                        let is_active = match page {
+                            None => account_active,
+                            Some(page) => tool_page == Some(page),
+                        };
+                        let (rect, _) = ui.allocate_exact_size(vec2(216.0, 36.0), Sense::hover());
+                        let row_id = ui.make_persistent_id(("rail-codex-child", index));
+                        let resp = ui.interact(rect, row_id, Sense::click());
+                        let mut accessible = accessible_name.to_string();
+                        if is_active {
+                            accessible.push_str("，当前页面");
+                        }
+                        resp.widget_info(move || {
+                            WidgetInfo::selected(Role::ListItem, true, is_active, &accessible)
+                        });
+                        let body = rect.shrink2(vec2(8.0, 2.0));
+                        if is_active {
+                            ui.painter()
+                                .rect_filled(body, t::RADIUS, p.selected.color32());
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+                        }
+                        if is_active {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    pos2(body.left() + 2.0, rect.center().y - 8.0),
+                                    vec2(3.0, 16.0),
+                                ),
+                                2.0,
+                                p.accent.color32(),
+                            );
+                        }
+                        let ink = if is_active {
+                            p.accent.color32()
+                        } else {
+                            p.text.color32()
+                        };
+                        widgets::label_at(
+                            ui,
+                            pos2(rect.left() + 42.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            child_label,
+                            if is_active {
+                                fonts.strong(t::BODY.size)
+                            } else {
+                                fonts.regular(t::BODY.size)
+                            },
+                            ink,
+                        );
+                        if widgets::activated(ui, &resp) {
+                            resp.request_focus();
+                            if !is_active {
+                                match page {
+                                    None => events.push(UiEvent::SelectPlatform(id)),
+                                    Some(page) => events.push(UiEvent::SelectTool(page)),
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let is_active = tool_page.is_none() && id == active;
+            let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
+            let row_id = ui.make_persistent_id(("rail-row", id.kind));
+            let resp = ui.interact(rect, row_id, Sense::click());
+            let mut label = view::platform_label(id);
+            if is_active {
+                label.push_str("，当前平台");
+            }
+            resp.widget_info(move || WidgetInfo::selected(Role::ListItem, true, is_active, &label));
+            let body = rect.shrink2(vec2(8.0, 2.0));
+            if is_active {
+                ui.painter()
+                    .rect_filled(body, t::RADIUS, p.selected.color32());
+            } else if resp.hovered() {
+                ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+            }
+            if is_active {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        pos2(body.left() + 2.0, rect.center().y - 9.0),
+                        vec2(3.0, 18.0),
+                    ),
+                    2.0,
+                    p.accent.color32(),
+                );
+            }
+            let ink = if is_active {
+                p.accent.color32()
+            } else {
+                p.text.color32()
+            };
+            widgets::label_at(
+                ui,
+                pos2(rect.left() + 24.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                id.label(),
+                if is_active {
+                    fonts.strong(t::BODY.size)
+                } else {
+                    fonts.regular(t::BODY.size)
+                },
+                ink,
+            );
+            if widgets::activated(ui, &resp) {
+                resp.request_focus();
+                if !is_active {
+                    events.push(UiEvent::SelectPlatform(id));
                 }
             }
-            _ => {
-                let style = match d.CtlID {
-                    ID_SWITCH => Style::Primary,
-                    ID_CLAIM => Style::Secondary,
-                    ID_REFRESH => Style::Refresh,
-                    ID_PICKER => Style::Picker,
-                    ID_MORE | ID_MANAGE => Style::Menu,
-                    ID_ADD if s.accounts.is_empty() => Style::Primary,
-                    ID_ADD => Style::Add,
-                    _ => Style::Quiet,
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.label(widgets::rich(
+                    "栖木 0.1.0",
+                    fonts.regular(t::CAPTION.size),
+                    p.secondary.color32(),
+                ));
+            });
+            if !fonts.has_cjk {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(widgets::rich(
+                        "未找到系统中文字体",
+                        fonts.regular(t::CAPTION.size),
+                        p.warning.color32(),
+                    ));
+                });
+            }
+        });
+    }
+
+    fn show_menu(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        wb: &Workbench,
+        keys: menu::Keys,
+        events: &mut Vec<UiEvent>,
+    ) {
+        let Some(open) = self.menu.as_mut() else {
+            return;
+        };
+        let kind = open.kind;
+        let target = Target::read(wb).unwrap_or(Target {
+            platform: wb.active(),
+            account: None,
+        });
+        let items = menu_items(kind, wb);
+        let fonts = self.fonts;
+        let window = ctx.content_rect();
+        let outcome = menu::show(ctx, p, fonts, &mut open.state, &items, window, keys);
+        match outcome {
+            menu::Outcome::Stay => {}
+            menu::Outcome::Dismiss => self.menu = None,
+            menu::Outcome::Choose(id) => {
+                self.menu = None;
+                if kind == MenuKind::Picker {
+                    if id == actions::ID_TOOL_ANALYSIS {
+                        events.push(UiEvent::SelectTool(ToolPage::Analysis));
+                    } else if id == actions::ID_TOOL_PROXY {
+                        events.push(UiEvent::SelectTool(ToolPage::Proxy));
+                    } else if let Some(index) = id
+                        .checked_sub(actions::ID_PLATFORM_BASE)
+                        .map(|i| i as usize)
+                        && let Some(platform) = wb.navigation_ids().nth(index)
+                    {
+                        events.push(UiEvent::SelectPlatform(platform));
+                    }
+                } else {
+                    events.push(UiEvent::Action(id, target));
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, app: &mut App, event: UiEvent) {
+        match event {
+            UiEvent::SelectPlatform(platform) => {
+                self.drag = None;
+                self.menu = None;
+                self.tool = None;
+                app.select_platform(platform);
+            }
+            UiEvent::SelectTool(page) => {
+                self.drag = None;
+                self.menu = None;
+                self.tool = Some(page);
+                if page == ToolPage::Analysis
+                    && app.analysis_snapshot().is_none()
+                    && !app.analysis_loading()
+                {
+                    app.request_analysis();
+                }
+            }
+            UiEvent::RefreshAnalysis => app.request_analysis(),
+            UiEvent::ProxyStart => app.proxy_start(),
+            UiEvent::ProxyStop => app.proxy_stop(),
+            UiEvent::ProxyNextStrategy => app.proxy_next_strategy(),
+            UiEvent::ProxyNewKey => app.proxy_new_key(),
+            UiEvent::ProxySetPort(port) => {
+                self.proxy_port_synced = false;
+                app.proxy_set_port(port);
+            }
+            UiEvent::SelectAccount(platform, id) => {
+                // 同一帧可能还有切换平台或区服的意图；相同账号 ID 不代表相同账号。
+                if app.workbench().active() == platform {
+                    app.select_account(Some(&id));
+                }
+            }
+            UiEvent::ToggleCodexNav => {
+                self.codex_nav_expanded = !self.codex_nav_expanded;
+            }
+            UiEvent::MiniMaxPage(platform, page) => {
+                if self.modal.is_none() && self.menu.is_none() && self.drag.is_none() {
+                    app.open_minimax_page(platform, page);
+                }
+            }
+            UiEvent::MiniMaxOAuth(platform) => {
+                if self.modal.is_none() && self.menu.is_none() && self.drag.is_none() {
+                    app.start_minimax_oauth(platform);
+                }
+            }
+            UiEvent::MiniMaxOAuthCancel(platform) => app.cancel_minimax_oauth(platform),
+            UiEvent::MiniMaxOAuthOpen(platform) => app.open_minimax_oauth_page(platform),
+            UiEvent::CodexDesktop(platform) => {
+                if self.modal.is_none() && self.menu.is_none() && self.drag.is_none() {
+                    app.open_codex_desktop(platform);
+                }
+            }
+            UiEvent::CodexUsage(platform, id) => {
+                if app.workbench().active() == platform
+                    && self.modal.is_none()
+                    && self.menu.is_none()
+                    && self.drag.is_none()
+                {
+                    app.codex_usage(&id);
+                }
+            }
+            UiEvent::OAuthOpen(platform) => app.open_oauth_url(platform),
+            UiEvent::OAuthCancel(platform) => {
+                self.oauth_input.clear();
+                app.cancel_oauth(platform);
+            }
+            UiEvent::OAuthSubmit(platform, code) => {
+                self.oauth_input.clear();
+                app.submit_oauth(platform, code);
+            }
+            UiEvent::UseResetCredit(platform, account_id, credit_id) => {
+                if app.workbench().active() == platform
+                    && self.modal.is_none()
+                    && self.menu.is_none()
+                {
+                    app.use_reset_credit(&account_id, &credit_id);
+                }
+            }
+            UiEvent::CloseResetCards(platform) => app.close_reset_cards(platform),
+            UiEvent::ApiAccountSubmit(platform, label, base_url, api_key, model) => {
+                app.add_api_account(platform, label, base_url, api_key, model);
+            }
+            UiEvent::ClaimAll(id) => {
+                if self.menu.is_none() && self.modal.is_none() && self.drag.is_none() {
+                    app.claim_all(id);
+                }
+            }
+            UiEvent::ClaimChoose(platform, account_id, plan_id) => {
+                if app.workbench().active() == platform && app.workbench().display_state().is_some()
+                {
+                    app.claim_offer(&account_id, &plan_id);
+                }
+            }
+            UiEvent::Reorder(platform, place) => app.reorder(platform, place),
+            UiEvent::Action(id, target) => self.dispatch_action(app, id, target),
+            UiEvent::Confirm(conf) => {
+                self.modal = None;
+                let valid = actions::still_valid(app.workbench(), &conf).is_some();
+                if !valid {
+                    return;
+                }
+                match conf.action {
+                    actions::ID_ADD | actions::ID_PROFILE_ADD => app.add_account(),
+                    actions::ID_ADD_CLOSE => app.close_and_add_account(),
+                    actions::ID_EXPORT_ACCOUNTS => app.export_accounts(conf.target.platform),
+                    id => {
+                        if let Some(account) = &conf.target.account {
+                            match id {
+                                actions::ID_SWITCH => app.switch_account(&account.id),
+                                actions::ID_SWITCH_CLOSE => {
+                                    app.close_and_switch_account(&account.id)
+                                }
+                                actions::ID_CLAIM => app.claim_daily(&account.id),
+                                actions::ID_REMOVE => app.remove_account(&account.id),
+                                actions::ID_PROFILE_LOGIN => app.begin_profile_login(&account.id),
+                                actions::ID_WARMUP => app.warmup_account(&account.id),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            UiEvent::RenameCommit(target, text) => {
+                self.modal = None;
+                let valid = {
+                    let wb = app.workbench();
+                    wb.active() == target.platform
+                        && Target::read(wb).as_ref() == Some(&target)
+                        && wb
+                            .active_state()
+                            .is_some_and(|s| Actions::new(target.platform, s).manage)
                 };
-                if let Some(l) = self.layout.borrow().as_ref() {
-                    draw::button(
-                        c,
-                        b,
-                        l.button_body(b),
-                        &controls::window_text(d.hwndItem),
-                        style,
-                        state,
-                    );
+                if valid && let Some(account) = &target.account {
+                    app.rename_account(&account.id, &text);
+                }
+            }
+        }
+    }
+
+    fn dispatch_action(&mut self, app: &mut App, id: u32, target: Target) {
+        let platform = app.workbench().active();
+        if target.platform != platform {
+            return;
+        }
+        use crate::app::minimax::Operation;
+        let installation = match id {
+            actions::ID_MINIMAX_PICK => Some(Operation::Pick),
+            actions::ID_MINIMAX_PICK_DESKTOP => Some(Operation::PickDesktop),
+            actions::ID_MINIMAX_PICK_CLI => Some(Operation::PickCli),
+            actions::ID_MINIMAX_RESET => Some(Operation::Reset),
+            actions::ID_MINIMAX_OPEN => Some(Operation::Open),
+            _ => None,
+        };
+        if let Some(action) = installation {
+            app.minimax_action(platform, action);
+            return;
+        }
+        match id {
+            actions::ID_CLAIM if capability::activity_claim(platform) => {
+                let selection = app.workbench().active_state().and_then(|state| {
+                    let a = Actions::new(platform, state);
+                    if !a.claim {
+                        return None;
+                    }
+                    let account = target.account.as_ref()?;
+                    let status = state.statuses.get(&account.id)?;
+                    let now = std::time::SystemTime::now();
+                    let offers: Vec<_> = status
+                        .offers
+                        .iter()
+                        .filter(|offer| offer.claimable_at(now))
+                        .cloned()
+                        .collect();
+                    (offers.len() > 1).then(|| Modal::ClaimPlan {
+                        platform,
+                        account_id: account.id.clone(),
+                        account_label: view::label(account).to_string(),
+                        offers,
+                        focus: true,
+                    })
+                });
+                if let Some(modal) = selection {
+                    self.modal = Some(modal);
+                    return;
+                }
+            }
+            actions::ID_AUTO_CLAIM => {
+                if capability::auto_claim(platform) {
+                    app.toggle_auto_claim(platform);
+                }
+                return;
+            }
+            actions::ID_AUTO_INTERVAL => {
+                if capability::auto_claim(platform)
+                    && let Some(settings) = app.workbench().claim_settings(platform)
+                {
+                    const PRESETS: [u64; 7] = [5, 10, 20, 30, 60, 120, 180];
+                    let index = PRESETS
+                        .iter()
+                        .position(|value| *value == settings.interval_minutes)
+                        .unwrap_or(1);
+                    let next = PRESETS[(index + 1) % PRESETS.len()];
+                    app.set_auto_claim_interval(platform, next);
+                }
+                return;
+            }
+            actions::ID_IMPORT_ACCOUNTS => {
+                if app
+                    .workbench()
+                    .active_state()
+                    .is_some_and(|s| Actions::new(platform, s).import_accounts)
+                {
+                    app.import_accounts_file(platform);
+                }
+                return;
+            }
+            actions::ID_RESET_CREDITS => {
+                if app
+                    .workbench()
+                    .active_state()
+                    .is_some_and(|s| Actions::new(platform, s).reset_cards)
+                    && let Some(account) = target.account.as_ref()
+                {
+                    app.list_reset_credits(&account.id);
+                }
+                return;
+            }
+            actions::ID_API_ADD => {
+                if app
+                    .workbench()
+                    .active_state()
+                    .is_some_and(|s| Actions::new(platform, s).api_add)
+                {
+                    self.oauth_input.clear();
+                    self.modal = Some(Modal::ApiAccount {
+                        platform,
+                        label: String::new(),
+                        base_url: String::new(),
+                        api_key: String::new(),
+                        model: String::new(),
+                        focus: true,
+                    });
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut confirmation: Option<Confirmation> = None;
+        let mut direct: Option<u32> = None;
+        let mut rename: Option<Target> = None;
+        let mut guide = false;
+        let mut reorder: Option<crate::app::Place> = None;
+        {
+            let wb = app.workbench();
+            let Some(state) = wb.active_state() else {
+                return;
+            };
+            let a = Actions::new(platform, state);
+            match id {
+                actions::ID_REFRESH => {
+                    if a.refresh {
+                        direct = Some(id);
+                    }
+                }
+                actions::ID_IMPORT => {
+                    if a.import {
+                        direct = Some(id);
+                    }
+                }
+                actions::ID_OFFICIAL_GUIDE => {
+                    if !wb.guiding() && official::guide(platform).and_then(|g| g.link).is_some() {
+                        guide = true;
+                    }
+                }
+                actions::ID_ORDER_UP | actions::ID_ORDER_DOWN => {
+                    reorder = actions::move_place(wb, id == actions::ID_ORDER_DOWN);
+                }
+                actions::ID_RENAME => {
+                    if a.manage {
+                        rename = Some(target.clone());
+                    }
+                }
+                _ => {
+                    let action = if id == actions::ID_ADD && a.add_close {
+                        actions::ID_ADD_CLOSE
+                    } else {
+                        id
+                    };
+                    if actions::permitted(action, &a) {
+                        confirmation =
+                            actions::confirmation_for(action, &target, a.mode, a.unverified);
+                        if confirmation.is_none() {
+                            direct = Some(action);
+                        }
+                    }
+                }
+            }
+        }
+        if guide {
+            app.open_official_guide(platform);
+            return;
+        }
+        if let Some(place) = reorder {
+            app.reorder(platform, place);
+            return;
+        }
+        if let Some(target) = rename {
+            let text = target
+                .account
+                .as_ref()
+                .map(|a| a.label.trim().to_string())
+                .unwrap_or_default();
+            self.modal = Some(Modal::Rename {
+                target,
+                text,
+                focus: true,
+            });
+            return;
+        }
+        if let Some(conf) = confirmation {
+            self.modal = Some(Modal::Confirm { conf, focus: true });
+            return;
+        }
+        let Some(id) = direct else { return };
+        match id {
+            actions::ID_ADD => {
+                if capability::oauth_add(platform) {
+                    self.oauth_input.clear();
+                    app.start_oauth_login(platform);
+                } else {
+                    app.add_account();
+                }
+            }
+            actions::ID_ADD_CLOSE => app.close_and_add_account(),
+            actions::ID_REFRESH => app.refresh(),
+            actions::ID_IMPORT => app.import_current(),
+            other => {
+                if let Some(account) = &target.account {
+                    match other {
+                        actions::ID_SWITCH => app.switch_account(&account.id),
+                        actions::ID_SWITCH_CLOSE => app.close_and_switch_account(&account.id),
+                        actions::ID_CLAIM => app.claim_daily(&account.id),
+                        actions::ID_REMOVE => app.remove_account(&account.id),
+                        actions::ID_PROFILE_LOGIN => app.begin_profile_login(&account.id),
+                        _ => {}
+                    }
                 }
             }
         }
     }
 }
 
-impl Drop for WorkbenchUi {
-    fn drop(&mut self) {
-        self.theme_changed();
+#[cfg(test)]
+#[test]
+fn navigation_picker_restores_the_same_edition_as_the_rail() {
+    let mut wb = Workbench::new(crate::app::PLATFORMS);
+    let intl = wb.active_editions().unwrap()[1];
+    wb.select_platform(intl);
+    let items = menu_items(MenuKind::Picker, &wb);
+    assert_eq!(items.len(), wb.navigation_ids().len() + 2);
+    assert_eq!(items.iter().filter(|item| item.selected).count(), 1);
+    for (item, platform) in items
+        .iter()
+        .take(wb.navigation_ids().len())
+        .zip(wb.navigation_ids())
+    {
+        assert_eq!(item.label, platform.label());
+        assert_eq!(item.selected, platform == intl);
+        let index = (item.id - actions::ID_PLATFORM_BASE) as usize;
+        assert_eq!(wb.navigation_ids().nth(index), Some(platform));
     }
+}
+
+fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
+    let id = wb.active();
+    match kind {
+        MenuKind::Picker => {
+            let mut items: Vec<menu::Item> = wb
+                .navigation_ids()
+                .enumerate()
+                .map(|(i, p)| {
+                    menu::Item::new(
+                        actions::ID_PLATFORM_BASE + i as u32,
+                        p.label(),
+                        true,
+                        p == id,
+                    )
+                })
+                .collect();
+            items.push(menu::Item::new(
+                actions::ID_TOOL_ANALYSIS,
+                "账号分析",
+                true,
+                false,
+            ));
+            items.push(menu::Item::new(
+                actions::ID_TOOL_PROXY,
+                "API 反代",
+                true,
+                false,
+            ));
+            items
+        }
+        MenuKind::Installation => {
+            let ready = wb.minimax_ready();
+            let desktop = wb
+                .active_state()
+                .and_then(|s| s.minimax.version())
+                .is_some();
+            vec![
+                menu::Item::new(
+                    actions::ID_MINIMAX_PICK,
+                    "手动选择桌面版或 CLI…",
+                    ready,
+                    false,
+                ),
+                menu::Item::new(actions::ID_MINIMAX_RESET, "恢复自动检测", ready, false),
+                menu::Item::new(
+                    actions::ID_MINIMAX_OPEN,
+                    "打开桌面版",
+                    ready && desktop,
+                    false,
+                ),
+                menu::Item::new(
+                    actions::ID_OFFICIAL_GUIDE,
+                    "CLI 安装说明",
+                    !wb.guiding(),
+                    false,
+                ),
+            ]
+        }
+        MenuKind::Manage => {
+            let Some(state) = wb.active_state() else {
+                return Vec::new();
+            };
+            let a = Actions::new(id, state);
+            let mut items = vec![
+                menu::Item::new(actions::ID_IMPORT, "导入当前账号", a.import, false),
+                menu::Item::new(actions::ID_ADD, "添加账号…", a.add, false),
+            ];
+            if a.api_add {
+                items.push(menu::Item::new(
+                    actions::ID_API_ADD,
+                    "添加 API Key 账户…",
+                    true,
+                    false,
+                ));
+            }
+            if a.import_accounts {
+                items.push(menu::Item::new(
+                    actions::ID_IMPORT_ACCOUNTS,
+                    "导入账号文件…",
+                    true,
+                    false,
+                ));
+            }
+            if a.export {
+                items.push(menu::Item::new(
+                    actions::ID_EXPORT_ACCOUNTS,
+                    "导出账号（含凭据）…",
+                    true,
+                    false,
+                ));
+            }
+            items
+        }
+        MenuKind::More => {
+            let Some(state) = wb.active_state() else {
+                return Vec::new();
+            };
+            let a = Actions::new(id, state);
+            let selected = view::selected(state);
+            let profile_selected = a.mode == Mode::Profiles
+                || (a.mode == Mode::Overlay
+                    && selected.is_some_and(|account| {
+                        account.source == crate::core::model::AccountSource::CliProfile
+                    }));
+            let mut items = Vec::new();
+            if profile_selected && official::profile(id).is_some_and(|p| p.can_login()) {
+                items.push(menu::Item::new(
+                    actions::ID_PROFILE_LOGIN,
+                    "启动官方登录…",
+                    a.profile_login,
+                    false,
+                ));
+            }
+            if a.profile_add {
+                items.push(menu::Item::new(
+                    actions::ID_PROFILE_ADD,
+                    "添加独立 CLI 配置…",
+                    true,
+                    false,
+                ));
+            }
+            if a.api_add {
+                items.push(menu::Item::new(
+                    actions::ID_API_ADD,
+                    "添加 API Key 账户…",
+                    true,
+                    false,
+                ));
+            }
+            if a.import_accounts {
+                items.push(menu::Item::new(
+                    actions::ID_IMPORT_ACCOUNTS,
+                    "导入账号文件…",
+                    true,
+                    false,
+                ));
+            }
+            if a.export {
+                items.push(menu::Item::new(
+                    actions::ID_EXPORT_ACCOUNTS,
+                    "导出账号（含凭据）…",
+                    true,
+                    false,
+                ));
+            }
+            if a.warmup {
+                items.push(menu::Item::new(
+                    actions::ID_WARMUP,
+                    "预热账号…",
+                    true,
+                    false,
+                ));
+            }
+            if a.reset_cards {
+                items.push(menu::Item::new(
+                    actions::ID_RESET_CREDITS,
+                    "使用重置卡…",
+                    true,
+                    false,
+                ));
+            }
+            if capability::auto_claim(id)
+                && let Some(settings) = wb.claim_settings(id)
+            {
+                let editable =
+                    state.global_busy.is_none() && state.oauth.is_none() && state.busy.is_empty();
+                items.push(menu::Item::new(
+                    actions::ID_AUTO_CLAIM,
+                    if settings.enabled {
+                        "自动领取：已开启"
+                    } else {
+                        "自动领取：已关闭"
+                    },
+                    editable,
+                    settings.enabled,
+                ));
+                items.push(menu::Item::new(
+                    actions::ID_AUTO_INTERVAL,
+                    &format!("自动领取间隔：{} 分钟", settings.interval_minutes),
+                    editable,
+                    false,
+                ));
+            }
+            let reorder_ready = wb.can_reorder();
+            let rows = wb.reorder_rows(state);
+            let first = rows.first().map(|a| &a.id);
+            let last = rows.last().map(|a| &a.id);
+            items.push(menu::Item::new(
+                actions::ID_ORDER_UP,
+                "向上移动   Ctrl+↑",
+                reorder_ready && first != state.selected.as_ref() && first.is_some(),
+                false,
+            ));
+            items.push(menu::Item::new(
+                actions::ID_ORDER_DOWN,
+                "向下移动   Ctrl+↓",
+                reorder_ready && last != state.selected.as_ref() && last.is_some(),
+                false,
+            ));
+            items.push(menu::Item::new(
+                actions::ID_RENAME,
+                "重命名…",
+                a.manage,
+                false,
+            ));
+            let desktop_selected = a.mode == Mode::Accounts
+                || (a.mode == Mode::Overlay
+                    && selected.is_some_and(|account| {
+                        account.source == crate::core::model::AccountSource::Desktop
+                    }));
+            items.push(menu::Item::new(
+                actions::ID_REMOVE,
+                if desktop_selected {
+                    "解绑账号…"
+                } else {
+                    "移除配置…"
+                },
+                a.manage,
+                false,
+            ));
+            items
+        }
+    }
+}
+
+fn handle_resize(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    if !ctx.input(|i| i.pointer.primary_pressed()) {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    let r = ctx.content_rect();
+    let edge = 4.0;
+    let left = pos.x < r.left() + edge;
+    let right = pos.x > r.right() - edge;
+    let top = pos.y < r.top() + edge;
+    let bottom = pos.y > r.bottom() - edge;
+    if !(left || right || top || bottom) {
+        return;
+    }
+    // 标题栏右上的窗口按钮不能被窗口缩放区吞掉。
+    if top && pos.x > r.right() - 3.0 * t::CAPTION_BUTTON - 8.0 {
+        return;
+    }
+    let direction = match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    };
+    if let Some(direction) = direction {
+        ctx.send_viewport_cmd(Cmd::BeginResize(direction));
+    }
+}
+
+/// 把内嵌 PNG 解码为 egui 纹理；带 mipmap 以平滑缩小到标题栏尺寸。
+fn load_texture(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> Option<TextureHandle> {
+    image::load_from_memory(bytes).ok().map(|img| {
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let options = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        ctx.load_texture(name, color, options)
+    })
 }
