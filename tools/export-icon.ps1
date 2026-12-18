@@ -53,8 +53,8 @@ function Draw-Item([Xml.XmlElement]$node, $dc) {
     if ($flip) {$dc.Pop()}
 }
 
-function Render-Flat([int]$size) {
-    $file = if($size -le 32) {'perch-small.svg'} else {'perch.svg'}
+function Render-Flat([int]$size, [switch]$Small) {
+    $file = if($Small -or $size -le 32) {'perch-small.svg'} else {'perch.svg'}
     [xml]$xml=[IO.File]::ReadAllText((Join-Path $assets $file))
     $paints=@{}; $parts=@{}
     foreach($def in $xml.DocumentElement.SelectNodes('*[local-name()="defs"]/*')) {
@@ -197,5 +197,9 @@ try {
     $writer.Flush()
     [IO.File]::WriteAllBytes((Join-Path $destination 'perch.ico'),$stream.ToArray())
     [IO.File]::WriteAllBytes((Join-Path $destination 'perch.png'),$preview)
+    if($Style -ne 'Anime') {
+        # 128 px raster of the small optical cut: keeps the titlebar mark crisp at high DPI.
+        [IO.File]::WriteAllBytes((Join-Path $destination 'perch-small.png'),(Render-Flat 128 -Small))
+    }
 } finally { $writer.Dispose(); $stream.Dispose(); if($Style -eq 'Anime'){ $master.Dispose() } }
-Write-Host 'Generated perch.ico (16 24 32 48 64 128 256) and perch.png'
+Write-Host 'Generated perch.ico (16 24 32 48 64 128 256), perch.png and perch-small.png'
