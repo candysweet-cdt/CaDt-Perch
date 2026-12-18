@@ -18,6 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetD
 
 pub(super) const AUTH_MAX: u64 = 4 * 1024 * 1024;
 const MARKER_MAX: u64 = 64 * 1024;
+const NONCE_MAX: u64 = 4096;
 pub(super) const RECOVERY_FILE: &str = "login-recovery-v2.dpapi";
 const LOCK_FILE: &str = "perch-login-v2.lock";
 
@@ -153,6 +154,7 @@ enum Slot {
 struct Snapshot {
     auth: Option<Vec<u8>>,
     marker: Option<Vec<u8>>,
+    nonce: Option<Vec<u8>>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +172,7 @@ struct Files<'a> {
     slot: Slot,
     auth: PathBuf,
     marker: PathBuf,
+    nonce: PathBuf,
     established: bool,
 }
 
@@ -203,6 +206,7 @@ impl<'a> Files<'a> {
             slot,
             auth,
             marker,
+            nonce: loc.data_dir(edition).join("login-device-nonce"),
             established: current_auth || current_marker || migrated || legacy_auth || legacy_marker,
         })
     }
@@ -219,6 +223,7 @@ impl<'a> Files<'a> {
         Ok(Snapshot {
             auth: read(&self.auth, AUTH_MAX)?,
             marker: read(&self.marker, MARKER_MAX)?,
+            nonce: read(&self.nonce, NONCE_MAX)?,
         })
     }
 
@@ -247,7 +252,27 @@ impl<'a> Files<'a> {
 
 pub(super) enum Operation<'a> {
     Add,
-    Switch { key: &'a str, auth: &'a [u8] },
+    Switch {
+        key: &'a str,
+        auth: &'a [u8],
+        nonce: Option<&'a [u8]>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Auth,
+    Marker,
+    Nonce,
+}
+impl Part {
+    fn index(self) -> usize {
+        match self {
+            Self::Auth => 0,
+            Self::Marker => 1,
+            Self::Nonce => 2,
+        }
+    }
 }
 
 /// Caller holds the per-edition lock. Check down-state before snapshot, immediately before each
@@ -284,7 +309,7 @@ pub(super) fn run(
     {
         let identity = identify(raw, edition)
             .map_err(|_| message("当前登录不完整，无法先保存；请在客户端核对登录或退出。"))?;
-        if let Operation::Switch { key, .. } = operation
+        if let Operation::Switch { key, nonce, .. } = operation
             && key == identity.key
         {
             // The saved snapshot must not overwrite current, newer credentials.
@@ -292,6 +317,14 @@ pub(super) fn run(
             files.check_slot()?;
             if files.snapshot()? != before {
                 return Err(changed());
+            }
+            if let Some(target) = nonce.filter(|target| before.nonce.as_deref() != Some(*target)) {
+                files.replace(
+                    &files.nonce,
+                    NONCE_MAX,
+                    before.nonce.as_deref(),
+                    Some(target),
+                )?;
             }
             return launch();
         }
@@ -306,22 +339,35 @@ pub(super) fn run(
                     .clone()
                     .unwrap_or_else(|| b"cadt-perch: awaiting manual login".to_vec()),
             ),
+            nonce: before.nonce.clone(),
         },
-        Operation::Switch { auth, .. } => {
+        Operation::Switch { auth, nonce, .. } => {
             if auth.len() as u64 > AUTH_MAX {
                 return Err(message("要切换的快照过大，未写入。"));
+            }
+            if nonce.is_some_and(|value| value.len() as u64 > NONCE_MAX) {
+                return Err(message("设备登录状态文件过大；未写入。"));
             }
             Snapshot {
                 auth: Some(auth.to_vec()),
                 marker: None,
+                // 没有保存过 nonce 时保持现有值不变。
+                nonce: nonce.map(<[u8]>::to_vec).or_else(|| before.nonce.clone()),
             }
         }
     };
     // Add pins the migration decision by writing its marker before deleting auth.
-    // Switch writes auth before removing the marker. Rollback uses the reverse order.
-    let marker_first = matches!(operation, Operation::Add);
+    // Switch restores the target account's device nonce first, then auth, then clears the
+    // logout marker; rollback always uses the reverse order.
+    let steps: Vec<Part> = if matches!(operation, Operation::Add) {
+        vec![Part::Marker, Part::Auth]
+    } else if after.nonce != before.nonce {
+        vec![Part::Nonce, Part::Auth, Part::Marker]
+    } else {
+        vec![Part::Auth, Part::Marker]
+    };
     let recovery = loc.state.join(RECOVERY_FILE);
-    let mut progress = [false, false];
+    let mut progress = [false; 3];
     stopped()?;
     files.check_slot()?;
     if files.snapshot()? != before {
@@ -343,47 +389,45 @@ pub(super) fn run(
     .map_err(|_| PlatformError::System)?;
     secret::write_atomic(&recovery, &secret::protect(&bytes)?)?;
 
-    let change = |marker: bool, a: &Snapshot, b: &Snapshot| {
-        if marker {
-            files.replace(
-                &files.marker,
-                MARKER_MAX,
-                a.marker.as_deref(),
-                b.marker.as_deref(),
-            )
-        } else {
-            files.replace(&files.auth, AUTH_MAX, a.auth.as_deref(), b.auth.as_deref())
-        }
+    let change = |part: Part, a: &Snapshot, b: &Snapshot| match part {
+        Part::Auth => files.replace(&files.auth, AUTH_MAX, a.auth.as_deref(), b.auth.as_deref()),
+        Part::Marker => files.replace(
+            &files.marker,
+            MARKER_MAX,
+            a.marker.as_deref(),
+            b.marker.as_deref(),
+        ),
+        Part::Nonce => files.replace(
+            &files.nonce,
+            NONCE_MAX,
+            a.nonce.as_deref(),
+            b.nonce.as_deref(),
+        ),
     };
-    let order = [marker_first, !marker_first];
-    let check_snapshot = |progress: [bool; 2]| -> Result<(), PlatformError> {
+    let check_snapshot = |progress: [bool; 3]| -> Result<(), PlatformError> {
         files.check_slot()?;
         let actual = files.snapshot()?;
-        let auth_written = progress[usize::from(marker_first)];
-        let marker_written = progress[usize::from(!marker_first)];
-        if actual.auth.as_deref()
-            != if auth_written {
-                after.auth.as_deref()
+        let expected = |part: Part| {
+            if progress[part.index()] {
+                &after
             } else {
-                before.auth.as_deref()
+                &before
             }
-            || actual.marker.as_deref()
-                != if marker_written {
-                    after.marker.as_deref()
-                } else {
-                    before.marker.as_deref()
-                }
+        };
+        if actual.auth != expected(Part::Auth).auth
+            || actual.marker != expected(Part::Marker).marker
+            || actual.nonce != expected(Part::Nonce).nonce
         {
             return Err(changed());
         }
         Ok(())
     };
     let result = (|| {
-        for (index, marker) in order.into_iter().enumerate() {
+        for part in &steps {
             stopped()?;
             check_snapshot(progress)?;
-            change(marker, &before, &after)?;
-            progress[index] = true;
+            change(*part, &before, &after)?;
+            progress[part.index()] = true;
         }
         stopped()?;
         check_snapshot(progress)?;
@@ -397,12 +441,12 @@ pub(super) fn run(
                 return Err(original);
             }
             let rollback = (|| {
-                for (i, marker) in order.into_iter().enumerate().rev() {
-                    if progress[i] {
+                for part in steps.iter().rev() {
+                    if progress[part.index()] {
                         stopped()?;
                         check_snapshot(progress)?;
-                        change(marker, &after, &before)?;
-                        progress[i] = false;
+                        change(*part, &after, &before)?;
+                        progress[part.index()] = false;
                     }
                 }
                 check_snapshot(progress)?;

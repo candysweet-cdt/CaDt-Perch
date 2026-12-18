@@ -1,11 +1,26 @@
 # Qoder 区服接入边界
 
+## 换号交接（2026-12-16 核对）
+
+账号登录和活动领取是两件事。宿主按**用户选择的区服**调用 `qoder::account_handoff(edition)`；`.rows` 是三行短指引，`.text` 是完整换号提示，`.url` 固定指向对应区服的 CLI 登录排障页，不含参数。原有 `guide(edition)` 只管活动。两种说明都不启动程序、不打开网页，不记录用户操作。安装探测只覆盖桌面产品，不能用它判断 CLI 是否存在。
+
+- **中国站 IDE**：保存任务后在客户端退出当前账号，按目标账号原有方式登录，在「设置 → 通用」核对账号、订阅和组织。原灵码／阿里云、Qoder 中国站全家桶、企业专属域名各有适用范围；**升级合并是不可逆操作，不是换号**。若提示升级、迁移或注册，先停下核对。依据：[IDE 快速入门](https://docs.qoder.cn/getting-started/qodercn-ide-get-started)、[阿里云登录方式说明](https://help.aliyun.com/zh/lingma/qoder-cn-ide-jetbrains)、[个人版升级影响](https://help.aliyun.com/zh/lingma/qoder-cn-qoder-cn)。
+- **国际版 IDE**：在客户端退出当前账号，从右上角用户图标重新登录，浏览器中确认目标账号后授权，返回 IDE 核对账号与计划。依据：[国际版 IDE 快速入门](https://docs.qoder.com/zh/quick-start)。独立桌面产品可分别在[中国站](https://docs.qoder.cn/qoder/security-and-authorization)／[国际版](https://docs.qoder.com/zh/qoder/security-and-authorization)的「设置 → 个人资料」核对身份。不要用 CLI 登录状态推断 IDE 或桌面端已经换号。
+- **CLI**：仅在本人已安装并信任的对应版本的**交互会话内**操作。先用 `/status` 核对。若当前身份正确则结束，未登录可直接 `/login`。确需换号时先确认没有环境令牌覆盖，输入 `/logout` 并自行确认，再 `/login` 选择浏览器授权，最后用 `/status` 核对。环境令牌优先于交互登录；若存在须先按该站文档停用，受管环境咨询管理员。栖木不读写这些变量，也不发送、拼接或执行任何命令。
+
+| 区服 | 交互终端 | 登录与身份优先级 | 换号顺序 | 启动参数和斜杠命令 |
+| --- | --- | --- | --- | --- |
+| 中国站 | `qodercn` | [认证](https://docs.qoder.cn/cli/authentication) | [登录排障](https://docs.qoder.cn/cli/troubleshoot-auth) | [参数](https://docs.qoder.cn/cli/cli-reference) / [命令](https://docs.qoder.cn/cli/slash-reference) |
+| 国际版 | `qoder` | [认证](https://docs.qoder.com/zh/cli/authentication) | [登录排障](https://docs.qoder.com/zh/cli/troubleshoot-auth) | [参数](https://docs.qoder.com/zh/cli/cli-reference) / [命令](https://docs.qoder.com/zh/cli/slash-reference) |
+
+两站均有 `login` 子命令，但它不按本地编号选择某个账号；`--config-dir` 覆盖配置根目录，未提供账号凭据隔离保证；`/profile` 是性能分析。未核实可直接指定已有身份的官方切换接口。因此 `switch` 和 `begin_add_account` 返回对应区服的 `Err(PlatformError::Message(...))`，前者给出换号步骤，后者只提示如何登录，不引导退出。不会同步、创建、删除或切换身份；不能根据外部页面或手动动作标记“已登录”“已切换”。
+
 ## Qoder 中国站
 
 入口：`Qoder::new(Edition::China)?`，稳定键 `qoder-cn`。中国站适配不复用国际版参数、登录数据或活动状态。没有新增依赖。
 
 - **检测安装**：只查 Windows 用户安装根目录 `%LOCALAPPDATA%\Programs` 与系统 Program Files 的有限候选目录。仅当普通 EXE 的版本资源 `ProductName` 明确为 Qoder CN 或国区 IDE 时才接受；按完整路径判断运行状态。名称仅为只读展示依据，不证明签名、登录或活动资格。自定义安装、未识别的产品名、目录连接和缺元数据的 EXE 都可能漏报，未探测到不等于用户没有账号。没有本机真机安装样本，目录/产品名候选是保守推断，尚不能称为已验证兼容。
-- **界面**：展示对应区服的指引。仅用户点击“查看中国站活动规则”后才由宿主在默认浏览器打开固定 `GUIDE_URL`，不传账户信息。中国站桌面端左下角“头像 → 权益中心”手动查看；官网右上角“头像 → Settings → Usage”核对余额。未检测到电脑客户端也可查看规则。
+- **界面**：展示对应区服的指引。固定 `GUIDE_URL` 只作规则参考；若宿主将来提供跳转，须由用户明确点击，不传账户信息。中国站桌面端左下角“头像 → 权益中心”手动查看；官网右上角“头像 → Settings → Usage”核对余额。未检测到电脑客户端也可查看规则。
 - **状态**：`accounts()` 为空表示栖木没有保存任何账号；余额、领取状态均为 `Unknown`，不等同于零、未登录、可领或已领。不申请凭据、不读会话、不代切号、不自动领。所有写操作显式返回提示；界面应隐藏这些动作。打开指引不会更改账号、资格、提醒或领取状态。
 
 ## 规则快照（2026-12-16 核对，仅供开发参考）
@@ -30,4 +45,3 @@
 - 单个本地用户主动 opt-in 才创建 `ReminderPreference`；当前选择必须与该用户一致，ID 是宿主的不透明本地编号。套餐是当前用户自述，必须在 7 天内确认并明确有效期，且仍在有效期内。未知、未确认、过期、换号、跨区均静默保留指引。
 - `OfficialReview` 仅代表人工核对了**当前代码所表达的**国际版规则。公告变更后先传 `None`，不可把旧策略标记为已复核。记录超过 7 天、未来时间、缺失或已到活动结束时均静默。默认不注入规则快照，不联网轮询。
 - 用 Unix 时间计算新加坡 10:00 边界，不取 Windows 时区。同一轮不因规则重新核对而变更 ID；点“本轮不再提醒”只影响本地偏好，旧卡不能抑制另一用户或清除更新的屏蔽。保存、调度或生成通知均留给另行评审，不操作真实账户。
-

@@ -10,7 +10,10 @@ use serde_json::json;
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 struct TempDir(PathBuf);
@@ -97,23 +100,22 @@ fn refresh_auto_captures_current_login_and_keeps_alias() {
 }
 
 #[test]
-fn unbound_account_is_not_auto_revived_until_explicit_import() {
+fn refresh_auto_imports_the_current_login_even_after_unbind() {
     let (_dir, mut platform) = fixture("unbound");
     write_auth(&platform, &credential("user-1", "token-1", "昵称甲"));
     assert_eq!(platform.accounts().unwrap().len(), 1);
 
     platform.remove("user-1").unwrap();
-    // 客户端仍登录该账号，但刷新不会把它自动拉回来
-    assert!(platform.accounts().unwrap().is_empty());
-    assert!(platform.accounts().unwrap().is_empty());
-
-    // 显式「导入当前账号」才重新绑定
-    let revived = platform.import_current().unwrap();
-    assert_eq!(revived.id, "user-1");
-    assert!(revived.current);
+    // 客户端仍登录该账号：默认刷新会自动重新导入。
     let accounts = platform.accounts().unwrap();
     assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "user-1");
     assert!(accounts[0].current);
+
+    // 客户端已登出（有登出标记）：不会导入。
+    platform.remove("user-1").unwrap();
+    fs::write(platform.store().marker_path(), b"fixture").unwrap();
+    assert!(platform.accounts().unwrap().is_empty());
 }
 
 #[test]
@@ -163,11 +165,47 @@ fn saved_accounts_stay_listed_when_current_login_is_incomplete() {
     );
 }
 
+#[test]
+fn switch_restores_the_accounts_device_nonce_and_rolls_it_back() {
+    let (_dir, mut wb) = fixture("nonce-switch");
+    let nonce = wb.store.data_dir().join("login-device-nonce");
+    fs::create_dir_all(wb.store.data_dir()).unwrap();
+    fs::write(&nonce, b"nonce-target").unwrap();
+    write_auth(&wb, &credential("target", "fixture-token-1", "目标"));
+    wb.store.sync_current(false).unwrap();
+    fs::write(&nonce, b"nonce-source").unwrap();
+    let source = credential("source", "fixture-token-2", "起点");
+    write_auth(&wb, &source);
+    wb.store.sync_current(false).unwrap();
+
+    // 启动失败回滚到切换前的 nonce 与登录文件。
+    set_client(&mut wb, stopped, failed);
+    assert_eq!(wb.switch("target"), Err(super::PlatformError::System));
+    assert_eq!(fs::read(&nonce).unwrap(), b"nonce-source");
+    assert_eq!(fs::read(wb.store.auth_path()).unwrap(), source);
+    assert!(!recovery(&wb).exists());
+
+    // 成功后写回目标账号的 nonce，且离场账号的 nonce 已保存。
+    set_client(&mut wb, stopped, || Ok(()));
+    wb.switch("target").unwrap();
+    assert_eq!(fs::read(&nonce).unwrap(), b"nonce-target");
+    let accounts = wb.store.locations().accounts_dir();
+    assert_eq!(
+        fs::read(accounts.join("target.nonce")).unwrap(),
+        b"nonce-target"
+    );
+    assert_eq!(
+        fs::read(accounts.join("source.nonce")).unwrap(),
+        b"nonce-source"
+    );
+}
+
 pub(super) struct FixtureClient {
     pub(super) install: super::Install,
     pub(super) presence:
         Box<dyn Fn() -> Result<super::ClientPresence, super::PlatformError> + Send>,
     pub(super) launch: Box<dyn Fn() -> Result<(), super::PlatformError> + Send>,
+    pub(super) close: Box<dyn Fn() -> Result<(), super::PlatformError> + Send>,
 }
 
 fn set_client(
@@ -183,6 +221,7 @@ fn set_client(
         },
         presence: Box::new(state),
         launch: Box::new(launch),
+        close: Box::new(|| Ok(())),
     });
 }
 
@@ -256,6 +295,99 @@ fn switching_success_and_launch_failure_only_touch_the_pinned_login_files() {
     assert!(!marker.exists());
     assert!(!recovery(&wb).exists());
     assert!(!wb.locations.backups_dir().join("auth.1.bak").exists());
+}
+
+#[test]
+fn close_and_switch_closes_a_running_client_before_writing() {
+    let (_dir, mut wb) = fixture("close-switch");
+    let target = credential("target", "fixture-token-1", "目标");
+    let current = credential("source", "fixture-token-2", "起点");
+    write_auth(&wb, &target);
+    wb.store.sync_current(false).unwrap();
+    write_auth(&wb, &current);
+
+    let running = Arc::new(AtomicBool::new(true));
+    let presence_flag = running.clone();
+    let launches = Arc::new(AtomicU32::new(0));
+    let launch_flag = launches.clone();
+    let observe = wb.store.auth_path();
+    let expected = target.clone();
+    set_client(
+        &mut wb,
+        move || {
+            Ok(if presence_flag.load(Ordering::SeqCst) {
+                super::ClientPresence::Running
+            } else {
+                super::ClientPresence::Stopped
+            })
+        },
+        move || {
+            assert_eq!(fs::read(&observe).unwrap(), expected);
+            launch_flag.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    let close_flag = running.clone();
+    wb.fixture_client.as_mut().unwrap().close = Box::new(move || {
+        close_flag.store(false, Ordering::SeqCst);
+        Ok(())
+    });
+
+    // 普通切换仍拒绝运行中的客户端，也不会写文件。
+    assert!(wb.switch("target").is_err());
+    assert_eq!(fs::read(wb.store.auth_path()).unwrap(), current);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    wb.close_and_switch("target").unwrap();
+    assert_eq!(fs::read(wb.store.auth_path()).unwrap(), target);
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn close_and_add_account_closes_a_running_client_then_prepares_login() {
+    let (_dir, mut wb) = fixture("close-add");
+    let current = credential("source", "fixture-token", "起点");
+    write_auth(&wb, &current);
+
+    let running = Arc::new(AtomicBool::new(true));
+    let presence_flag = running.clone();
+    let launches = Arc::new(AtomicU32::new(0));
+    let launch_flag = launches.clone();
+    let marker = wb.store.marker_path();
+    let auth = wb.store.auth_path();
+    set_client(
+        &mut wb,
+        move || {
+            Ok(if presence_flag.load(Ordering::SeqCst) {
+                super::ClientPresence::Running
+            } else {
+                super::ClientPresence::Stopped
+            })
+        },
+        move || {
+            assert!(marker.is_file());
+            assert!(!auth.exists());
+            launch_flag.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    let close_flag = running.clone();
+    wb.fixture_client.as_mut().unwrap().close = Box::new(move || {
+        close_flag.store(false, Ordering::SeqCst);
+        Ok(())
+    });
+
+    // 普通添加仍拒绝运行中的客户端，不改登录文件。
+    assert!(wb.begin_add_account().is_err());
+    assert_eq!(fs::read(wb.store.auth_path()).unwrap(), current);
+    assert!(!wb.store.marker_path().exists());
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    wb.close_and_add_account().unwrap();
+    assert!(!wb.store.auth_path().exists());
+    assert!(wb.store.marker_path().is_file());
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    assert!(wb.store.saved_raw("source").is_ok());
 }
 
 #[test]

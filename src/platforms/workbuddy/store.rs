@@ -22,6 +22,7 @@ use std::{
 const KEEP_BACKUPS: usize = 3;
 const META_MAX: u64 = 32 * 1024;
 const SEALED_MAX: u64 = transaction::AUTH_MAX + 64 * 1024;
+const NONCE_MAX: u64 = 4096;
 const MAX_LABEL_CHARS: usize = 80;
 const LABEL_ERROR: &str = "别名应为 1–80 个字符。";
 
@@ -95,6 +96,37 @@ impl AccountStore {
 
     fn nonce_path(&self, key: &str) -> PathBuf {
         self.locations.accounts_dir().join(format!("{key}.nonce"))
+    }
+
+    /// 记住该账号登录时客户端使用的 `login-device-nonce`。
+    /// 切号时若把它换成别的账号的 nonce，客户端会把恢复的令牌当成新设备并强制重新登录。
+    fn remember_nonce(&self, key: &str) {
+        let source = self.data_dir().join("login-device-nonce");
+        let Ok(Some(nonce)) = transaction::read(&source, NONCE_MAX) else {
+            return;
+        };
+        if nonce.is_empty() {
+            return;
+        }
+        let path = self.nonce_path(key);
+        if transaction::read(&path, NONCE_MAX)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(nonce.as_slice())
+        {
+            return;
+        }
+        // 非敏感设备状态，保存失败不阻断账号捕获。
+        let _ = write_managed(&path, &nonce);
+    }
+
+    /// 读取该账号保存的设备 nonce；没有保存过时返回 None（切号保持当前 nonce 不变）。
+    pub(super) fn saved_nonce(&self, key: &str) -> Result<Option<Vec<u8>>, PlatformError> {
+        if !valid_key(key) {
+            return Ok(None);
+        }
+        Ok(transaction::read(&self.nonce_path(key), NONCE_MAX)?.filter(|nonce| !nonce.is_empty()))
     }
 
     /// 当前登录是否有效对应的账号键；有登出标记或凭据不完整时为 None。
@@ -224,6 +256,7 @@ impl AccountStore {
                     detail,
                     current: current.as_deref() == Some(meta.key.as_str()),
                     last_started_at: meta.last_started_at.and_then(unix_to_time),
+                    source: crate::core::model::AccountSource::Desktop,
                 },
                 phone_field,
                 name_field,
@@ -289,6 +322,7 @@ impl AccountStore {
                     transaction::read(&self.secret_path(&identity.key), SEALED_MAX)?
                 && secret::unprotect(&sealed).is_ok_and(|stored| stored == raw)
             {
+                self.remember_nonce(&identity.key);
                 return Ok(Some(identity.key));
             }
         }
@@ -350,6 +384,7 @@ impl AccountStore {
         let sealed = secret::protect(raw)?;
         write_managed(&self.secret_path(&identity.key), &sealed)?;
         self.write_meta(&meta_path, &meta)?;
+        self.remember_nonce(&identity.key);
         Ok(identity)
     }
 

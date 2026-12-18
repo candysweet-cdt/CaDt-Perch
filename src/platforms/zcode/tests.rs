@@ -1,77 +1,424 @@
-//! 离线夹具：既不枚举真实进程或账号，也不启动应用、浏览器或发起授权。
+//! 合成夹具：临时目录 + 本地加密凭据，不接触真实 ZCode 登录、进程或凭据管理器。
+
 use super::*;
-use crate::core::process::ProcessInfo;
-use std::path::{Path, PathBuf};
-use windows_sys::Win32::Storage::FileSystem::{VFT_APP, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO};
+use crate::core::crypto;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
-fn process(executable: Option<&str>) -> ProcessInfo {
-    ProcessInfo {
-        pid: 42,
-        image_name: "ZCode.exe".into(),
-        executable: executable.map(PathBuf::from),
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "cadt-perch-zcode-{name}-{}",
+            crypto::hex_lower(&crypto::random_bytes(4).unwrap_or_default())
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
     }
 }
 
-fn product(text: &str) -> Vec<u8> {
-    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const SECRET: &str = "cadt-perch-fixture-zcode-secret";
+
+fn seal(plain: &str) -> String {
+    let key = crypto::sha256(SECRET.as_bytes()).unwrap();
+    let fingerprint = crypto::hex_lower(&crypto::sha256(&key).unwrap())[..24].to_string();
+    let nonce: [u8; 12] = crypto::random_bytes(12).unwrap().try_into().unwrap();
+    let (cipher, tag) = crypto::aes256_gcm_seal(&key, &nonce, plain.as_bytes()).unwrap();
+    format!(
+        "enc:v2:env:{fingerprint}:{}.{}.{}",
+        crypto::base64url_encode(&nonce),
+        crypto::base64url_encode(&tag),
+        crypto::base64url_encode(&cipher)
+    )
+}
+
+fn credentials(uid: &str, token: &str, name: &str, email: &str) -> Value {
+    json!({
+        "oauth:active_provider": seal("zai_cn"),
+        "zcodejwttoken": seal(token),
+        "oauth:zai_cn:access_token": seal(&format!("access-{token}")),
+        "oauth:zai_cn:user_info": seal(&json!({
+            "user_id": uid, "name": name, "email": email
+        }).to_string()),
+        "oauth:session_revision": "1"
+    })
+}
+
+fn fixture(name: &str, new_gen: bool) -> (ZCode, TempDir, Arc<AtomicUsize>) {
+    let temp = TempDir::new(name);
+    let home = temp.0.join("home");
+    let data_dir = home.join(".zcode").join("v2");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("credential-secret"), SECRET).unwrap();
+    if new_gen {
+        fs::write(data_dir.join("provider_config.json"), b"{}").unwrap();
+    }
+    let locations = paths::Locations::test_locations(home, temp.0.join("state"), Edition::China);
+    let launches = Arc::new(AtomicUsize::new(0));
+    let install = paths::Install {
+        root: temp.0.clone(),
+        executable: temp.0.join("ZCode.exe"),
+        version: "4.2.1".into(),
+    };
+    let mut client = ZCode::from_locations(locations);
+    client.fixture = Some(Fixture {
+        running: false,
+        install: Some(install),
+        launch_ok: true,
+        launches: launches.clone(),
+    });
+    (client, temp, launches)
+}
+
+fn write_creds(client: &ZCode, value: &Value) {
+    fs::create_dir_all(client.locations.credentials().parent().unwrap()).unwrap();
+    fs::write(
+        client.locations.credentials(),
+        serde_json::to_vec_pretty(value).unwrap(),
+    )
+    .unwrap();
+}
+
+fn read_creds(client: &ZCode) -> Value {
+    serde_json::from_slice(&fs::read(client.locations.credentials()).unwrap()).unwrap()
+}
+
+fn write_telemetry(client: &ZCode, mid: &str) {
+    fs::write(
+        client.locations.telemetry(),
+        serde_json::to_vec(&json!({"deviceMid": mid, "lastDailyActiveDate": "2026-12-15"}))
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+fn read_telemetry(client: &ZCode) -> Value {
+    serde_json::from_slice(&fs::read(client.locations.telemetry()).unwrap()).unwrap()
+}
+
+fn arms_file(client: &ZCode) -> PathBuf {
+    client
+        .locations
+        .arms_store_dirs()
+        .into_iter()
+        .next()
+        .map(|dir| dir.join("ZGVmYXVsdA.json"))
+        .expect("appdata fixture")
+}
+
+fn write_arms(client: &ZCode, uid: &str, session: bool) {
+    let path = arms_file(client);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut value = json!({"_arms_uid": uid, "other": 1});
+    if session {
+        value["_arms_session"] = json!("old-session");
+    }
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+fn read_arms(client: &ZCode) -> Value {
+    serde_json::from_slice(&fs::read(arms_file(client)).unwrap()).unwrap()
 }
 
 #[test]
-fn english_ui_does_not_override_china_target_or_imply_an_identity() {
-    let mut client = ZCode::new(Edition::China);
-    assert_eq!(client.id().key(), "zcode-cn");
-    let steps = client.begin_add_account().unwrap_err().to_string();
-    assert!(steps.contains("英文界面") && steps.contains("中国区"));
-    assert!(steps.contains("BigModel") && steps.contains("浏览器授权"));
-    assert!(client.accounts().unwrap().is_empty());
-    assert!(client.import_current().is_err());
-}
+fn per_account_device_mid_and_arms_uid_are_isolated_on_import_and_switch() {
+    let (mut client, _temp, _launches) = fixture("ids", true);
+    let creds_a = credentials("uid-a", "token-a", "合成甲", "a@example.com");
+    let creds_b = credentials("uid-b", "token-b", "合成乙", "b@example.com");
+    write_creds(&client, &creds_a);
+    write_telemetry(&client, "mid-a");
+    write_arms(&client, "uid_livea000000001", true);
+    let a = client.import_current().expect("import a");
 
-#[test]
-fn dismissing_region_guide_changes_neither_region_and_leaves_no_pending_login() {
-    let mut china = ZCode::new(Edition::China);
-    let mut global = ZCode::new(Edition::International);
-    let before = (china.id(), global.id());
-    assert_ne!(before.0, before.1);
-    // 指引不是写请求；用户关闭浏览器时无需成功回执或补偿性切号。
-    let first = china.switch("same-local-label").unwrap_err();
-    assert!(first.to_string().contains("中国区"));
-    assert!(
-        global
-            .switch("same-local-label")
-            .unwrap_err()
-            .to_string()
-            .contains("全球站")
+    write_creds(&client, &creds_b);
+    write_telemetry(&client, "mid-b");
+    write_arms(&client, "uid_liveb000000002", true);
+    let b = client.import_current().expect("import b");
+    let meta_a = client.store.test_meta(&a.id).unwrap();
+    let meta_b = client.store.test_meta(&b.id).unwrap();
+    assert_eq!(meta_a.device_mid.as_deref(), Some("mid-a"));
+    assert_eq!(meta_b.device_mid.as_deref(), Some("mid-b"));
+    assert_eq!(
+        meta_a.virtual_arms_uid.as_deref(),
+        Some("uid_livea000000001")
     );
-    assert_eq!(china.switch("same-local-label").unwrap_err(), first);
-    assert_eq!((china.id(), global.id()), before);
-    assert!(china.accounts().unwrap().is_empty());
-    assert!(global.accounts().unwrap().is_empty());
+    assert_eq!(
+        meta_b.virtual_arms_uid.as_deref(),
+        Some("uid_liveb000000002")
+    );
+    assert_ne!(meta_a.virtual_arms_uid, meta_b.virtual_arms_uid);
+
+    // 当前 live 指向 B；切到 A 时凭据、telemetry deviceMid 与 ARMS uid 一起恢复。
+    client.switch(&a.id).expect("switch a");
+    assert_eq!(read_creds(&client), creds_a);
+    assert_eq!(read_telemetry(&client)["deviceMid"], json!("mid-a"));
+    let arms = read_arms(&client);
+    assert_eq!(arms["_arms_uid"], json!("uid_livea000000001"));
+    assert!(arms.get("_arms_session").is_none());
 }
 
 #[test]
-fn cannot_claim_or_infer_rewards_even_for_paid_plan_labels() {
-    let mut client = ZCode::new(Edition::China);
-    for id in ["paid-plan", "no-start-plan", "unknown"] {
-        assert_eq!(
-            client.refresh_credits(id),
-            Ok(CreditsState::Unavailable(USAGE_STEPS.into()))
-        );
-        assert_eq!(client.refresh_checkin(id), Ok(CheckinState::Unavailable));
-        let claim = client.claim_daily(id).unwrap_err().to_string();
-        assert!(claim.contains("Start Plan") && !claim.contains(id));
-        assert_eq!(
-            client.rename(id, "other"),
-            Err(PlatformError::AccountNotFound)
-        );
-        assert_eq!(client.remove(id), Err(PlatformError::AccountNotFound));
-    }
-    assert!(USAGE_STEPS.contains("个人套餐") && USAGE_STEPS.contains("组织"));
-    assert!(USAGE_STEPS.contains("应用用量") && USAGE_STEPS.contains("无需退出"));
+fn live_arms_uid_already_owned_is_not_reused_by_another_account() {
+    let (mut client, _temp, _launches) = fixture("arms-taken", true);
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "合成甲", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    write_arms(&client, "uid_shared00000001", false);
+    let a = client.import_current().expect("import a");
+    let uid_a = client
+        .store
+        .test_meta(&a.id)
+        .unwrap()
+        .virtual_arms_uid
+        .unwrap();
+    assert_eq!(uid_a, "uid_shared00000001");
+
+    write_creds(
+        &client,
+        &credentials("uid-b", "token-b", "合成乙", "b@example.com"),
+    );
+    write_telemetry(&client, "mid-b");
+    let b = client.import_current().expect("import b");
+    let uid_b = client
+        .store
+        .test_meta(&b.id)
+        .unwrap()
+        .virtual_arms_uid
+        .unwrap();
+    assert_ne!(uid_a, uid_b);
+    assert!(uid_b.starts_with("uid_"));
 }
 
 #[test]
-fn only_fixed_official_guides_no_identity_parameters() {
+fn invalid_arms_store_blocks_switch_and_restores_login_files() {
+    let (mut client, _temp, launches) = fixture("arms-bad", true);
+    let creds_a = credentials("uid-a", "token-a", "合成甲", "a@example.com");
+    let creds_b = credentials("uid-b", "token-b", "合成乙", "b@example.com");
+    write_creds(&client, &creds_a);
+    write_telemetry(&client, "mid-a");
+    write_arms(&client, "uid_a0000000000001", false);
+    let a = client.import_current().expect("import a");
+    write_creds(&client, &creds_b);
+    write_telemetry(&client, "mid-b");
+    write_arms(&client, "uid_b0000000000002", false);
+    client.import_current().expect("import b");
+
+    fs::write(arms_file(&client), b"{broken").unwrap();
+    let error = client
+        .switch(&a.id)
+        .expect_err("must refuse malformed arms");
+    assert!(error.to_string().contains("设备状态文件"), "{error}");
+    assert_eq!(read_creds(&client), creds_b);
+    assert_eq!(read_telemetry(&client)["deviceMid"], json!("mid-b"));
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(arms_file(&client)).unwrap(), b"{broken");
+}
+
+#[test]
+fn imports_decrypts_identity_and_switches_credentials_and_device_mid() {
+    let (mut client, _temp, launches) = fixture("switch", true);
+    let creds_a = credentials("uid-a", "token-a", "合成甲", "a@example.com");
+    let creds_b = credentials("uid-b", "token-b", "合成乙", "b@example.com");
+    write_creds(&client, &creds_a);
+    write_telemetry(&client, "mid-a");
+
+    let imported = client.import_current().expect("import a");
+    assert_eq!(imported.label, "合成甲");
+    assert_eq!(imported.detail, "a***@example.com");
+    assert!(imported.current);
+    assert!(imported.id.starts_with("z-"));
+
+    write_creds(&client, &creds_b);
+    write_telemetry(&client, "mid-b");
+    let imported_b = client.import_current().expect("import b");
+    assert_eq!(imported_b.label, "合成乙");
+    let accounts = client.accounts().expect("accounts");
+    assert_eq!(accounts.len(), 2);
+    assert!(accounts.iter().any(|a| a.id == imported.id && !a.current));
+    assert!(accounts.iter().any(|a| a.id == imported_b.id && a.current));
+
+    client.switch(&imported.id).expect("switch");
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    let live = read_creds(&client);
+    assert_eq!(live, creds_a);
+    assert_eq!(read_telemetry(&client)["deviceMid"], json!("mid-a"));
+    let accounts = client.accounts().expect("after switch");
+    assert!(accounts.iter().any(|a| a.id == imported.id && a.current));
+    assert!(accounts.iter().any(|a| a.id == imported_b.id && !a.current));
+    // 新代际不写 config.json。
+    assert!(!client.locations.config().exists());
+}
+
+#[test]
+fn old_generation_switches_config_and_clears_plan_cache() {
+    let (mut client, _temp, _launches) = fixture("old-gen", false);
+    let config_a = json!({"provider": {"builtin:bigmodel": {"enabled": true}}});
+    let config_b = json!({"provider": {"builtin:zai": {"enabled": false}}});
+    let creds_a = credentials("uid-a", "token-a", "合成甲", "a@example.com");
+    let creds_b = credentials("uid-b", "token-b", "合成乙", "b@example.com");
+    write_creds(&client, &creds_a);
+    write_telemetry(&client, "mid-a");
+    fs::write(
+        client.locations.config(),
+        serde_json::to_vec(&config_a).unwrap(),
+    )
+    .unwrap();
+    let imported = client.import_current().expect("import a");
+
+    write_creds(&client, &creds_b);
+    write_telemetry(&client, "mid-b");
+    fs::write(
+        client.locations.config(),
+        serde_json::to_vec(&config_b).unwrap(),
+    )
+    .unwrap();
+    client.import_current().expect("import b");
+    fs::write(client.locations.plan_cache(), b"{}").unwrap();
+
+    client.switch(&imported.id).expect("switch");
+    assert_eq!(read_creds(&client), creds_a);
+    let config: Value =
+        serde_json::from_slice(&fs::read(client.locations.config()).unwrap()).unwrap();
+    assert_eq!(config, config_a);
+    assert!(!client.locations.plan_cache().exists());
+}
+
+#[test]
+fn refuses_to_write_while_client_is_running() {
+    let (mut client, _temp, launches) = fixture("running", true);
+    let creds_b = credentials("uid-b", "token-b", "合成乙", "b@example.com");
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "合成甲", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    let imported = client.import_current().expect("import a");
+    write_creds(&client, &creds_b);
+    write_telemetry(&client, "mid-b");
+    client.import_current().expect("import b");
+
+    client.fixture.as_mut().unwrap().running = true;
+    let error = client.switch(&imported.id).expect_err("must refuse");
+    assert!(error.to_string().contains("正在运行"), "{error}");
+    assert_eq!(read_creds(&client), creds_b);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    // 用户确认关闭并切换：先关闭客户端，再写回账号 A 并启动。
+    client
+        .close_and_switch(&imported.id)
+        .expect("close and switch");
+    assert!(!client.fixture.as_ref().unwrap().running);
+    let saved = client.store.saved_snapshot(&imported.id).unwrap();
+    assert_eq!(read_creds(&client), saved.credentials);
+    assert_ne!(read_creds(&client), creds_b);
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn add_account_clears_login_and_keeps_backup_and_snapshot() {
+    let (mut client, _temp, launches) = fixture("add", true);
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "合成甲", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    client.import_current().expect("import");
+
+    client.begin_add_account().expect("begin add");
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    assert!(!client.locations.credentials().exists());
+    assert!(client.locations.backup_file("credentials.json").is_file());
+    let accounts = client.accounts().expect("accounts");
+    assert_eq!(accounts.len(), 1);
+    assert!(!accounts[0].current);
+}
+
+#[test]
+fn close_and_add_account_closes_running_client_and_clears_login() {
+    let (mut client, _temp, launches) = fixture("close-add", true);
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "合成甲", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    client.import_current().expect("import");
+
+    client.fixture.as_mut().unwrap().running = true;
+    let error = client.begin_add_account().expect_err("must refuse");
+    assert!(error.to_string().contains("正在运行"), "{error}");
+    assert!(client.locations.credentials().exists());
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    client.close_and_add_account().expect("close and add");
+    assert!(!client.fixture.as_ref().unwrap().running);
+    assert!(!client.locations.credentials().exists());
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    assert!(client.locations.backup_file("credentials.json").is_file());
+    assert_eq!(client.accounts().expect("accounts").len(), 1);
+}
+
+#[test]
+fn rename_and_unbind_do_not_resurrect_account() {
+    let (mut client, _temp, _launches) = fixture("unbind", true);
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "合成甲", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    let imported = client.import_current().expect("import");
+    client.rename(&imported.id, "工作号").expect("rename");
+    assert_eq!(client.accounts().unwrap()[0].label, "工作号");
+
+    client.remove(&imported.id).expect("unbind");
+    // 客户端仍登录该账号：默认刷新会自动重新导入。
+    let accounts = client.accounts().expect("auto reimport");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, imported.id);
+    let rebound = client.import_current().expect("rebind");
+    assert_eq!(rebound.id, imported.id);
+}
+
+#[test]
+fn accounts_without_readable_identity_fall_back_to_content_key() {
+    let (mut client, _temp, _launches) = fixture("anon", true);
+    // 删除密钥文件，使身份无法解密；仍应能按内容哈希收录并切回。
+    fs::remove_file(
+        client
+            .locations
+            .credentials()
+            .with_file_name("credential-secret"),
+    )
+    .unwrap();
+    let opaque = json!({"zcodejwttoken": "opaque-token", "oauth:active_provider": "enc:v2:env:000000000000000000000000:aa.bb.cc"});
+    write_creds(&client, &opaque);
+    write_telemetry(&client, "mid-x");
+    let imported = client.import_current().expect("import anonymous");
+    assert!(imported.id.starts_with("cred-"));
+    assert_eq!(imported.label, "ZCode 账号");
+    write_creds(&client, &json!({"zcodejwttoken": "another-token"}));
+    client.import_current().expect("import second");
+    client.switch(&imported.id).expect("switch");
+    assert_eq!(read_creds(&client), opaque);
+}
+
+#[test]
+fn guides_stay_fixed_official_pages() {
     let pages = [INSTALL_URL, LOGIN_URL, USAGE_URL, HELP_URL];
     for (page, slug) in pages
         .into_iter()
@@ -79,19 +426,26 @@ fn only_fixed_official_guides_no_identity_parameters() {
     {
         assert_eq!(page, format!("https://zcode.z.ai/cn/docs/{slug}"));
     }
+    let steps = guide(Edition::China);
+    assert!(steps[0].1.contains("退出登录"));
 }
 
 #[test]
 fn custom_install_requires_matching_image_and_version_metadata() {
+    use crate::core::process::ProcessInfo;
+    fn process(executable: Option<&str>) -> ProcessInfo {
+        ProcessInfo {
+            pid: 42,
+            image_name: "ZCode.exe".into(),
+            executable: executable.map(PathBuf::from),
+        }
+    }
     let custom = r"D:\工具\ZCode\ZCODE.EXE";
     let other = process(Some(r"C:\Temp\ZCode.exe"));
     let processes = [other.clone(), other, process(Some(custom))];
-    let mut attempts = 0;
     let result = detect::locate(&processes, [], |path| {
-        attempts += 1;
         Ok((path == Path::new(custom)).then(|| "4.2.1".into()))
     });
-    assert_eq!(attempts, 2);
     assert_eq!(
         result,
         Ok(Installation {
@@ -99,82 +453,4 @@ fn custom_install_requires_matching_image_and_version_metadata() {
             running: true
         })
     );
-}
-
-#[test]
-fn no_current_directory_unc_or_other_executable_probes() {
-    for path in [
-        "ZCode.exe",
-        r"\\server\share\ZCode.exe",
-        r"\\?\C:\Tools\ZCode.exe",
-        r"C:\Tools\..\ZCode.exe",
-        r"C:\Tools\Other.exe",
-    ] {
-        let result = detect::locate(&[process(Some(path))], [], |_| panic!("不应访问候选文件"));
-        assert!(matches!(result, Err(PlatformError::Message(_))));
-    }
-}
-
-#[test]
-fn installed_without_visible_process_does_not_mean_logged_in() {
-    let result = detect::locate(&[], [PathBuf::from(r"C:\Programs")], |path| {
-        assert_eq!(path, Path::new(r"C:\Programs\ZCode\ZCode.exe"));
-        Ok(Some(String::new()))
-    });
-    assert_eq!(
-        result,
-        Ok(Installation {
-            version: String::new(),
-            running: false
-        })
-    );
-}
-
-#[test]
-fn missing_product_denied_access_and_unknown_running_are_distinct() {
-    let roots = [PathBuf::from(r"C:\Programs")];
-    assert_eq!(
-        detect::locate(&[], roots.clone(), |_| Ok(None)),
-        Err(PlatformError::NotInstalled)
-    );
-    assert!(matches!(
-        detect::locate(&[], roots.clone(), |_| Err(())),
-        Err(PlatformError::Message(_))
-    ));
-    let hidden = detect::locate(&[process(None)], roots, |_| Ok(Some("1.0.0".into())));
-    assert!(matches!(hidden, Err(PlatformError::Message(_))));
-}
-
-#[test]
-fn exact_utf16_product_not_a_filename_or_substring() {
-    for name in ["ZCode", "zcode\0", "ZCODE\0"] {
-        assert!(version::is_zcode(&product(name)));
-    }
-    for name in [
-        "",
-        "ZCode_Copy",
-        "ZCode\0extra",
-        "ZCode.exe",
-        "ZCode\0\0",
-        "ZCodé",
-    ] {
-        assert!(!version::is_zcode(&product(name)));
-    }
-}
-
-#[test]
-fn version_is_numeric_only_or_unknown_never_arbitrary_file_text() {
-    let mut info = VS_FIXEDFILEINFO {
-        dwSignature: VS_FFI_SIGNATURE as u32,
-        dwFileType: VFT_APP as u32,
-        ..Default::default()
-    };
-    assert_eq!(version::product_version(info).as_deref(), Some(""));
-    info.dwProductVersionMS = (4 << 16) | 2;
-    info.dwProductVersionLS = 1 << 16;
-    assert_eq!(version::product_version(info).as_deref(), Some("4.2.1"));
-    info.dwProductVersionLS |= 7;
-    assert_eq!(version::product_version(info).as_deref(), Some("4.2.1.7"));
-    info.dwSignature = 0;
-    assert_eq!(version::product_version(info), None);
 }

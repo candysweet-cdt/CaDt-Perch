@@ -24,6 +24,7 @@ static HELPER_LOCK: Mutex<()> = Mutex::new(());
 pub enum CreditResult {
     Amount(f64),
     Unlimited,
+    RateLimited,
     NeedsLogin,
     Unavailable,
 }
@@ -37,6 +38,7 @@ impl CreditResult {
                 .map(Self::Amount)
                 .unwrap_or(Self::Unavailable),
             Some("unlimited") => Self::Unlimited,
+            Some("limited") => Self::RateLimited,
             Some("needs_login") => Self::NeedsLogin,
             _ => Self::Unavailable,
         }
@@ -48,6 +50,7 @@ pub enum CheckinResult {
     Available,
     Claimed,
     Inactive,
+    RateLimited,
     NeedsLogin,
     Unavailable,
 }
@@ -58,6 +61,7 @@ impl CheckinResult {
             Some("available") => Self::Available,
             Some("claimed") => Self::Claimed,
             Some("inactive") => Self::Inactive,
+            Some("limited") => Self::RateLimited,
             Some("needs_login") => Self::NeedsLogin,
             _ => Self::Unavailable,
         }
@@ -68,14 +72,9 @@ impl CheckinResult {
 pub enum ClaimStatus {
     Claimed,
     AlreadyClaimed,
+    RateLimited,
     NeedsLogin,
     Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClaimReport {
-    pub status: ClaimStatus,
-    pub checkin: CheckinResult,
 }
 
 fn run_helper(payload: &Payload, fields: &Value, mode: &str) -> Value {
@@ -172,8 +171,8 @@ pub fn fetch_checkin(payload: &Payload, fields: &Value) -> BTreeMap<String, Chec
         .unwrap_or_default()
 }
 
-/// 领取今日签到，并附带领取后回读的状态。
-pub fn claim_daily(payload: &Payload, fields: &Value) -> BTreeMap<String, ClaimReport> {
+/// 只提交一次签到；不在此处额外读回或重试。
+pub fn claim_daily(payload: &Payload, fields: &Value) -> BTreeMap<String, ClaimStatus> {
     let result = run_helper(payload, fields, "checkin-claim");
     result
         .as_object()
@@ -184,15 +183,10 @@ pub fn claim_daily(payload: &Payload, fields: &Value) -> BTreeMap<String, ClaimR
                         Some("claimed") => ClaimStatus::Claimed,
                         Some("already_claimed") => ClaimStatus::AlreadyClaimed,
                         Some("needs_login") => ClaimStatus::NeedsLogin,
+                        Some("limited") => ClaimStatus::RateLimited,
                         _ => ClaimStatus::Unavailable,
                     };
-                    (
-                        key.clone(),
-                        ClaimReport {
-                            status,
-                            checkin: CheckinResult::from_status(value["checkin"].as_str()),
-                        },
-                    )
+                    (key.clone(), status)
                 })
                 .collect()
         })

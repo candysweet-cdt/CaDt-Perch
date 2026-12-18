@@ -60,9 +60,10 @@ fn query(responses: &[&str]) -> Result<limits::Snapshot, ReadError> {
 }
 
 #[test]
-fn adapter_is_international_and_manual_until_a_trusted_cli_is_configured() {
+fn no_standalone_install_never_falls_back_to_a_desktop_or_path_command() {
     assert!(Codex::new(Edition::China).is_err());
-    let mut c = Codex::new(Edition::International).unwrap();
+    let fixture = super::profile_tests::Fixture::new();
+    let (mut c, rx) = fixture.adapter();
     assert_eq!(c.id().key(), "codex-intl");
     assert!(c.detect().is_err());
     assert!(c.accounts().unwrap().is_empty());
@@ -73,10 +74,11 @@ fn adapter_is_international_and_manual_until_a_trusted_cli_is_configured() {
     assert!(c.remove("fixture").is_err());
     assert!(matches!(
         c.refresh_credits("fixture"),
-        Ok(CreditsState::Unavailable(_))
+        Err(PlatformError::AccountNotFound)
     ));
     assert_eq!(c.refresh_checkin("fixture"), Ok(CheckinState::Unavailable));
     assert!(c.claim_daily("fixture").is_err());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

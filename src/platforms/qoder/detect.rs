@@ -14,14 +14,14 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 // 路径只是候选，国区归属另由文件的 ProductName 确认。未验证的发行名宁可漏报。
-const CN_NAMES: &[&str] = &[
+pub(super) const CN_NAMES: &[&str] = &[
     "Qoder CN",
     "QoderCN",
     "Qoder CN IDE",
     "QoderCN IDE",
     "Qoder IDE CN",
 ];
-const CN_EXES: &[&str] = &[
+pub(super) const CN_EXES: &[&str] = &[
     "Qoder CN.exe",
     "QoderCN.exe",
     "Qoder CN IDE.exe",
@@ -30,10 +30,12 @@ const CN_EXES: &[&str] = &[
     "Qoder.exe",
 ];
 
-const INTL_NAMES: &[&str] = &["Qoder", "Qoder IDE"];
-const INTL_EXES: &[&str] = &["Qoder.exe", "Qoder IDE.exe"];
+pub(super) const INTL_NAMES: &[&str] = &["Qoder", "Qoder IDE"];
+pub(super) const INTL_EXES: &[&str] = &["Qoder.exe", "Qoder IDE.exe"];
 
-fn edition_candidates(edition: Edition) -> (&'static [&'static str], &'static [&'static str]) {
+pub(super) fn edition_candidates(
+    edition: Edition,
+) -> (&'static [&'static str], &'static [&'static str]) {
     match edition {
         Edition::China => (CN_NAMES, CN_EXES),
         Edition::International => (INTL_NAMES, INTL_EXES),
@@ -46,7 +48,17 @@ fn local_root(path: &Path) -> bool {
         && !path.components().any(|c| c == Component::ParentDir)
 }
 
-fn candidates(edition: Edition) -> impl Iterator<Item = PathBuf> {
+/// 核对可执行文件的 ProductName 属于该区服；返回（产品名，版本）。
+pub(super) fn product_of(edition: Edition, exe: &Path) -> Option<(String, String)> {
+    let (products, _) = edition_candidates(edition);
+    let (name, version) = version::read(exe)?;
+    products
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+        .then_some((name, version))
+}
+
+pub(super) fn candidates(edition: Edition) -> impl Iterator<Item = PathBuf> {
     let (folders, executables) = edition_candidates(edition);
     let user = env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs"));
     let system = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]

@@ -1,10 +1,10 @@
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "cadt-perch-paths-{name}-{}-{}",
@@ -15,7 +15,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn touch(&self, relative: &str) -> PathBuf {
+    pub(super) fn touch(&self, relative: &str) -> PathBuf {
         let path = self.0.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();

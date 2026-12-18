@@ -1,6 +1,6 @@
 //! 只保留栖木自己生成的配置名、显示别名和上次打开时间。
 use super::paths::{local_file, read_small};
-use super::{Account, ID, PlatformError, secret};
+use super::{Account, Edition, PlatformError, PlatformId, secret};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -28,12 +28,20 @@ impl Saved {
             last_started_at: self
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
+            source: super::AccountSource::CliProfile,
         }
     }
 }
 
-pub(super) fn valid_id(id: &str) -> bool {
-    id.strip_prefix("perchcn").is_some_and(|random| {
+pub(super) fn prefix(edition: Edition) -> &'static str {
+    match edition {
+        Edition::China => "perchcn",
+        Edition::International => "perchglobal",
+    }
+}
+
+pub(super) fn valid_id(id: &str, edition: Edition) -> bool {
+    id.strip_prefix(prefix(edition)).is_some_and(|random| {
         random.len() == 24
             && random
                 .bytes()
@@ -60,13 +68,13 @@ impl State {
             .ok_or(PlatformError::AccountNotFound)
     }
 
-    fn validate(&self) -> Result<(), PlatformError> {
+    fn validate(&self, edition: Edition) -> Result<(), PlatformError> {
         if self.version != 1 {
             return Err(invalid());
         }
         let mut ids = HashSet::new();
         for entry in &self.entries {
-            if !valid_id(&entry.id) || !ids.insert(&entry.id) {
+            if !valid_id(&entry.id, edition) || !ids.insert(&entry.id) {
                 return Err(invalid());
             }
             if entry.label.trim().is_empty()
@@ -84,14 +92,16 @@ impl State {
 
 pub(super) struct Profiles {
     path: PathBuf,
+    edition: Edition,
 }
 
 impl Profiles {
-    pub fn new(home: &Path) -> Self {
+    pub fn new(home: &Path, id: PlatformId) -> Self {
         Self {
+            edition: id.edition,
             path: home
                 .join(".cadt-perch")
-                .join(ID.key())
+                .join(id.key())
                 .join("profiles.json"),
         }
     }
@@ -105,12 +115,12 @@ impl Profiles {
         }
         let bytes = read_small(&self.path, LIMIT).map_err(|_| invalid())?;
         let state: State = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        state.validate()?;
+        state.validate(self.edition)?;
         Ok(state)
     }
 
     pub fn save(&self, state: &State) -> Result<(), PlatformError> {
-        state.validate()?;
+        state.validate(self.edition)?;
         let bytes = serde_json::to_vec_pretty(state).map_err(|_| PlatformError::System)?;
         if bytes.len() as u64 > LIMIT {
             return Err(PlatformError::Message(

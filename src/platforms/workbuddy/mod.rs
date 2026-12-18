@@ -120,6 +120,56 @@ impl WorkBuddy {
         paths::client_presence(install, self.edition)
     }
 
+    /// 关闭正在运行的本区服客户端：先温和请求关闭，超时后只结束已核验安装路径的进程。
+    /// 仅在用户确认「关闭并切换」后调用；无法核实的进程绝不接管。
+    fn close_client(&self, install: &Install) -> Result<(), PlatformError> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture_client {
+            return (fixture.close)();
+        }
+        const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + CLOSE_TIMEOUT;
+        loop {
+            match self.client_presence(install)? {
+                ClientPresence::Stopped => return Ok(()),
+                ClientPresence::Unverified => {
+                    return Err(transaction::message(
+                        "无法核实运行中的客户端位置，未关闭。请手动退出后重试。",
+                    ));
+                }
+                ClientPresence::Running => {}
+            }
+            let paths = paths::client_executables(install, self.edition)?;
+            if paths.is_empty() {
+                return Err(transaction::message(
+                    "无法核实运行中的客户端进程，未关闭。请手动退出后重试。",
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                for path in &paths {
+                    let _ = process::post_close(path);
+                    let _ = process::terminate_verified(path);
+                }
+                let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match self.client_presence(install)? {
+                        ClientPresence::Stopped => return Ok(()),
+                        _ if std::time::Instant::now() >= wait_until => {
+                            return Err(transaction::message(
+                                "WorkBuddy 未能退出，未切换。请手动完全退出客户端后重试。",
+                            ));
+                        }
+                        _ => std::thread::sleep(std::time::Duration::from_millis(120)),
+                    }
+                }
+            }
+            for path in &paths {
+                let _ = process::post_close(path);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
     fn start_client(&self, install: &Install) -> Result<(), PlatformError> {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture_client {
@@ -130,6 +180,35 @@ impl WorkBuddy {
         }
         process::launch(&install.executable, None, Some(&install.root))?;
         Ok(())
+    }
+
+    fn switch_prepared(
+        &mut self,
+        install: &Install,
+        account_id: &str,
+        raw: &[u8],
+        nonce: Option<&[u8]>,
+    ) -> Result<(), PlatformError> {
+        self.edit_login(
+            install,
+            transaction::Operation::Switch {
+                key: account_id,
+                auth: raw,
+                nonce,
+            },
+        )?;
+        // 展示字段的写入失败不能诱导用户再次启动客户端。
+        let _ = self.store.mark_started(account_id);
+        Ok(())
+    }
+
+    fn add_login(&mut self, close_first: bool) -> Result<(), PlatformError> {
+        let _guard = transaction::acquire(&self.locations)?;
+        let install = self.locate_and_remember()?;
+        if close_first && self.client_presence(&install)? != ClientPresence::Stopped {
+            self.close_client(&install)?;
+        }
+        self.edit_login(&install, transaction::Operation::Add)
     }
 }
 
@@ -165,7 +244,9 @@ fn to_credits_state(result: CreditResult) -> CreditsState {
             updated_at,
         }),
         CreditResult::NeedsLogin => CreditsState::NeedsLogin,
-        CreditResult::Unavailable => CreditsState::Unavailable("积分暂不可用，稍后再试。".into()),
+        CreditResult::RateLimited | CreditResult::Unavailable => {
+            CreditsState::Unavailable("积分暂不可用，稍后再试。".into())
+        }
     }
 }
 
@@ -200,9 +281,9 @@ impl Platform for WorkBuddy {
     }
 
     fn accounts(&self) -> Result<Vec<Account>, PlatformError> {
-        // 刷新列表时自动捕获客户端当前登录（只读客户端凭据、写入栖木自己的状态目录）：
-        // 尊重登出标记与解绑墓碑；凭据未写完/无权限等失败静默降级，不影响已保存账号的列表。
-        let _ = self.store.sync_current(false);
+        // 刷新列表时默认自动导入客户端当前登录（只读客户端凭据、写入栖木自己的状态目录）：
+        // 客户端仍登录着的账号即使之前解绑也会重新绑定；凭据未写完/无权限等失败静默降级，不影响已保存账号的列表。
+        let _ = self.store.sync_current(true);
         let mut entries = self.store.entries()?;
         // 加密的手机号/昵称字段需要客户端运行时解密；无安装或失败时保持空值，不阻断列表。
         let mut phones = Map::new();
@@ -270,16 +351,18 @@ impl Platform for WorkBuddy {
         let _guard = transaction::acquire(&self.locations)?;
         let install = self.locate_and_remember()?;
         let raw = self.store.saved_raw(account_id)?;
-        self.edit_login(
-            &install,
-            transaction::Operation::Switch {
-                key: account_id,
-                auth: &raw,
-            },
-        )?;
-        // 展示字段的写入失败不能诱导用户再次启动客户端。
-        let _ = self.store.mark_started(account_id);
-        Ok(())
+        let nonce = self.store.saved_nonce(account_id)?;
+        self.switch_prepared(&install, account_id, &raw, nonce.as_deref())
+    }
+
+    fn close_and_switch(&mut self, account_id: &str) -> Result<(), PlatformError> {
+        let _guard = transaction::acquire(&self.locations)?;
+        let install = self.locate_and_remember()?;
+        // 先确认目标账号可用，再关闭正在运行的客户端，避免目标无效却中断用户工作。
+        let raw = self.store.saved_raw(account_id)?;
+        let nonce = self.store.saved_nonce(account_id)?;
+        self.close_client(&install)?;
+        self.switch_prepared(&install, account_id, &raw, nonce.as_deref())
     }
 
     fn refresh_credits(&mut self, account_id: &str) -> Result<CreditsState, PlatformError> {
@@ -290,6 +373,9 @@ impl Platform for WorkBuddy {
             ));
         };
         let result = credits::fetch_credits(&payload, &field_map(account_id, field));
+        if result.get(account_id) == Some(&CreditResult::RateLimited) {
+            return Err(PlatformError::RateLimited);
+        }
         Ok(result
             .get(account_id)
             .copied()
@@ -303,6 +389,11 @@ impl Platform for WorkBuddy {
             return Ok(CheckinState::Unavailable);
         };
         let result = credits::fetch_checkin(&payload, &field_map(account_id, field));
+        match result.get(account_id) {
+            Some(CheckinResult::RateLimited) => return Err(PlatformError::RateLimited),
+            Some(CheckinResult::NeedsLogin) => return Err(PlatformError::NotLoggedIn),
+            _ => {}
+        }
         Ok(result
             .get(account_id)
             .copied()
@@ -314,7 +405,8 @@ impl Platform for WorkBuddy {
         let field = self.query_field(account_id)?;
         let payload = self.payload()?.ok_or(PlatformError::Unavailable)?;
         let result = credits::claim_daily(&payload, &field_map(account_id, field));
-        match result.get(account_id).map(|report| report.status) {
+        match result.get(account_id) {
+            Some(credits::ClaimStatus::RateLimited) => Err(PlatformError::RateLimited),
             Some(credits::ClaimStatus::Claimed) => Ok(ClaimOutcome::Claimed),
             Some(credits::ClaimStatus::AlreadyClaimed) => Ok(ClaimOutcome::AlreadyClaimed),
             Some(credits::ClaimStatus::NeedsLogin) => Err(PlatformError::NotLoggedIn),
@@ -328,9 +420,11 @@ impl Platform for WorkBuddy {
 
     /// Only prepare the login state after the user has saved work and exited.
     fn begin_add_account(&mut self) -> Result<(), PlatformError> {
-        let _guard = transaction::acquire(&self.locations)?;
-        let install = self.locate_and_remember()?;
-        self.edit_login(&install, transaction::Operation::Add)
+        self.add_login(false)
+    }
+
+    fn close_and_add_account(&mut self) -> Result<(), PlatformError> {
+        self.add_login(true)
     }
 
     fn remove(&mut self, account_id: &str) -> Result<(), PlatformError> {
@@ -422,7 +516,9 @@ mod live_probe {
                     Ok(CreditsState::Unavailable(reason)) => {
                         println!("credits: unavailable({reason})")
                     }
-                    Ok(CreditsState::Unknown) => println!("credits: unknown"),
+                    Ok(CreditsState::Usage(_)) | Ok(CreditsState::Unknown) => {
+                        println!("credits: unknown")
+                    }
                     Err(error) => println!("credits: error({error})"),
                 }
                 match workbuddy.refresh_checkin(&account.id) {

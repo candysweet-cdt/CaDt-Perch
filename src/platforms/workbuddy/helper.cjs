@@ -84,6 +84,7 @@ async function fetchCredits(field, token) {
       ? '/v2/billing/meter/get-enterprise-user-usage'
       : '/billing/meter/get-user-resource-summary';
     const response = await postJson(domain, endpoint, token, field.userId, enterpriseId);
+    if (response.status === 429) return { status: 'limited' };
     if (response.status === 401 || response.status === 403) return { status: 'needs_login' };
     if (!response.ok) return { status: 'unavailable' };
     const body = await response.json();
@@ -103,8 +104,12 @@ async function checkinBody(field, token, path) {
   if (!token) return { ok: false, status: 'needs_login' };
   try {
     const response = await postJson(domain, path, token, field.userId, '');
+    if (response.status === 429) return { ok: false, status: 'limited' };
+    if (response.status === 401 || response.status === 403) return { ok: false, status: 'needs_login' };
     const body = await response.json().catch(() => null);
-    if (!body) return { ok: false, status: 'unavailable' };
+    if (!body || (!response.ok && !(response.status === 400 && body.code === 10001))) {
+      return { ok: false, status: 'unavailable' };
+    }
     return { ok: true, body };
   } catch {
     return { ok: false, status: 'unavailable' };
@@ -113,8 +118,12 @@ async function checkinBody(field, token, path) {
 
 function statusFromCheckinBody(body) {
   if (!body || body.code !== 0 || !body.data) return 'unavailable';
-  if (!body.data.active) return 'inactive';
-  return body.data.today_checked_in ? 'claimed' : 'available';
+  // 不能把接口变动、缺字段、类型不符当作“可领取”。
+  const { active, today_checked_in: checked } = body.data;
+  if (active === false || active === 0) return 'inactive';
+  if (active !== true && active !== 1) return 'unavailable';
+  if (checked === true || checked === 1) return 'claimed';
+  return checked === false || checked === 0 ? 'available' : 'unavailable';
 }
 
 async function queryCheckin(field, token) {
@@ -131,8 +140,8 @@ async function claimCheckin(field, token) {
   if (code === 0) status = 'claimed';
   else if (code === 10001) status = 'already_claimed';
   else return { status: 'unavailable' };
-  const latest = await queryCheckin(field, token);
-  return { status, checkin: latest.status };
+  // 单账号由应用层刷新；批量只刷新成功账号的积分，不在写入后重复探测。
+  return { status };
 }
 
 // 5.13+ 的信封：AES-256-GCM（suite 名 sym-v1），AAD 按客户端 framing 规则拼装。

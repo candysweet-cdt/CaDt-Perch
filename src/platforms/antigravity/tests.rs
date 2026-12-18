@@ -67,7 +67,7 @@ fn explicit_read_uses_only_status_then_usage_and_preserves_zero() {
 #[test]
 fn incompatible_version_or_cancelled_never_invokes_cli() {
     let cancel = AtomicBool::new(false);
-    for version in [[1, 5, 21], [1, 4, 99], [2, 0, 0]] {
+    for version in [[1, 5, 21], [1, 5, 22], [1, 5, 27], [1, 4, 99], [2, 0, 0]] {
         assert_eq!(
             cli::query(version, &budget(&cancel), |_| panic!()),
             Err(UsageError::UnsupportedVersion)
@@ -126,7 +126,7 @@ fn distinct_unauthenticated_unsupported_and_unknown_outcomes() {
         ),
     ] {
         let mut calls = vec![];
-        let error = cli::query([1, 5, 22], &budget(&AtomicBool::new(false)), |action| {
+        let error = cli::query([1, 5, 28], &budget(&AtomicBool::new(false)), |action| {
             calls.push(action);
             Ok(if step == action {
                 reply(code, "unsafe-data", err)
@@ -139,6 +139,51 @@ fn distinct_unauthenticated_unsupported_and_unknown_outcomes() {
         assert_eq!(calls.last(), Some(&step));
         assert!(!error.to_string().contains("unsafe-data"));
     }
+}
+
+#[test]
+fn unreadable_error_is_not_a_login_prompt_or_a_reason_to_retry() {
+    let mut calls = vec![];
+    let result = cli::query([1, 5, 31], &budget(&AtomicBool::new(false)), |step| {
+        calls.push(step.args());
+        Ok(Reply {
+            code: Some(1),
+            out: vec![],
+            err: vec![0xff],
+        })
+    });
+    assert_eq!(result, Err(UsageError::Unavailable));
+    assert_eq!(calls, [["login", "--status"]]);
+}
+
+#[test]
+fn manual_switch_warns_before_logout_and_never_reports_success() {
+    assert_eq!(SWITCH_LABEL, "手动切换说明");
+    assert_eq!(
+        SWITCH_GUIDE_URL,
+        "https://antigravity.google/docs/install/?tab=cli"
+    );
+    assert!(SWITCH_GUIDE[0].1.contains("共用"));
+    assert!(SWITCH_GUIDE[1].0.contains("清除登录和缓存"));
+    assert!(SWITCH_GUIDE[1].1.contains("/logout"));
+    assert!(SWITCH_GUIDE[2].1.contains("/usage"));
+    let mut adapter = Antigravity::new(Edition::International).unwrap();
+    adapter.home = Some(isolated_home("manual"));
+    let err = adapter.switch("synthetic-id").unwrap_err().to_string();
+    assert!(!err.contains("synthetic-id"));
+    let login = UsageError::NeedsLogin.to_string();
+    assert!(login.contains("agy login"));
+    assert!(!login.contains("logout"));
+    assert!(adapter.accounts().unwrap().is_empty());
+}
+
+fn isolated_home(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cadt-agy-test-{tag}-{}",
+        crate::core::secret::random_hex(6).unwrap()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 #[test]
@@ -245,12 +290,10 @@ fn invalid_reset_time_is_not_shown() {
 fn no_implicit_network_or_account_operations() {
     assert!(Antigravity::new(Edition::China).is_err());
     let mut cli = Antigravity::new(Edition::International).unwrap();
+    cli.home = Some(isolated_home("noimplicit"));
     assert_eq!(cli.id().key(), "antigravity-intl");
     assert!(cli.accounts().unwrap().is_empty());
-    assert!(matches!(
-        cli.refresh_credits("fake"),
-        Ok(CreditsState::Unavailable(_))
-    ));
+    assert!(cli.refresh_credits("fake").is_err());
     assert_eq!(cli.refresh_checkin("fake"), Ok(CheckinState::Unavailable));
     assert!(cli.begin_add_account().is_err());
     assert!(cli.import_current().is_err());
@@ -258,6 +301,9 @@ fn no_implicit_network_or_account_operations() {
     assert!(cli.claim_daily("fake").is_err());
     assert!(cli.remove("fake").is_err());
     assert!(cli.rename("fake", "alias").is_err());
+    if let Some(home) = cli.home.as_ref() {
+        let _ = std::fs::remove_dir_all(home);
+    }
 }
 
 #[test]

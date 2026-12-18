@@ -47,10 +47,10 @@ pub(super) struct Reply {
 
 fn classify(step: Step, reply: &Reply) -> UsageError {
     // 只使用短而明确的错误。任意非 0、空响应、普通网络错误都不能证明登录过期。
-    let err = std::str::from_utf8(&reply.err)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    let Ok(err) = std::str::from_utf8(&reply.err) else {
+        return UsageError::Unavailable;
+    };
+    let err = err.trim().to_ascii_lowercase();
     if err.contains("unknown command")
         || err.contains("unknown flag")
         || err.contains("unexpected argument")
@@ -81,7 +81,8 @@ pub(super) fn query(
     mut run: impl FnMut(Step) -> Result<Reply, UsageError>,
 ) -> Result<UsageSnapshot, UsageError> {
     budget.check()?;
-    if version < [1, 5, 22] || version[0] != 1 {
+    // 1.5.22 有 usage，但直到 1.5.28 才有 login --status。旧版不试探执行。
+    if version < [1, 5, 28] || version[0] != 1 {
         return Err(UsageError::UnsupportedVersion);
     }
     let checked = |step, reply: Reply| {
@@ -103,14 +104,21 @@ pub(super) fn query(
 }
 
 pub(super) fn run(image: &Image, step: Step, budget: &Budget<'_>) -> Result<Reply, UsageError> {
+    let mut cmd = Command::new(&image.path);
+    configure(&mut cmd, step)?;
+    capture(&mut cmd, budget)
+}
+
+fn configure(cmd: &mut Command, step: Step) -> Result<(), UsageError> {
     let system = folder(&FOLDERID_System)?;
     let local = folder(&FOLDERID_LocalAppData)?;
     let profile = folder(&FOLDERID_Profile)?;
-    let mut cmd = Command::new(&image.path);
     // 不继承工作区目录、可执行搜索路径、密钥、代理脚本和任意 CLI 参数。
     cmd.args(step.args())
         .current_dir(&system)
         .env_clear()
+        // 只在本次查询的子进程中禁用自动更新，不改变用户终端或系统设置。
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("SystemRoot", folder(&FOLDERID_Windows)?)
         .env("PATH", &system)
         .env("APPDATA", folder(&FOLDERID_RoamingAppData)?)
@@ -119,7 +127,22 @@ pub(super) fn run(image: &Image, step: Step, budget: &Budget<'_>) -> Result<Repl
         .env("USERPROFILE", &profile)
         .env("TEMP", local.join("Temp"))
         .env("TMP", local.join("Temp"));
-    capture(&mut cmd, budget)
+    Ok(())
+}
+
+#[test]
+fn read_commands_are_fixed_and_opt_out_of_updates_locally() {
+    for step in [Step::Status, Step::Usage] {
+        let mut cmd = Command::new("not-run.exe");
+        cmd.env("PERCH_TEST_INHERITED", "synthetic");
+        configure(&mut cmd, step).unwrap();
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), step.args());
+        assert!(!cmd.get_envs().any(|(k, _)| k == "PERCH_TEST_INHERITED"));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| { k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v == Some("true".as_ref()) })
+        );
+    }
 }
 
 // 已有 windows-sys 特性未含 System::Pipes。只声明这一项现有系统 API，不引入依赖。

@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod antigravity;
+pub mod claude;
 pub mod codex;
 pub mod minimax;
 pub mod qoder;

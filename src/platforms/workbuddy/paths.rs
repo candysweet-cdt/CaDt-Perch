@@ -1,6 +1,8 @@
 //! WorkBuddy 的本机路径与安装探测：国内版与 WorkBuddy AI 国际版的凭据、数据目录、
 //! 登出标记与版本化 Electron 载荷都按区服区分，不写死单一版本目录。
 
+mod secondary;
+
 use crate::core::{
     model::Edition,
     platform::PlatformError,
@@ -198,7 +200,7 @@ struct InstallRecord {
 }
 
 impl Locations {
-    /// 只读查找安装：运行中的进程 → 已保存位置 → 常见安装目录。不写任何文件。
+    /// 只读查找安装：运行中的进程 → 已保存位置 → 常见安装目录 → 其他固定盘的已核验安装。不写任何文件。
     pub fn locate(&self, edition: Edition) -> Result<Option<Install>, PlatformError> {
         for info in process::list_processes()? {
             if let Some(exe) = info.executable.as_deref()
@@ -216,7 +218,10 @@ impl Locations {
                 return Ok(Some(Install { root, executable }));
             }
         }
-        Ok(None)
+        if self.program_dirs.is_empty() {
+            return Ok(None);
+        }
+        secondary::locate(&self.program_dirs, edition)
     }
 
     fn saved_install(&self, edition: Edition) -> Option<Install> {
@@ -371,6 +376,35 @@ pub(super) fn client_presence(
         edition,
         &process::list_processes()?,
     ))
+}
+
+/// 当前区服正在运行的客户端可执行文件路径（去重）。任何同名但无法核实位置的进程都返回错误，
+/// 由调用方拒绝关闭，不按名称或 PID 猜测。
+pub(super) fn client_executables(
+    install: &Install,
+    edition: Edition,
+) -> Result<Vec<PathBuf>, PlatformError> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for info in process::list_processes()? {
+        let name_matches = [exe_name(edition), app_exe_name(edition)]
+            .iter()
+            .any(|name| info.image_name.eq_ignore_ascii_case(name));
+        if !name_matches {
+            continue;
+        }
+        let executable = info.executable.as_deref().ok_or_else(|| {
+            PlatformError::Message("无法核实运行中的客户端位置，未关闭。请手动退出后重试。".into())
+        })?;
+        if !same_install_path(executable, &install.root, edition) {
+            return Err(PlatformError::Message(
+                "检测到其他位置或无法核实的客户端进程，未关闭。请手动退出后重试。".into(),
+            ));
+        }
+        if !paths.iter().any(|seen| same_path(seen, executable)) {
+            paths.push(executable.to_path_buf());
+        }
+    }
+    Ok(paths)
 }
 
 pub(super) fn classify_processes(
