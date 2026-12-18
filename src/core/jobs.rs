@@ -1,29 +1,25 @@
-//! 轻量后台任务：工作线程只做阻塞操作，把结果放进共享队列并 `PostMessage` 唤醒主线程。
-//! 不引入异步运行时；工作线程不直接操作窗口或控件。
+//! 轻量后台任务：工作线程只做阻塞操作，把结果放进共享队列并调用唤醒回调。
+//! 不引入异步运行时；工作线程不直接操作界面，只请求重绘。
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicIsize, Ordering},
-};
-use windows_sys::Win32::{
-    Foundation::HWND,
-    UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+    atomic::{AtomicBool, Ordering},
 };
 
-/// 后台任务结果就绪的自定义窗口消息；主线程收到后用 [`JobQueue::drain`] 取走全部结果。
-pub const WM_JOB_READY: u32 = WM_APP + 0x10;
+type Waker = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared<T> {
-    hwnd: AtomicIsize,
+    attached: AtomicBool,
+    waker: Mutex<Option<Waker>>,
     results: Mutex<Vec<T>>,
 }
 
-/// 主线程持有的队列：绑定/解绑窗口、取走结果、派生发送端并启动工作线程。
+/// 主线程持有的队列：绑定/解绑唤醒回调、取走结果、派生发送端并启动工作线程。
 pub struct JobQueue<T> {
     shared: Arc<Shared<T>>,
 }
 
-/// 交给工作线程的发送端：把结果入队并按需投递唤醒消息。
+/// 交给工作线程的发送端：把结果入队并按需调用唤醒回调。
 #[derive(Clone)]
 pub struct JobSender<T> {
     shared: Arc<Shared<T>>,
@@ -39,20 +35,31 @@ impl<T> JobQueue<T> {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Shared {
-                hwnd: AtomicIsize::new(0),
+                attached: AtomicBool::new(false),
+                waker: Mutex::new(None),
                 results: Mutex::new(Vec::new()),
             }),
         }
     }
 
-    /// 绑定窗口；之后后台结果会向该窗口投递 [`WM_JOB_READY`]。
-    pub fn attach(&self, hwnd: HWND) {
-        self.shared.hwnd.store(hwnd as isize, Ordering::Release);
+    /// 绑定界面唤醒回调（例如 `egui::Context::request_repaint`）；之后每次结果入队都会调用。
+    pub fn attach(&self, waker: impl Fn() + Send + Sync + 'static) {
+        *self
+            .shared
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(waker));
+        self.shared.attached.store(true, Ordering::Release);
     }
 
-    /// 窗口销毁前调用；之后结果只入队不投递消息。
+    /// 界面销毁前调用；之后结果只入队不再唤醒。
     pub fn detach(&self) {
-        self.shared.hwnd.store(0, Ordering::Release);
+        self.shared.attached.store(false, Ordering::Release);
+        self.shared
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 
     pub fn sender(&self) -> JobSender<T> {
@@ -84,7 +91,7 @@ impl<T: Send + 'static> JobQueue<T> {
 }
 
 impl<T: Send> JobSender<T> {
-    /// 把结果放入队列并唤醒主线程；窗口已销毁时消息会被系统丢弃，不会触碰界面。
+    /// 把结果放入队列并请求界面重绘；界面已销毁时只入队，不会触碰窗口。
     pub fn send(&self, value: T) {
         {
             let mut results = self
@@ -94,11 +101,15 @@ impl<T: Send> JobSender<T> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             results.push(value);
         }
-        let hwnd = self.shared.hwnd.load(Ordering::Acquire);
-        if hwnd != 0 {
-            // SAFETY: 句柄来自同进程窗口；窗口已销毁时 PostMessageW 只返回失败，结果仍留在队列里。
-            unsafe {
-                PostMessageW(hwnd as HWND, WM_JOB_READY, 0, 0);
+        if self.shared.attached.load(Ordering::Acquire) {
+            let waker = self
+                .shared
+                .waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(wake) = waker {
+                wake();
             }
         }
     }
@@ -145,9 +156,28 @@ mod tests {
     #[test]
     fn detach_stops_delivery_but_queue_stays_readable() {
         let queue = JobQueue::<u8>::new();
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&woken);
+        queue.attach(move || {
+            flag.store(true, Ordering::Release);
+        });
         queue.detach();
         let sender = queue.sender();
         sender.send(7);
+        assert!(!woken.load(Ordering::Acquire));
         assert_eq!(queue.drain(), vec![7]);
+    }
+
+    #[test]
+    fn attached_waker_is_called_after_send() {
+        let queue = JobQueue::<u8>::new();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        queue.attach(move || {
+            seen.fetch_add(1, Ordering::AcqRel);
+        });
+        queue.sender().send(1);
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert_eq!(queue.drain(), vec![1]);
     }
 }
