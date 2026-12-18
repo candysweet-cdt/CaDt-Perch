@@ -23,6 +23,7 @@ fn account(id: &str, label: &str, current: bool) -> Account {
         detail: String::new(),
         current,
         last_started_at: None,
+        source: crate::core::model::AccountSource::Desktop,
     }
 }
 
@@ -60,6 +61,96 @@ fn status_request(commands: &[Command], account_id: &str) -> u64 {
             _ => None,
         })
         .expect("应包含该账号的状态查询命令")
+}
+
+#[test]
+fn codex_last_profile_preselection_never_launches_or_probes_until_manual_and_debounces() {
+    let id = PlatformId::new(PlatformKind::Codex, Edition::International);
+    let mut wb = Workbench::new([id]);
+    let mut last = account("b", "B", false);
+    last.source = crate::core::model::AccountSource::CliProfile;
+    last.last_started_at = Some(SystemTime::now());
+    let mut first = account("a", "A", false);
+    first.source = crate::core::model::AccountSource::CliProfile;
+    let list = vec![first, last];
+    let req = wb.refresh()[0].request();
+    assert!(
+        wb.apply(
+            id,
+            JobResult::Refreshed {
+                request: req,
+                installation: Ok(installation(false)),
+                accounts: Ok(list.clone())
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(wb.active_state().unwrap().selected.as_deref(), Some("b"));
+    assert!(wb.codex_usage("a").is_empty());
+    let cmds = wb.codex_usage("b");
+    let req = status_request(&cmds, "b");
+    assert_eq!(cmds.len(), 1);
+    assert!(wb.codex_usage("b").is_empty());
+    assert!(wb.select_account(Some("a")));
+    assert!(wb.codex_usage("a").is_empty());
+    assert!(
+        wb.apply(
+            id,
+            JobResult::Status {
+                request: req,
+                account_id: "b".into(),
+                credits: Ok(CreditsState::NeedsLogin),
+                checkin: Ok(CheckinState::Unavailable),
+                offers: Ok(Vec::new()),
+            }
+        )
+        .is_empty()
+    );
+    assert!(!wb.active_state().unwrap().statuses.contains_key("a"));
+    assert!(wb.codex_usage("a").is_empty());
+    let req = wb.refresh()[0].request();
+    assert!(
+        wb.apply(
+            id,
+            JobResult::Refreshed {
+                request: req,
+                installation: Ok(installation(false)),
+                accounts: Ok(list)
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(wb.active_state().unwrap().selected.as_deref(), Some("a"));
+}
+
+#[test]
+fn opening_official_codex_profile_invalidates_its_inflight_read() {
+    let id = PlatformId::new(PlatformKind::Codex, Edition::International);
+    let mut wb = Workbench::new([id]);
+    let request = wb.refresh()[0].request();
+    let mut profile = account("a", "A", false);
+    profile.source = crate::core::model::AccountSource::CliProfile;
+    wb.apply(
+        id,
+        JobResult::Refreshed {
+            request,
+            installation: Ok(installation(false)),
+            accounts: Ok(vec![profile]),
+        },
+    );
+    let request = status_request(&wb.codex_usage("a"), "a");
+    assert_eq!(wb.switch_account("a").len(), 1);
+    wb.apply(
+        id,
+        JobResult::Status {
+            request,
+            account_id: "a".into(),
+            credits: Ok(CreditsState::NeedsLogin),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    assert!(!wb.active_state().unwrap().statuses.contains_key("a"));
 }
 
 #[test]
@@ -107,6 +198,7 @@ fn refresh_loads_list_then_starts_status_for_each_account() {
             account_id: "a1".into(),
             credits: Ok(ready.clone()),
             checkin: Ok(CheckinState::Claimed),
+            offers: Ok(Vec::new()),
         },
     );
     let status = &wb.active_state().unwrap().statuses["a1"];
@@ -152,6 +244,7 @@ fn stale_refresh_and_status_results_are_ignored() {
             account_id: "a1".into(),
             credits: Ok(CreditsState::NeedsLogin),
             checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
         },
     );
 
@@ -166,6 +259,7 @@ fn stale_refresh_and_status_results_are_ignored() {
             account_id: "a1".into(),
             credits: Ok(CreditsState::Unknown),
             checkin: Ok(CheckinState::Available),
+            offers: Ok(Vec::new()),
         },
     );
     let state = wb.active_state().unwrap();
@@ -638,12 +732,14 @@ fn profile_launch_never_asserts_login() {
         },
     );
     let request = refresh[0].request();
+    let mut profile = account("p", "独立配置", false);
+    profile.source = crate::core::model::AccountSource::CliProfile;
     wb.apply(
         id,
         JobResult::Refreshed {
             request,
             installation: Ok(installation(false)),
-            accounts: Ok(vec![account("p", "独立配置", false)]),
+            accounts: Ok(vec![profile]),
         },
     );
     let request = wb.switch_account("p")[0].request();
@@ -701,4 +797,214 @@ fn old_or_failed_refresh_never_requeries_removed_accounts() {
     let state = wb.active_state().unwrap();
     assert_eq!(state.accounts[0].id, "b");
     assert!(state.accounts_error.is_some());
+}
+
+#[test]
+fn minimax_overlay_auto_queries_desktop_accounts_only() {
+    let id = PlatformId::new(PlatformKind::MiniMax, Edition::China);
+    let mut wb = Workbench::new([id]);
+    let mut desk = account("desk00000000000000aa", "桌面", true);
+    desk.source = crate::core::model::AccountSource::Desktop;
+    let mut cli = account("perchcn0000000000000000000000", "配置", false);
+    cli.source = crate::core::model::AccountSource::CliProfile;
+    let req = wb.refresh()[0].request();
+    let cmds = wb.apply(
+        id,
+        JobResult::Refreshed {
+            request: req,
+            installation: Ok(installation(false)),
+            accounts: Ok(vec![desk, cli]),
+        },
+    );
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(&cmds[0], Command::Status { account_id, .. } if account_id == "desk00000000000000aa")
+    );
+    assert_eq!(
+        wb.active_state().unwrap().selected.as_deref(),
+        Some("desk00000000000000aa")
+    );
+}
+
+#[test]
+fn minimax_overlay_switch_messages_and_close_and_switch_command() {
+    let id = PlatformId::new(PlatformKind::MiniMax, Edition::China);
+    let mut wb = Workbench::new([id]);
+    let req = wb.refresh()[0].request();
+    let mut cli = account("perchcn0000000000000000000000", "独立配置", false);
+    cli.source = crate::core::model::AccountSource::CliProfile;
+    wb.apply(
+        id,
+        JobResult::Refreshed {
+            request: req,
+            installation: Ok(installation(false)),
+            accounts: Ok(vec![
+                account("desk-a", "甲", true),
+                account("desk-b", "乙", false),
+                cli,
+            ]),
+        },
+    );
+    let cmd = wb.switch_account("desk-b");
+    assert!(matches!(cmd[0], Command::Switch { .. }));
+    let request = cmd[0].request();
+    wb.apply(
+        id,
+        JobResult::Switched {
+            request,
+            account_id: "desk-b".into(),
+            result: Ok(()),
+        },
+    );
+    let st = wb.active_state().unwrap();
+    assert!(
+        st.accounts
+            .iter()
+            .find(|a| a.id == "desk-b")
+            .unwrap()
+            .current
+    );
+    assert!(
+        !st.accounts
+            .iter()
+            .find(|a| a.id == "desk-a")
+            .unwrap()
+            .current
+    );
+    assert!(st.notice.as_ref().unwrap().text.contains("请求启动"));
+
+    let cmd = wb.close_and_switch_account("desk-a");
+    assert!(matches!(cmd[0], Command::SwitchClose { .. }));
+    wb.abort_command(&cmd[0]);
+    assert!(wb.active_state().unwrap().busy.is_empty());
+
+    let cmd = wb.switch_account("perchcn0000000000000000000000");
+    assert!(matches!(cmd[0], Command::Switch { .. }));
+    let request = cmd[0].request();
+    let next = wb.apply(
+        id,
+        JobResult::Switched {
+            request,
+            account_id: "perchcn0000000000000000000000".into(),
+            result: Ok(()),
+        },
+    );
+    assert!(matches!(next.as_slice(), [Command::Refresh { .. }]));
+    let st = wb.active_state().unwrap();
+    assert!(
+        !st.accounts
+            .iter()
+            .find(|a| a.id.starts_with("perch"))
+            .unwrap()
+            .current
+    );
+    assert!(st.notice.as_ref().unwrap().text.contains("/status"));
+}
+
+#[test]
+fn account_order_applies_and_reorders_for_every_registered_platform() {
+    for id in crate::app::PLATFORMS {
+        let mut wb = Workbench::new([id]);
+        let order: Order = serde_json::from_str(r#"["b","a"]"#).unwrap();
+        wb.load_order(id, Ok(order));
+        let request = wb.refresh()[0].request();
+        let _ = wb.apply(
+            id,
+            JobResult::Refreshed {
+                request,
+                installation: Ok(installation(false)),
+                accounts: Ok(vec![
+                    account("a", "A", false),
+                    account("b", "B", false),
+                    account("c", "C", false),
+                ]),
+            },
+        );
+        wb.arrange(id);
+        let ids = |wb: &Workbench| -> Vec<String> {
+            wb.active_state()
+                .unwrap()
+                .accounts
+                .iter()
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&wb), ["b", "a", "c"], "{id:?}");
+        assert!(wb.can_reorder(), "{id:?}");
+        let step = Place {
+            moved: "c".into(),
+            anchor: "a".into(),
+            after: false,
+        };
+        assert!(wb.begin_order(id, &step).is_some(), "{id:?}");
+        let next: Order = serde_json::from_str(r#"["b","c","a"]"#).unwrap();
+        wb.finish_order(id, Ok(next));
+        assert_eq!(ids(&wb), ["b", "c", "a"], "{id:?}");
+    }
+}
+
+#[test]
+fn minimax_oauth_session_transitions_clear_and_refresh() {
+    let id = PlatformId::new(PlatformKind::MiniMax, Edition::China);
+    let mut wb = Workbench::new([id]);
+    let req = wb.refresh()[0].request();
+    crate::app::minimax::stage_fixture(&mut wb, id, req);
+    wb.apply(
+        id,
+        JobResult::Refreshed {
+            request: req,
+            installation: Err(PlatformError::NotInstalled),
+            accounts: Ok(vec![]),
+        },
+    );
+    assert!(wb.begin_oauth(id, 1));
+    assert!(!wb.begin_oauth(id, 2));
+    assert!(!wb.minimax_ready());
+    wb.oauth_prompt(
+        id,
+        1,
+        crate::platforms::minimax::DevicePrompt {
+            user_code: "ABCD-EFGH".into(),
+            url: "https://account.minimax.cn/oauth-authorize?user_code=ABCD-EFGH".into(),
+            expires_in: 300,
+        },
+    );
+    let view = wb.active_state().unwrap().minimax.oauth().unwrap();
+    assert_eq!(view.session, 1);
+    assert_eq!(view.user_code.as_deref(), Some("ABCD-EFGH"));
+
+    assert!(
+        wb.oauth_finished(id, 2, Ok(account("x", "x", false)))
+            .is_empty()
+    );
+    assert!(wb.active_state().unwrap().minimax.oauth().is_some());
+    let cmds = wb.oauth_finished(id, 1, Ok(account("desk-new", "新号", false)));
+    assert!(matches!(cmds.as_slice(), [Command::Refresh { .. }]));
+    assert!(wb.active_state().unwrap().minimax.oauth().is_none());
+    assert!(
+        wb.active_state()
+            .unwrap()
+            .notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("新号")
+    );
+    let request = cmds[0].request();
+    wb.apply(
+        id,
+        JobResult::Refreshed {
+            request,
+            installation: Err(PlatformError::NotInstalled),
+            accounts: Ok(vec![]),
+        },
+    );
+
+    assert!(wb.begin_oauth(id, 3));
+    wb.cancel_oauth(id);
+    assert!(wb.active_state().unwrap().minimax.oauth().is_none());
+    assert!(
+        wb.oauth_finished(id, 3, Ok(account("y", "y", false)))
+            .is_empty()
+    );
 }

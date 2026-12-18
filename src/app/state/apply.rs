@@ -3,10 +3,16 @@
 use super::super::types::{Command, InstallView, JobResult, Notice, NoticeKind};
 use super::{SPAWN_ERROR, Workbench};
 use crate::core::model::{
-    Account, CheckinState, ClaimOutcome, CreditsState, PlatformId, PlatformKind,
+    Account, AccountSource, CheckinState, ClaimOffer, ClaimOutcome, CreditsState, PlatformId,
 };
 use crate::core::platform::{Installation, PlatformError};
 use std::collections::BTreeSet;
+
+/// 刷新后是否自动查询该账号的积分与签到：
+/// 桌面账号可以查询；CLI 独立配置不查询；Codex 等仅按需查询的平台保持不自动查询。
+fn auto_status(_platform: PlatformId, account: &Account) -> bool {
+    matches!(account.source, AccountSource::Desktop)
+}
 
 impl Workbench {
     /// 消费后台结果；返回需要继续派发的命令。过期结果（请求号不匹配）直接丢弃。
@@ -22,12 +28,42 @@ impl Workbench {
                 account_id,
                 credits,
                 checkin,
-            } => self.apply_status(platform, request, account_id, credits, checkin),
+                offers,
+            } => self.apply_status(platform, request, account_id, credits, checkin, offers),
             JobResult::Switched {
                 request,
                 account_id,
                 result,
             } => self.apply_switched(platform, request, account_id, result),
+            JobResult::ProfileLogin {
+                request,
+                account_id,
+                result,
+            } => {
+                if let Some(state) = self.platforms.get_mut(&platform)
+                    && state.op_requests.get(&account_id) == Some(&request)
+                {
+                    state.op_requests.remove(&account_id);
+                    state.busy.remove(&account_id);
+                    state.notice = Some(match result {
+                        Ok(()) => Notice {
+                            kind: NoticeKind::Info,
+                            text: "已打开官方登录入口，请本人授权；尚未确认登录。".into(),
+                        },
+                        Err(error) => Notice {
+                            kind: NoticeKind::Danger,
+                            text: format!("官方登录入口未打开：{error}"),
+                        },
+                    });
+                }
+                Vec::new()
+            }
+            JobResult::BatchClaimed {
+                request,
+                account_id,
+                result,
+                credits,
+            } => self.apply_batch_claim(platform, request, account_id, result, credits),
             JobResult::Claimed {
                 request,
                 account_id,
@@ -48,6 +84,44 @@ impl Workbench {
                 self.apply_imported(platform, request, result)
             }
             JobResult::Added { request, result } => self.apply_added(platform, request, result),
+            JobResult::OAuthStarted { request, result } => {
+                self.apply_oauth_started(platform, request, result)
+            }
+            JobResult::OAuthCompleted { request, result } => {
+                self.apply_oauth_completed(platform, request, result)
+            }
+            JobResult::Exported { request, result } => {
+                self.apply_exported(platform, request, result);
+                Vec::new()
+            }
+            JobResult::ImportedAccounts { request, result } => {
+                self.apply_imported_accounts(platform, request, result)
+            }
+            JobResult::ApiAccountAdded { request, result } => {
+                self.apply_api_added(platform, request, result)
+            }
+            JobResult::ResetCredits {
+                request,
+                account_id,
+                result,
+            } => {
+                self.apply_reset_credits(platform, request, account_id, result);
+                Vec::new()
+            }
+            JobResult::ResetCreditUsed {
+                request,
+                account_id,
+                result,
+            } => self.apply_reset_credit_used(platform, request, account_id, result),
+            JobResult::WarmedUp {
+                request,
+                account_id,
+                result,
+            } => self.apply_warmed_up(platform, request, account_id, result),
+            // 活动领取流程由 App 主线程编排；状态机只消费其状态更新结果。
+            JobResult::ClaimPrepared { .. }
+            | JobResult::ClaimSubmitted { .. }
+            | JobResult::ClaimSettingsSaved { .. } => Vec::new(),
         }
     }
 
@@ -93,6 +167,26 @@ impl Workbench {
                             .accounts
                             .iter()
                             .find(|a| a.current)
+                            .or_else(|| {
+                                // Suggest continuity, not quota rotation. Only preselect if the prior selection is gone.
+                                if platform.kind != crate::core::model::PlatformKind::Codex {
+                                    return None;
+                                }
+                                state
+                                    .accounts
+                                    .iter()
+                                    .filter(|a| a.last_started_at.is_some())
+                                    .max_by_key(|a| a.last_started_at)
+                            })
+                            .or_else(|| {
+                                if platform.kind == crate::core::model::PlatformKind::MiniMax {
+                                    state.accounts.iter().find(|a| {
+                                        a.source == crate::core::model::AccountSource::Desktop
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| state.accounts.first())
                             .map(|account| account.id.clone());
                     }
@@ -104,6 +198,8 @@ impl Workbench {
                 }
             }
         }
+        // A saved local profile is not a confirmed remote session. Never read provider usage from there.
+        // MiniMax 叠加页只自动查询桌面账号，CLI 配置不查询。
         let ids: Vec<String> = self
             .platforms
             .get(&platform)
@@ -111,6 +207,7 @@ impl Workbench {
                 state
                     .accounts
                     .iter()
+                    .filter(|account| auto_status(platform, account))
                     .map(|account| account.id.clone())
                     .collect()
             })
@@ -131,6 +228,7 @@ impl Workbench {
         account_id: String,
         credits: Result<CreditsState, PlatformError>,
         checkin: Result<CheckinState, PlatformError>,
+        offers: Result<Vec<ClaimOffer>, PlatformError>,
     ) -> Vec<Command> {
         let Some(state) = self.platforms.get_mut(&platform) else {
             return Vec::new();
@@ -158,6 +256,20 @@ impl Workbench {
             Ok(value) => value,
             Err(_) => CheckinState::Unavailable,
         };
+        match offers {
+            Ok(value) => {
+                status.offers = value;
+                status.offers_error = None;
+            }
+            Err(error) if platform.kind == crate::core::model::PlatformKind::ZCode => {
+                status.offers.clear();
+                status.offers_error = Some(error.to_string());
+            }
+            Err(_) => {
+                status.offers.clear();
+                status.offers_error = None;
+            }
+        }
         Vec::new()
     }
 
@@ -178,9 +290,19 @@ impl Workbench {
             }
             state.op_requests.remove(&account_id);
             state.busy.remove(&account_id);
+            let source = state
+                .accounts
+                .iter()
+                .find(|account| account.id == account_id)
+                .map(|account| account.source);
+            let is_profile = match source {
+                Some(crate::core::model::AccountSource::CliProfile) => true,
+                Some(crate::core::model::AccountSource::Desktop) => false,
+                None => crate::app::official::profile(platform).is_some(),
+            };
             match result {
                 Ok(()) => {
-                    if platform.kind == PlatformKind::MiniMax {
+                    if is_profile {
                         // 启动独立终端不等于认证成功；各配置可以同时打开。
                         state.notice = Some(Notice {
                             kind: NoticeKind::Info,
@@ -193,7 +315,9 @@ impl Workbench {
                     for account in &mut state.accounts {
                         account.current = account.id == account_id;
                     }
-                    if let InstallView::Present(install) = &mut state.install {
+                    if platform.kind == crate::core::model::PlatformKind::MiniMax {
+                        state.minimax.running = true;
+                    } else if let InstallView::Present(install) = &mut state.install {
                         install.running = true;
                     }
                     let label = state
@@ -202,11 +326,24 @@ impl Workbench {
                         .find(|account| account.id == account_id)
                         .map(|account| account.label.trim().to_string())
                         .filter(|label| !label.is_empty());
+                    let requested = match label {
+                        Some(label) => format!("已为「{label}」请求启动，请在客户端核对登录。"),
+                        None => "已请求启动，请在客户端核对登录。".into(),
+                    };
                     state.notice = Some(Notice {
                         kind: NoticeKind::Success,
-                        text: match label {
-                            Some(label) => format!("已为「{label}」请求启动，请在客户端核对登录。"),
-                            None => "已请求启动，请在客户端核对登录。".into(),
+                        text: if platform.kind == crate::core::model::PlatformKind::MiniMax {
+                            match state.accounts.iter().find(|a| a.id == account_id) {
+                                Some(account) if !account.label.trim().is_empty() => {
+                                    format!(
+                                        "已切换到「{}」并请求启动，请在客户端核对登录。",
+                                        account.label.trim()
+                                    )
+                                }
+                                _ => "已切换并请求启动，请在客户端核对登录。".into(),
+                            }
+                        } else {
+                            requested
                         },
                     });
                 }
@@ -214,7 +351,7 @@ impl Workbench {
                     needs_refresh = true;
                     state.notice = Some(Notice {
                         kind: NoticeKind::Danger,
-                        text: if platform.kind == PlatformKind::MiniMax {
+                        text: if is_profile {
                             format!("打开终端未完成：{error}")
                         } else {
                             format!("切换账号未完成：{error}")
@@ -305,6 +442,12 @@ impl Workbench {
         }
         state.op_requests.remove(&account_id);
         state.busy.remove(&account_id);
+        let was_profile = state
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .map(|account| account.source == crate::core::model::AccountSource::CliProfile)
+            .unwrap_or_else(|| crate::app::official::profile(platform).is_some());
         match result {
             Ok(()) => {
                 // 列表请求可能在解绑之前已读到旧数据，但比写入更晚送达。
@@ -336,19 +479,20 @@ impl Workbench {
                 state.status_requests.remove(&account_id);
                 state.notice = Some(Notice {
                     kind: NoticeKind::Success,
-                    text: match label {
-                        _ if platform.kind == PlatformKind::MiniMax => {
-                            "已移除配置引用，终端登录未改变。".into()
+                    text: if was_profile {
+                        "已移除配置引用，终端登录未改变。".into()
+                    } else {
+                        match label {
+                            Some(label) => format!("已解绑「{label}」。"),
+                            None => "已解绑账号。".into(),
                         }
-                        Some(label) => format!("已解绑「{label}」。"),
-                        None => "已解绑账号。".into(),
                     },
                 });
             }
             Err(error) => {
                 state.notice = Some(Notice {
                     kind: NoticeKind::Danger,
-                    text: if platform.kind == PlatformKind::MiniMax {
+                    text: if was_profile {
                         format!("移除配置失败：{error}")
                     } else {
                         format!("解绑未完成：{error}")
@@ -411,7 +555,9 @@ impl Workbench {
             let Some(state) = self.platforms.get_mut(&platform) else {
                 return Vec::new();
             };
-            if state.global_request != request || state.global_busy.is_none() {
+            if state.global_request != request
+                || state.global_busy != Some(super::GlobalBusy::Importing)
+            {
                 return Vec::new();
             }
             state.global_busy = None;
@@ -464,7 +610,7 @@ impl Workbench {
         let Some(state) = self.platforms.get_mut(&platform) else {
             return Vec::new();
         };
-        if state.global_request != request || state.global_busy.is_none() {
+        if state.global_request != request || state.global_busy != Some(super::GlobalBusy::Adding) {
             return Vec::new();
         }
         state.global_busy = None;
@@ -472,7 +618,7 @@ impl Workbench {
         match result {
             Ok(()) => {
                 state.accounts_loading = false;
-                if platform.kind == PlatformKind::MiniMax {
+                if crate::app::official::profile(platform).is_some() {
                     state.notice = Some(Notice {
                         kind: NoticeKind::Info,
                         text: "配置已创建，请在终端完成授权。".into(),
@@ -487,13 +633,18 @@ impl Workbench {
                 }
                 state.notice = Some(Notice {
                     kind: NoticeKind::Info,
-                    text: "客户端已打开，请在客户端完成登录后点击「导入当前账号」。".into(),
+                    text: if platform.kind == crate::core::model::PlatformKind::WorkBuddy {
+                        "客户端已打开，请在客户端完成登录；刷新会自动导入当前账号。切号请用栖木，勿点客户端的「登录其他账号」。"
+                    } else {
+                        "客户端已打开，请在客户端完成登录；登录后刷新列表会自动导入当前账号。"
+                    }
+                    .into(),
                 });
             }
             Err(error) => {
                 state.notice = Some(Notice {
                     kind: NoticeKind::Danger,
-                    text: if platform.kind == PlatformKind::MiniMax {
+                    text: if crate::app::official::profile(platform).is_some() {
                         format!("添加配置未完成：{error}")
                     } else {
                         format!("添加账号未完成：{error}")
@@ -528,17 +679,65 @@ impl Workbench {
                 }
             }
             Command::Switch { account_id, .. }
+            | Command::SwitchClose { account_id, .. }
+            | Command::ProfileLogin { account_id, .. }
             | Command::Claim { account_id, .. }
+            | Command::PrepareClaim { account_id, .. }
+            | Command::SubmitClaim { account_id, .. }
             | Command::Remove { account_id, .. }
-            | Command::Rename { account_id, .. } => {
+            | Command::Rename { account_id, .. }
+            | Command::Warmup { account_id, .. } => {
                 if state.op_requests.get(account_id) == Some(&request) {
                     state.op_requests.remove(account_id);
                     state.busy.remove(account_id);
                 }
             }
-            Command::ImportCurrent { .. } | Command::AddAccount { .. } => {
+            Command::ConsumeResetCredit { account_id, .. } => {
+                if state.op_requests.get(account_id) == Some(&request) {
+                    state.op_requests.remove(account_id);
+                    state.busy.remove(account_id);
+                }
+                state.reset_cards.loading = false;
+            }
+            Command::BatchClaim { account_id, .. } => {
+                self.abort_batch_claim(platform, request, account_id);
+                return;
+            }
+            Command::StartOAuth { .. } => {
+                if state
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|view| view.request == request)
+                {
+                    state.oauth = None;
+                }
+            }
+            Command::CompleteOAuth { .. } => {
+                if let Some(view) = state.oauth.as_mut()
+                    && view.request == request
+                {
+                    view.busy = false;
+                }
+            }
+            Command::ListResetCredits { .. } => {
+                if state.reset_cards.request == request {
+                    state.reset_cards.loading = false;
+                    state.reset_cards.error = Some(SPAWN_ERROR.into());
+                }
+            }
+            Command::ImportCurrent { .. }
+            | Command::AddAccount { .. }
+            | Command::AddAccountClose { .. }
+            | Command::ExportAccounts { .. }
+            | Command::ImportAccounts { .. }
+            | Command::AddApiAccount { .. } => {
                 if state.global_request == request {
                     state.global_busy = None;
+                }
+            }
+            Command::SaveClaimSettings { .. } => {
+                if state.claim_settings_request == request {
+                    state.claim_settings_request = 0;
                 }
             }
         }
