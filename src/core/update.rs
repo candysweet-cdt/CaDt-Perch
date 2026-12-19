@@ -1,16 +1,17 @@
 //! 检查新版本：只查询 Gitee Releases 的最新版本号，不下载、不替换程序。
+//! 匿名 Gitee API 常被按 IP 限流（403），因此走网页入口 `releases/latest` 的 302 重定向，
+//! 从 `Location` 头的 `/releases/tag/<tag>` 读出最新发行标签；不跟随重定向、不访问该地址。
 //! 只在用户点击「检查更新」时由后台线程调用；失败返回可读错误，由界面降级为提示。
 
 use super::http;
-use serde_json::Value;
 use std::time::Duration;
 
 /// 当前程序版本（编译期来自 Cargo.toml）。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 发布页固定地址：检查结果只给出入口，不在程序内下载或替换 exe。
 pub const RELEASES_URL: &str = "https://gitee.com/candysweet-cdt/CaDt-Perch/releases";
-/// Gitee 公共仓库的最新发行版接口；匿名只读，不携带本机任何数据。
-const LATEST_URL: &str = "https://gitee.com/api/v5/repos/candysweet-cdt/CaDt-Perch/releases/latest";
+/// Gitee 的「最新发行版」网页入口：有发行版时 302 到 `/releases/tag/<tag>`，没有时 404。
+const LATEST_URL: &str = "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/latest";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一次检查的结果：当前版本与最新发行版的版本号都已规范化（无前导 v）。
@@ -25,11 +26,11 @@ pub enum Outcome {
 pub enum CheckError {
     /// 连接、超时或读取响应失败。
     Network,
-    /// 被 Gitee 限流（匿名接口常见）。
+    /// 被 Gitee 限流（403/429）。
     RateLimited,
     /// 仓库还没有发行版。
     NoRelease,
-    /// 接口返回其他非 200。
+    /// 返回了意外的状态码。
     Failed,
     /// 响应里没有可识别的版本号。
     Invalid,
@@ -49,29 +50,38 @@ impl CheckError {
 
 /// 查询最新发行版并与当前版本比较。阻塞调用，只可在后台线程使用。
 pub fn check() -> Result<Outcome, CheckError> {
-    let headers = [("Accept", "application/json"), ("User-Agent", "CaDt-Perch")];
-    let response = http::request("GET", LATEST_URL, &headers, None, TIMEOUT)
+    let headers = [("Accept", "text/html")];
+    let response = http::request_without_redirect("GET", LATEST_URL, &headers, None, TIMEOUT)
         .map_err(|_| CheckError::Network)?;
-    classify_status(response.status)?;
-    let latest = parse_latest_tag(&response.body).ok_or(CheckError::Invalid)?;
+    resolve(response.status, response.location.as_deref())
+}
+
+/// 把 `/releases/latest` 的响应解释为检查结果；拆成纯函数便于测试。
+fn resolve(status: u16, location: Option<&str>) -> Result<Outcome, CheckError> {
+    classify_status(status)?;
+    let latest = location
+        .and_then(parse_latest_location)
+        .ok_or(CheckError::Invalid)?;
     compare(CURRENT_VERSION, &latest)
 }
 
-/// 只把 200 当作成功；403/429 多为匿名限流，404 表示还没有发行版，其余归为失败。
+/// 把重定向状态与限流、无发行版等失败原因分开。
 fn classify_status(status: u16) -> Result<(), CheckError> {
     match status {
-        200 => Ok(()),
+        301 | 302 | 303 | 307 | 308 => Ok(()),
         403 | 429 => Err(CheckError::RateLimited),
         404 => Err(CheckError::NoRelease),
         _ => Err(CheckError::Failed),
     }
 }
 
-/// 从 Gitee `releases/latest` 的 JSON 中取 `tag_name`，去掉前导 v 并校验是版本号。
-pub fn parse_latest_tag(body: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let tag = value.get("tag_name")?.as_str()?;
-    let normalized = strip_prefix_version(tag)?;
+/// 从 `Location`（如 `https://gitee.com/.../releases/tag/v0.2.0`）里取出标签并规范化。
+/// 只认 `/releases/tag/<tag>` 路径段，不把地址用于任何网络访问或打开操作。
+pub fn parse_latest_location(location: &str) -> Option<String> {
+    let (_, rest) = location.split_once("/releases/tag/")?;
+    let segment = rest.split(['/', '?', '#']).next()?;
+    let decoded = http::percent_decode(segment);
+    let normalized = strip_prefix_version(&decoded)?;
     parse_version(normalized)?;
     Some(normalized.to_owned())
 }
@@ -161,18 +171,60 @@ mod tests {
     }
 
     #[test]
-    fn extracts_tag_name_from_release_json_only_when_valid() {
-        let body = br#"{"tag_name":"v0.2.0","name":"0.2.0","html_url":"https://example.com"}"#;
-        assert_eq!(parse_latest_tag(body).as_deref(), Some("0.2.0"));
+    fn extracts_tag_from_redirect_location_only_when_valid() {
         assert_eq!(
-            parse_latest_tag(br#"{"tag_name":"0.3.1"}"#).as_deref(),
+            parse_latest_location(
+                "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0"
+            )
+            .as_deref(),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            parse_latest_location("/candysweet-cdt/CaDt-Perch/releases/tag/0.3.1").as_deref(),
             Some("0.3.1")
         );
-        assert_eq!(parse_latest_tag(br#"{"name":"no tag"}"#), None);
-        assert_eq!(parse_latest_tag(br#"{"tag_name":"nightly"}"#), None);
-        assert_eq!(parse_latest_tag(br#"{"tag_name":123}"#), None);
-        assert_eq!(parse_latest_tag(b"not json"), None);
-        assert_eq!(parse_latest_tag(b"[]"), None);
+        assert_eq!(
+            parse_latest_location("https://gitee.com/a/b/releases/tag/V1.2.3?x=1#y").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            parse_latest_location("https://gitee.com/a/b/releases/tag/v0.2.0%2Drc1").as_deref(),
+            Some("0.2.0-rc1"),
+            "百分号编码的标签解码后保留后缀，由版本比较忽略后缀"
+        );
+        for bad in [
+            "https://gitee.com/candysweet-cdt/CaDt-Perch/releases",
+            "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/",
+            "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/nightly",
+            "https://gitee.com/a/b/releases/tag/",
+            "",
+        ] {
+            assert_eq!(parse_latest_location(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_status_and_resolves_redirect() {
+        assert_eq!(classify_status(301), Ok(()));
+        assert_eq!(classify_status(302), Ok(()));
+        assert_eq!(classify_status(403), Err(CheckError::RateLimited));
+        assert_eq!(classify_status(429), Err(CheckError::RateLimited));
+        assert_eq!(classify_status(404), Err(CheckError::NoRelease));
+        assert_eq!(classify_status(500), Err(CheckError::Failed));
+        assert_eq!(classify_status(200), Err(CheckError::Failed));
+
+        let location = "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0";
+        assert_eq!(
+            resolve(302, Some(location)),
+            Ok(Outcome::UpToDate {
+                current: "0.2.0".to_owned(),
+                latest: "0.2.0".to_owned(),
+            })
+        );
+        assert_eq!(resolve(302, None), Err(CheckError::Invalid));
+        assert_eq!(resolve(302, Some(RELEASES_URL)), Err(CheckError::Invalid));
+        assert_eq!(resolve(404, None), Err(CheckError::NoRelease));
+        assert_eq!(resolve(403, Some(location)), Err(CheckError::RateLimited));
     }
 
     #[test]
@@ -192,16 +244,6 @@ mod tests {
             })
         );
         assert_eq!(compare("bad", "0.2.0"), Err(CheckError::Invalid));
-    }
-
-    #[test]
-    fn classifies_http_status_without_leaking_details() {
-        assert_eq!(classify_status(200), Ok(()));
-        assert_eq!(classify_status(403), Err(CheckError::RateLimited));
-        assert_eq!(classify_status(429), Err(CheckError::RateLimited));
-        assert_eq!(classify_status(404), Err(CheckError::NoRelease));
-        assert_eq!(classify_status(500), Err(CheckError::Failed));
-        assert_eq!(classify_status(301), Err(CheckError::Failed));
     }
 
     #[test]

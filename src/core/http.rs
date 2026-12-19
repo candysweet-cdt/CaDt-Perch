@@ -1,13 +1,16 @@
-//! 最小 HTTPS 客户端（WinHTTP）：只用于平台只读查询与活动领取。
-//! 仅接受 https URL；不跟随任意重定向、不输出请求头或响应正文。阻塞调用，只可在后台线程使用。
+//! 最小 HTTPS 客户端（WinHTTP）：只用于平台只读查询、活动领取与检查更新。
+//! 仅接受 https URL；不跟随任意重定向（仅读取 3xx 的 `Location` 头）、不输出请求头或响应正文。
+//! 阻塞调用，只可在后台线程使用。
 
 use super::wide_str;
 use std::{mem::size_of, ptr, time::Duration};
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
 };
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
@@ -84,6 +87,8 @@ pub enum HttpError {
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// 3xx 响应的 `Location` 头（不跟随重定向；其他响应为 None）。
+    pub location: Option<String>,
 }
 
 struct Handle(*mut core::ffi::c_void);
@@ -167,12 +172,35 @@ fn headers_text(headers: &[(&str, &str)]) -> Result<Vec<u16>, HttpError> {
 }
 
 /// 发送一次 HTTPS 请求；`timeout` 同时用于连接、发送与接收。
+/// 沿用 WinHTTP 的默认重定向策略（与其他平台适配器的既有行为一致）。
 pub fn request(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout: Duration,
+) -> Result<Response, HttpError> {
+    send(method, url, headers, body, timeout, false)
+}
+
+/// 发送一次 HTTPS 请求但不跟随重定向：3xx 直接返回状态码与 `Location` 头，供检查更新读取版本标签。
+pub fn request_without_redirect(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Response, HttpError> {
+    send(method, url, headers, body, timeout, true)
+}
+
+fn send(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    no_redirect: bool,
 ) -> Result<Response, HttpError> {
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
         return Err(HttpError::BadRequest);
@@ -182,7 +210,8 @@ pub fn request(
     let method = wide_str(method).ok_or(HttpError::BadRequest)?;
     let host = wide_str(&target.host).ok_or(HttpError::BadUrl)?;
     let path = wide_str(&target.path).ok_or(HttpError::BadUrl)?;
-    let agent = wide_str("CaDt-Perch/0.1").ok_or(HttpError::BadRequest)?;
+    let agent =
+        wide_str(concat!("CaDt-Perch/", env!("CARGO_PKG_VERSION"))).ok_or(HttpError::BadRequest)?;
     let millis = i32::try_from(timeout.as_millis()).unwrap_or(30_000);
 
     // SAFETY: 所有字符串都以 NUL 结尾并在调用期间存活；句柄由 Handle 关闭。
@@ -234,6 +263,21 @@ pub fn request(
     if request.0.is_null() {
         return Err(HttpError::Transport);
     }
+    if no_redirect {
+        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: request 有效；policy 在调用期间存活。
+        if unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&policy as *const u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        } == 0
+        {
+            return Err(HttpError::Transport);
+        }
+    }
     // WinHTTP 的头部长度参数以字符计；(u32::MAX, 即 -1) 表示按 NUL 结尾自动计算。
     let header_len = if headers.len() > 1 { u32::MAX } else { 0 };
     let body_len = body.map_or(0, |bytes| bytes.len());
@@ -274,6 +318,10 @@ pub fn request(
         return Err(HttpError::Transport);
     }
     let status = u16::try_from(status).map_err(|_| HttpError::Transport)?;
+    let location = (300..400)
+        .contains(&status)
+        .then(|| header_text(request.0, WINHTTP_QUERY_LOCATION))
+        .flatten();
     let mut body = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -299,7 +347,50 @@ pub fn request(
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    Ok(Response { status, body })
+    Ok(Response {
+        status,
+        body,
+        location,
+    })
+}
+
+/// 读取一个字符串响应头；不存在或读取失败时返回 None。
+fn header_text(request: *mut core::ffi::c_void, query: u32) -> Option<String> {
+    let mut bytes: u32 = 0;
+    // SAFETY: request 有效；第一次调用只查询所需字节数，空缓冲区不会被写入。
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            query,
+            ptr::null(),
+            ptr::null_mut(),
+            &mut bytes,
+            ptr::null_mut(),
+        );
+    }
+    if bytes == 0 || bytes > 64 * 1024 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut bytes_out = (buffer.len() * 2) as u32;
+    // SAFETY: 缓冲区长度与 bytes_out 一致；查询期间 request 与缓冲区都存活。
+    if unsafe {
+        WinHttpQueryHeaders(
+            request,
+            query,
+            ptr::null(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes_out,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return None;
+    }
+    let units = (bytes_out as usize / 2).min(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..units]);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 #[cfg(test)]
