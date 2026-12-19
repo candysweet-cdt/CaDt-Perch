@@ -1084,3 +1084,32 @@ fn returning_from_client_follows_new_login_but_keeps_manual_selection() {
         assert!(state.notice.as_ref().unwrap().text.contains("已在列表中"));
     }
 }
+
+#[test]
+fn explicit_refresh_after_a_superseded_focus_relist_still_queries_status() {
+    for id in [cn(), PlatformId::new(PlatformKind::ZCode, Edition::China)] {
+        let mut wb = Workbench::new([id]);
+        wb.select_platform(id);
+        let reply = |request, current_b: bool| JobResult::Refreshed {
+            request,
+            installation: Ok(installation(true)),
+            accounts: Ok(vec![
+                account("a", "甲", !current_b),
+                account("b", "乙", current_b),
+            ]),
+        };
+        let initial = wb.refresh()[0].request();
+        let expected = wb.apply(id, reply(initial, false));
+        assert!(!expected.is_empty(), "首次加载会查询状态");
+
+        // 回到窗口触发的重读尚未返回，用户又点了刷新：这次显式刷新仍要查询状态。
+        let relist = wb.resume_client_login()[0].request();
+        let explicit = wb.refresh()[0].request();
+        assert_ne!(relist, explicit);
+        assert!(
+            wb.apply(id, reply(relist, false)).is_empty(),
+            "被取代的重读结果丢弃"
+        );
+        assert_eq!(wb.apply(id, reply(explicit, true)).len(), expected.len());
+    }
+}

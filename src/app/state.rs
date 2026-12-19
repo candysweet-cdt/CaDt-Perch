@@ -285,6 +285,9 @@ impl Workbench {
         state.list_request = request;
         state.accounts_loading = true;
         state.accounts_error = None;
+        // 「只重读列表」只属于发出它的那次请求：在途的重读被这里的刷新取代后，
+        // 旧响应会因请求号不匹配被丢弃，这次刷新仍要查询积分与签到。
+        state.relist_only = false;
         vec![Command::Refresh { platform, request }]
     }
 
