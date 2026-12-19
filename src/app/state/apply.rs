@@ -4,6 +4,7 @@ use super::super::types::{Command, InstallView, JobResult, Notice, NoticeKind};
 use super::{SPAWN_ERROR, Workbench};
 use crate::core::model::{
     Account, AccountSource, CheckinState, ClaimOffer, ClaimOutcome, CreditsState, PlatformId,
+    PlatformKind,
 };
 use crate::core::platform::{Installation, PlatformError};
 use std::collections::BTreeSet;
@@ -149,6 +150,15 @@ impl Workbench {
                 Ok(list) => {
                     let keep: BTreeSet<String> =
                         list.iter().map(|account| account.id.clone()).collect();
+                    if matches!(platform.kind, PlatformKind::ZCode | PlatformKind::WorkBuddy)
+                        && let Some(current) = list.iter().find(|a| a.current)
+                        && !state
+                            .accounts
+                            .iter()
+                            .any(|a| a.current && a.id == current.id)
+                    {
+                        state.selected = Some(current.id.clone());
+                    }
                     state.accounts = list;
                     state.accounts_error = None;
                     state.statuses.retain(|id, _| keep.contains(id));
@@ -169,7 +179,7 @@ impl Workbench {
                             .find(|a| a.current)
                             .or_else(|| {
                                 // Suggest continuity, not quota rotation. Only preselect if the prior selection is gone.
-                                if platform.kind != crate::core::model::PlatformKind::Codex {
+                                if platform.kind != PlatformKind::Codex {
                                     return None;
                                 }
                                 state
@@ -179,7 +189,7 @@ impl Workbench {
                                     .max_by_key(|a| a.last_started_at)
                             })
                             .or_else(|| {
-                                if platform.kind == crate::core::model::PlatformKind::MiniMax {
+                                if platform.kind == PlatformKind::MiniMax {
                                     state.accounts.iter().find(|a| {
                                         a.source == crate::core::model::AccountSource::Desktop
                                     })
@@ -267,7 +277,7 @@ impl Workbench {
                 status.offers = value;
                 status.offers_error = None;
             }
-            Err(error) if platform.kind == crate::core::model::PlatformKind::ZCode => {
+            Err(error) if platform.kind == PlatformKind::ZCode => {
                 status.offers.clear();
                 status.offers_error = Some(error.to_string());
             }
@@ -321,10 +331,10 @@ impl Workbench {
                     for account in &mut state.accounts {
                         account.current = account.id == account_id;
                     }
-                    if platform.kind == crate::core::model::PlatformKind::MiniMax {
+                    if platform.kind == PlatformKind::MiniMax {
                         state.minimax.running = true;
                     } else {
-                        if platform.kind == crate::core::model::PlatformKind::Codex {
+                        if platform.kind == PlatformKind::Codex {
                             state.codex_running = true;
                         }
                         if let InstallView::Present(install) = &mut state.install {
@@ -343,7 +353,7 @@ impl Workbench {
                     };
                     state.notice = Some(Notice {
                         kind: NoticeKind::Success,
-                        text: if platform.kind == crate::core::model::PlatformKind::MiniMax {
+                        text: if platform.kind == PlatformKind::MiniMax {
                             match state.accounts.iter().find(|a| a.id == account_id) {
                                 Some(account) if !account.label.trim().is_empty() => {
                                     format!(
@@ -582,19 +592,25 @@ impl Workbench {
                             previous.current = false;
                         }
                     }
-                    if let Some(existing) = state
+                    let updated = if let Some(existing) = state
                         .accounts
                         .iter_mut()
                         .find(|existing| existing.id == account.id)
                     {
                         *existing = account;
+                        true
                     } else {
                         state.accounts.push(account);
-                    }
+                        false
+                    };
                     state.selected = imported_id.clone();
                     state.notice = Some(Notice {
                         kind: NoticeKind::Success,
-                        text: "已导入当前登录账号。".into(),
+                        text: if updated && matches!(platform.kind, PlatformKind::WorkBuddy | PlatformKind::ZCode) {
+                            "当前账号已在列表中，已更新登录凭据。请点「添加账号」并在客户端登录其他账号。"
+                        } else {
+                            "已导入当前登录账号。"
+                        }.into(),
                     });
                 }
                 Err(error) => {
@@ -644,7 +660,7 @@ impl Workbench {
                 }
                 state.notice = Some(Notice {
                     kind: NoticeKind::Info,
-                    text: if platform.kind == crate::core::model::PlatformKind::WorkBuddy {
+                    text: if platform.kind == PlatformKind::WorkBuddy {
                         "客户端已打开，请在客户端完成登录；刷新会自动导入当前账号。切号请用栖木，勿点客户端的「登录其他账号」。"
                     } else {
                         "客户端已打开，请在客户端完成登录；登录后刷新列表会自动导入当前账号。"

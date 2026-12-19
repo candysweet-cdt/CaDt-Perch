@@ -727,6 +727,11 @@ impl App {
         self.dispatch(commands);
     }
 
+    pub(crate) fn resume_client_login(&mut self) {
+        let commands = self.workbench.resume_client_login();
+        self.dispatch(commands);
+    }
+
     pub fn refresh(&mut self) {
         let commands = self.workbench.refresh();
         self.dispatch(commands);

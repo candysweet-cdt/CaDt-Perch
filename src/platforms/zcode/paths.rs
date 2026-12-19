@@ -1,4 +1,4 @@
-//! ZCode 的本机路径：登录/设备状态位于 `~/.zcode/v2`（可被 `setting.json.dataBaseDir` 重定向），
+//! ZCode 的本机路径：登录/设备状态位于 `~/.zcode/v2`（支持设置与 ZCODE_DATA_BASE_DIR 重定向），
 //! 安装位置优先取运行中的进程，其次上次记住的位置与常见安装目录。
 
 use super::version;
@@ -36,7 +36,7 @@ struct InstallRecord {
     executable: String,
 }
 
-fn resolve_data_root(home: &Path) -> PathBuf {
+fn resolve_data_root(home: &Path, env_base: Option<&str>) -> PathBuf {
     let setting = home.join(".zcode").join("v2").join("setting.json");
     let base = fs::read(setting)
         .ok()
@@ -50,7 +50,15 @@ fn resolve_data_root(home: &Path) -> PathBuf {
                 .map(PathBuf::from)
         })
         .filter(|dir| dir.is_absolute());
-    base.unwrap_or_else(|| home.to_path_buf())
+    // 客户端先用显式迁移设置，再用环境指定的基目录。登录文件缺失时
+    // 仍须使用同一路径，不能回退到可能残留其他账号的旧目录。
+    base.or_else(|| {
+        env_base
+            .map(str::trim)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    })
+    .unwrap_or_else(|| home.to_path_buf())
 }
 
 impl Locations {
@@ -61,7 +69,7 @@ impl Locations {
             .ok_or_else(|| {
                 PlatformError::Message("找不到当前用户的主目录，无法定位 ZCode。".into())
             })?;
-        let data_root = resolve_data_root(&home);
+        let data_root = resolve_data_root(&home, env::var("ZCODE_DATA_BASE_DIR").ok().as_deref());
         let state = secret::state_dir()?.join(PlatformId::new(PlatformKind::ZCode, edition).key());
         let appdata = env::var_os("APPDATA")
             .filter(|value| !value.is_empty())
@@ -81,7 +89,7 @@ impl Locations {
 
     #[cfg(test)]
     pub(super) fn test_locations(home: PathBuf, state: PathBuf, edition: Edition) -> Self {
-        let data_root = resolve_data_root(&home);
+        let data_root = resolve_data_root(&home, None);
         let appdata = home.join("appdata");
         Self {
             home,
@@ -289,14 +297,19 @@ mod tests {
             br#"{"dataBaseDir":"relative/path"}"#,
         )
         .unwrap();
-        assert_eq!(resolve_data_root(&home), home);
+        assert_eq!(resolve_data_root(&home, None), home);
+        assert_eq!(resolve_data_root(&home, Some("relative")), home);
+        let env_base = temp.join("env-data");
+        let value = format!("  {}  ", env_base.display());
+        assert_eq!(resolve_data_root(&home, Some(&value)), env_base);
         let custom = temp.join("custom-data");
         fs::write(
             v2.join("setting.json"),
             serde_json::to_vec(&serde_json::json!({"dataBaseDir": custom})).unwrap(),
         )
         .unwrap();
-        assert_eq!(resolve_data_root(&home), custom);
+        assert_eq!(resolve_data_root(&home, None), custom);
+        assert_eq!(resolve_data_root(&home, Some(&value)), custom);
         let _ = fs::remove_dir_all(&temp);
     }
 }

@@ -642,3 +642,30 @@ fn preserve_sessions_failures_degrade_to_ordinary_switch() {
             .is_some_and(|text| text.contains("未找到客户端会话数据库"))
     );
 }
+
+#[test]
+fn junction_import_saves_snapshot_and_add_prepares_login() {
+    let (dir, mut platform) = fixture("data-link");
+    let home = dir.0.join("home");
+    let data = dir.0.join("moved");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(data.join("auth")).unwrap();
+    crate::core::test_junction(&home.join(".workbuddy"), &data);
+    let auth = data.join("auth/workbuddy-desktop.info");
+    fs::write(&auth, credential("user-1", "token-1", "fixture")).unwrap();
+    let account = platform.import_current().unwrap();
+    assert!(
+        platform
+            .store()
+            .locations()
+            .accounts_dir()
+            .join("user-1.dpapi")
+            .is_file()
+    );
+    assert_eq!(account.id, "user-1");
+    set_client(&mut platform, stopped, || Ok(()));
+    platform.begin_add_account().unwrap();
+    assert!(!auth.exists());
+    assert!(platform.store.marker_path().is_file());
+    assert!(platform.store.saved_raw("user-1").is_ok());
+}

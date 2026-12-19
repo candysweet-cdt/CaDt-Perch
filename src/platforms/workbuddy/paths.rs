@@ -129,7 +129,7 @@ impl Locations {
     }
 
     pub fn data_dir(&self, edition: Edition) -> PathBuf {
-        self.home.join(data_dir_name(edition))
+        data_directory(&self.home, edition)
     }
 
     /// 登出标记：按当前凭据文件名派生。
@@ -150,6 +150,41 @@ impl Locations {
     }
 }
 
+/// 用户可能把平台数据根目录迁到本机固定盘。仅解析这一层联接，
+/// 后续操作使用核实后的实际路径，其他重解析点仍由逐级检查拒绝。
+fn data_directory(home: &Path, edition: Edition) -> PathBuf {
+    let root = home.join(data_dir_name(edition));
+    junction_target(home, &root).unwrap_or(root)
+}
+
+fn junction_target(home: &Path, root: &Path) -> Option<PathBuf> {
+    use super::transaction::checked_directory;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa0000003;
+    if !fs::symlink_metadata(root).ok()?.is_symlink() || !checked_directory(home) {
+        return None;
+    }
+    let wide = crate::core::wide_os(root.as_os_str())?;
+    // SAFETY: 文件名以 NUL 结尾，输出缓冲区完整，成功后立即关闭查找句柄。
+    let mut info = std::mem::MaybeUninit::<WIN32_FIND_DATAW>::uninit();
+    let info = unsafe {
+        let handle = FindFirstFileW(wide.as_ptr(), info.as_mut_ptr());
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        FindClose(handle);
+        info.assume_init()
+    };
+    if info.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT {
+        return None;
+    }
+    let target = fs::read_link(root).ok()?;
+    (target.file_name().is_some() && checked_directory(&target)).then_some(target)
+}
+
 /// 凭据路径规则：新位置存在登录文件、登出标记或迁移标记任一项时用新位置，否则回退旧位置。
 pub fn auth_path_from(home: &Path, local: &Path, edition: Edition) -> PathBuf {
     let file = auth_file_name(edition);
@@ -159,7 +194,7 @@ pub fn auth_path_from(home: &Path, local: &Path, edition: Edition) -> PathBuf {
         .join("Public")
         .join("auth")
         .join(file);
-    let dir = home.join(data_dir_name(edition)).join("auth");
+    let dir = data_directory(home, edition).join("auth");
     let current = dir.join(file);
     let migrated = dir.join(format!("{file}{MIGRATED_SUFFIX}"));
     if current.exists() || marker_for(&current).exists() || migrated.exists() {

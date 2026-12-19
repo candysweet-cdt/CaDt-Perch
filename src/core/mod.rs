@@ -47,6 +47,19 @@ pub(crate) fn wide_str(value: &str) -> Option<Vec<u16>> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_junction(link: &std::path::Path, target: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile","-NonInteractive","-Command",
+                "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+            .env("TEST_LINK", link)
+            .env("TEST_TARGET", target)
+            .creation_flags(0x08000000)
+            .status().unwrap();
+    assert!(status.success());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

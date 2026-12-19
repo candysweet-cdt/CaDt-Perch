@@ -36,6 +36,14 @@ fn pending() -> PlatformError {
 
 /// Never follow a link, junction, mapped drive or alternate data stream into a directory.
 pub(super) fn checked_entry(path: &Path) -> Result<bool, PlatformError> {
+    checked_path(path, false)
+}
+
+pub(super) fn checked_directory(path: &Path) -> bool {
+    matches!(checked_path(path, true), Ok(true))
+}
+
+fn checked_path(path: &Path, directory: bool) -> Result<bool, PlatformError> {
     let bad = || message("无法核实操作目标是本机普通文件，已停止。");
     let mut iter = path.components();
     let Some(Component::Prefix(prefix)) = iter.next() else {
@@ -90,7 +98,7 @@ pub(super) fn checked_entry(path: &Path) -> Result<bool, PlatformError> {
         match fs::symlink_metadata(&cursor) {
             Ok(meta)
                 if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                    && if parts.peek().is_some() {
+                    && if directory || parts.peek().is_some() {
                         meta.is_dir()
                     } else {
                         meta.is_file()
@@ -179,7 +187,8 @@ struct Files<'a> {
 impl<'a> Files<'a> {
     fn locate(loc: &'a Locations, edition: Edition) -> Result<Self, PlatformError> {
         let file = auth_file_name(edition);
-        let current = loc.data_dir(edition).join("auth").join(file);
+        let data = loc.data_dir(edition);
+        let current = data.join("auth").join(file);
         let legacy = loc
             .local
             .join(r"CodeBuddyExtension\Data\Public\auth")
@@ -206,14 +215,14 @@ impl<'a> Files<'a> {
             slot,
             auth,
             marker,
-            nonce: loc.data_dir(edition).join("login-device-nonce"),
+            nonce: data.join("login-device-nonce"),
             established: current_auth || current_marker || migrated || legacy_auth || legacy_marker,
         })
     }
 
     fn check_slot(&self) -> Result<(), PlatformError> {
         let located = Self::locate(self.loc, self.edition)?;
-        if located.slot != self.slot || located.auth != self.auth {
+        if located.slot != self.slot || located.auth != self.auth || located.nonce != self.nonce {
             return Err(changed());
         }
         Ok(())

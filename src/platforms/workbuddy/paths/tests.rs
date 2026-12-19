@@ -260,3 +260,21 @@ fn electron_payload_picks_highest_version_then_flat_layout() {
     assert_eq!(payload.version, "");
     assert!(payload.modules.contains("app.asar"));
 }
+
+#[test]
+fn migrated_data_junction_uses_physical_files_only() {
+    use super::super::transaction::checked_entry;
+    use crate::core::test_junction as junction;
+    let tmp = TempDir::new("junction");
+    let home = tmp.0.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let file = tmp.touch("data/auth/workbuddy-desktop.info");
+    let root = home.join(".workbuddy");
+    junction(&root, &tmp.0.join("data"));
+    let path = auth_path_from(&home, &tmp.0, Edition::China);
+    assert_eq!(path, file);
+    assert!(checked_entry(&path).unwrap());
+    assert!(checked_entry(&root.join("auth/workbuddy-desktop.info")).is_err());
+    junction(&tmp.0.join("data/nested"), &home);
+    assert!(checked_entry(&tmp.0.join("data/nested/file")).is_err());
+}

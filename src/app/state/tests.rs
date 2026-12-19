@@ -1047,3 +1047,40 @@ fn privacy_change_reloads_details_without_new_status_queries() {
     assert_eq!(state.list_request, 0);
     assert!(!state.accounts_loading);
 }
+
+#[test]
+fn returning_from_client_follows_new_login_but_keeps_manual_selection() {
+    for id in [cn(), PlatformId::new(PlatformKind::ZCode, Edition::China)] {
+        let mut wb = Workbench::new([id]);
+        wb.select_platform(id);
+        let initial = wb.refresh()[0].request();
+        let reply = |request, second: bool| JobResult::Refreshed {
+            request,
+            installation: Ok(installation(true)),
+            accounts: Ok(vec![
+                account("a", "甲", !second),
+                account("b", "乙", second),
+            ]),
+        };
+        wb.apply(id, reply(initial, false));
+        let request = wb.resume_client_login()[0].request();
+        assert!(wb.resume_client_login().is_empty());
+        assert!(wb.apply(id, reply(request, true)).is_empty());
+        assert_eq!(wb.active_state().unwrap().selected.as_deref(), Some("b"));
+        wb.select_account(Some("a"));
+        let request = wb.resume_client_login()[0].request();
+        wb.apply(id, reply(request, true));
+        assert_eq!(wb.active_state().unwrap().selected.as_deref(), Some("a"));
+        let request = wb.import_current()[0].request();
+        wb.apply(
+            id,
+            JobResult::Imported {
+                request,
+                result: Ok(account("b", "乙", true)),
+            },
+        );
+        let state = wb.active_state().unwrap();
+        assert_eq!(state.accounts.len(), 2);
+        assert!(state.notice.as_ref().unwrap().text.contains("已在列表中"));
+    }
+}

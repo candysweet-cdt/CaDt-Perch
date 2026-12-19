@@ -101,7 +101,7 @@ fn conceal(value: &Value, wrap: &Wrap) -> Result<Value, PlatformError> {
 }
 
 /// 是否有本机解不开的信封字段。
-fn has_foreign_envelope(value: &Value, cipher: &CredCipher) -> bool {
+pub(super) fn has_foreign_envelope(value: &Value, cipher: &CredCipher) -> bool {
     match value {
         Value::String(text) => text.starts_with("enc:") && cipher.decrypt(text).is_none(),
         Value::Array(items) => items.iter().any(|item| has_foreign_envelope(item, cipher)),
@@ -110,6 +110,22 @@ fn has_foreign_envelope(value: &Value, cipher: &CredCipher) -> bool {
             .any(|value| has_foreign_envelope(value, cipher)),
         _ => false,
     }
+}
+
+pub(super) fn rebind_snapshot(
+    key: &str,
+    credentials: &Value,
+    previous: &CredCipher,
+    target: Option<[u8; 32]>,
+) -> Result<Value, PlatformError> {
+    let unavailable = || message("此账号的旧登录凭据无法迁移，请在 ZCode 中重新登录后导入。");
+    let target = target.ok_or_else(unavailable)?;
+    if has_foreign_envelope(credentials, previous)
+        || cipher::identify(credentials, previous).is_none_or(|id| id.key != key)
+    {
+        return Err(unavailable());
+    }
+    conceal(&reveal(credentials, previous), &Wrap::Os(target))
 }
 
 /// 解不出身份的账号沿用 `cred-` 前缀的键。哈希取导入文件里的内容，而不是重新封装后的信封：
@@ -476,6 +492,22 @@ mod tests {
         );
         object.insert("oauth:session_revision".into(), json!("1"));
         Value::Object(object)
+    }
+
+    #[test]
+    fn moving_between_data_roots_requires_matching_identity_and_both_keys() {
+        let old = CredCipher::for_test(PathBuf::new(), PathBuf::new(), Some([1; 32]), None);
+        let new = CredCipher::for_test(PathBuf::new(), PathBuf::new(), Some([2; 32]), None);
+        let plain = json!({"oauth:active_provider":"zai_cn",
+            "oauth:zai_cn:user_info": user_info("fixture", "A"), "zcodejwttoken":"fixture"});
+        let original = conceal(&plain, &Wrap::Os([1; 32])).unwrap();
+        let key = cipher::identify(&original, &old).unwrap().key;
+        let moved = rebind_snapshot(&key, &original, &old, Some([2; 32])).unwrap();
+        assert_eq!(reveal(&moved, &new), plain);
+        assert!(has_foreign_envelope(&moved, &old));
+        assert!(rebind_snapshot("other", &original, &old, Some([2; 32])).is_err());
+        assert!(rebind_snapshot(&key, &original, &new, Some([2; 32])).is_err());
+        assert!(rebind_snapshot(&key, &original, &old, None).is_err());
     }
 
     fn store(dir: &TempDir, edition: Edition) -> AccountStore {

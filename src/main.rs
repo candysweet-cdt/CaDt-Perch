@@ -70,6 +70,13 @@ impl eframe::App for PerchApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if raw_input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::WindowFocused(true)))
+        {
+            self.app.resume_client_login();
+        }
         core::clipboard::translate_shortcuts(&mut raw_input.events);
     }
 

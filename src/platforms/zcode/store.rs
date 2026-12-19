@@ -657,10 +657,30 @@ impl AccountStore {
         let sealed = read_limited(&self.secret_path(key), SEALED_MAX)?
             .ok_or(PlatformError::AccountNotFound)?;
         let raw = secret::unprotect(&sealed)?;
-        let snapshot: Snapshot = serde_json::from_slice(&raw)
+        let mut snapshot: Snapshot = serde_json::from_slice(&raw)
             .map_err(|_| PlatformError::Message("账号快照损坏，请重新导入。".into()))?;
         if !snapshot.credentials.is_object() {
             return Err(PlatformError::Message("账号快照损坏，请重新导入。".into()));
+        }
+        // 旧版忽略环境指定的目录，旧快照可能仍由默认目录的系统密钥保护。
+        // 只在内存中转换，避免切换前改动原快照或当前登录。
+        if self.locations.data_root != self.locations.home {
+            let active = self.cipher();
+            if transfer::has_foreign_envelope(&snapshot.credentials, &active) {
+                let old_path = self
+                    .locations
+                    .home
+                    .join(".zcode")
+                    .join("v2")
+                    .join("credentials.json");
+                let old = CredCipher::new(old_path, self.locations.home.clone());
+                snapshot.credentials = transfer::rebind_snapshot(
+                    key,
+                    &snapshot.credentials,
+                    &old,
+                    cipher::read_os_key(active.credentials_path()),
+                )?;
+            }
         }
         Ok(snapshot)
     }

@@ -606,3 +606,77 @@ fn custom_install_requires_matching_image_and_version_metadata() {
         })
     );
 }
+
+#[test]
+fn moved_data_directory_imports_and_captures_next_login() {
+    let (mut client, temp, _) = fixture("data-link", true);
+    let data = client.locations.credentials().parent().unwrap().to_owned();
+    let moved = temp.0.join("moved");
+    fs::rename(&data, &moved).unwrap();
+    crate::core::test_junction(&data, &moved);
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "A", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    let first = client.import_current().unwrap();
+    client.begin_add_account().unwrap();
+    assert!(!moved.join("credentials.json").exists());
+    write_creds(
+        &client,
+        &credentials("uid-b", "token-b", "B", "b@example.com"),
+    );
+    let accounts = client.accounts().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert!(accounts.iter().any(|a| a.current && a.id != first.id));
+    client.switch(&first.id).unwrap();
+    assert!(
+        client
+            .accounts()
+            .unwrap()
+            .iter()
+            .any(|a| a.current && a.id == first.id)
+    );
+}
+
+#[test]
+fn redirected_login_ignores_stale_default_file_even_during_add() {
+    let (mut client, temp, _) = fixture("redirect", true);
+    let stale = client.locations.credentials();
+    let first = credentials("first", "a", "A", "a@example.com");
+    write_creds(&client, &first);
+    client.import_current().unwrap();
+    let root = temp.0.join("redirect");
+    write_setting(&client, &json!({"dataBaseDir":root}));
+    let loc = paths::Locations::test_locations(
+        client.locations.home.clone(),
+        temp.0.join("state"),
+        Edition::China,
+    );
+    let mut redirected = ZCode::from_locations(loc);
+    redirected.fixture = client.fixture.take();
+    assert!(matches!(
+        redirected.import_current(),
+        Err(PlatformError::NotLoggedIn)
+    ));
+    write_creds(
+        &redirected,
+        &credentials("second", "b", "B", "b@example.com"),
+    );
+    fs::write(
+        redirected
+            .locations
+            .credentials()
+            .with_file_name("credential-secret"),
+        SECRET,
+    )
+    .unwrap();
+    assert_eq!(redirected.import_current().unwrap().label, "B");
+    assert_eq!(redirected.accounts().unwrap().len(), 2);
+    redirected.begin_add_account().unwrap();
+    assert!(!redirected.locations.credentials().exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(stale).unwrap()).unwrap(),
+        first
+    );
+}

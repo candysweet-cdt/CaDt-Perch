@@ -288,6 +288,25 @@ impl Workbench {
         vec![Command::Refresh { platform, request }]
     }
 
+    /// 从官方客户端返回时只重读本地列表，避免每次切回窗口都批量查询额度。
+    pub(crate) fn resume_client_login(&mut self) -> Vec<Command> {
+        let id = self.active;
+        if !matches!(id.kind, PlatformKind::WorkBuddy | PlatformKind::ZCode)
+            || !self
+                .active_state()
+                .is_some_and(|s| s.list_request != 0 && s.busy.is_empty())
+        {
+            return Vec::new();
+        }
+        let commands = self.relist(id);
+        if !commands.is_empty()
+            && let Some(state) = self.platforms.get_mut(&id)
+        {
+            state.relist_only = true;
+        }
+        commands
+    }
+
     /// 刷新当前平台的账号列表；结果到达后会自动查询每个账号的积分与签到状态。
     pub fn refresh(&mut self) -> Vec<Command> {
         self.refresh_platform(self.active)
