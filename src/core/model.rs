@@ -86,6 +86,45 @@ pub enum AccountSource {
     CliProfile,
 }
 
+/// 同一客户端内的登录认证入口（例如 ZCode 共用一个桌面版本，但可分别通过
+/// BigModel / Z.ai / Z.ai 中国站授权）。用于账号行徽标与跨入口切换时的界面设置对齐。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthPlatform {
+    BigModel,
+    Zai,
+    ZaiCn,
+}
+
+impl AuthPlatform {
+    /// 配置文件中的 `oauth:active_provider` 取值到登录入口的映射。
+    pub fn from_provider(provider: &str) -> Option<Self> {
+        match provider.trim() {
+            "bigmodel" => Some(Self::BigModel),
+            "zai" => Some(Self::Zai),
+            "zai_cn" => Some(Self::ZaiCn),
+            _ => None,
+        }
+    }
+
+    /// 界面上的短徽标名称（与官方客户端显示名一致）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BigModel => "BigModel",
+            Self::Zai => "Z.ai",
+            Self::ZaiCn => "Z.ai (CN)",
+        }
+    }
+
+    /// 客户端 `setting.json` 的 `providerFamilyDomain`：Z.ai 使用 `zai`，
+    /// BigModel 与 Z.ai 中国站都归入 `bigmodel` 家族。
+    pub const fn family_domain(self) -> &'static str {
+        match self {
+            Self::BigModel | Self::ZaiCn => "bigmodel",
+            Self::Zai => "zai",
+        }
+    }
+}
+
 /// 已保存账号的脱敏视图。`id` 为不透明内部标识，UI 只用它引用账号，不解析、不展示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -100,6 +139,8 @@ pub struct Account {
     pub last_started_at: Option<SystemTime>,
     /// 桌面账号还是 CLI 独立配置。
     pub source: AccountSource,
+    /// 同一客户端内的登录认证入口（如 ZCode 的 BigModel / Z.ai）；其他平台或未知为 None。
+    pub auth_platform: Option<AuthPlatform>,
 }
 
 /// 积分汇总：各积分包剩余额度之和。
@@ -112,10 +153,33 @@ pub struct Credits {
     pub updated_at: SystemTime,
 }
 
+/// 一个额度窗口的结构化读数。文本行只在查询那一刻写死重置时间，
+/// 这里保留原始数值，供界面每帧换算倒计时、记录历史曲线与反代按余量排序。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageWindow {
+    /// 窗口名称，如“5 小时窗口”“本周”；用作历史曲线的图例。
+    pub label: String,
+    /// 对应 `lines` 里的行下标。一行可以对应多个窗口（MiniMax 把 5 小时与本周合在一行）。
+    pub line: usize,
+    /// 剩余百分比（0–100）；接口没有给出读数时为 None。
+    pub remaining_percent: Option<f64>,
+    /// 该窗口不限量。
+    pub unlimited: bool,
+    /// 窗口长度（秒）；接口未给出时为 None。
+    pub seconds: Option<u64>,
+    /// 窗口重置时间；接口不返回时为 None。
+    pub resets_at: Option<SystemTime>,
+    /// 展示时沿用“已用 N%”而不是“剩余 N%”（Claude 官方口径）。
+    pub show_used: bool,
+}
+
 /// 一次官方查询的分项结果；不与总积分或其他配置混算。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Usage {
     pub lines: Vec<String>,
+    /// `lines` 的结构化形式，通过 [`UsageWindow::line`] 指回对应的行；
+    /// 没有对应窗口的行（如“计划类型：Plus”）只保留文本。
+    pub windows: Vec<UsageWindow>,
     pub observed_at: SystemTime,
     pub valid_until: SystemTime,
     pub exhausted: bool,
@@ -321,11 +385,31 @@ fn stars(count: usize) -> String {
     "*".repeat(count)
 }
 
-/// 手机号脱敏：按字符保留前 3 位与后 4 位，中间打码；不足 8 位整体打码。
+/// 界面是否对账号联系方式脱敏：默认开启；设置页可关闭。只影响展示值，不改动存储或凭据。
+static MASK_CONTACTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 当前是否脱敏（默认 `true`）。
+pub fn masking() -> bool {
+    MASK_CONTACTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 切换脱敏开关；持久化由应用层负责，这里只改运行期展示策略。
+pub fn set_masking(on: bool) {
+    MASK_CONTACTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 手机号脱敏：按字符保留前 3 位与后 4 位，中间打码；不足 8 位整体打码。关闭脱敏时返回去空白的原值。
 pub fn mask_phone(phone: &str) -> String {
+    phone_for_display(phone, masking())
+}
+
+fn phone_for_display(phone: &str, masked: bool) -> String {
     let chars: Vec<char> = phone.chars().filter(|c| !c.is_whitespace()).collect();
     if chars.is_empty() {
         return String::new();
+    }
+    if !masked {
+        return chars.into_iter().collect();
     }
     if chars.len() < 8 {
         return stars(chars.len());
@@ -335,11 +419,18 @@ pub fn mask_phone(phone: &str) -> String {
     format!("{head}{}{tail}", stars(chars.len() - 7))
 }
 
-/// 账号 ID 脱敏：保留前 3 位与后 4 位，中间固定四个星号；不足 8 位整体打码。
+/// 账号 ID 脱敏：保留前 3 位与后 4 位，中间固定四个星号；不足 8 位整体打码。关闭脱敏时返回原值。
 pub fn mask_account_id(id: &str) -> String {
+    account_id_for_display(id, masking())
+}
+
+fn account_id_for_display(id: &str, masked: bool) -> String {
     let chars: Vec<char> = id.chars().filter(|c| !c.is_whitespace()).collect();
     if chars.is_empty() {
         return String::new();
+    }
+    if !masked {
+        return chars.into_iter().collect();
     }
     if chars.len() < 8 {
         return stars(chars.len());
@@ -349,20 +440,74 @@ pub fn mask_account_id(id: &str) -> String {
     format!("{head}****{tail}")
 }
 
-/// 邮箱脱敏：本地部分只留首字符，域名保留；缺 `@` 或本地部分为空时整体打码。
+/// 上游给纯手机号注册账号的占位邮箱域名（ZCode 本机实测为 `<手机号>@phone.local`）。
+const PHONE_PLACEHOLDER_DOMAIN: &str = "phone.local";
+
+/// 邮箱脱敏：本地部分保留首字符与末字符、中间打码，域名保留；缺 `@` 或本地部分为空时整体打码。
+/// 本地部分只有 1 个字符时整段打码（`a***@example.com`），避免把唯一字符原样露出。
+/// 占位域名下的纯数字本地部分（即手机号）按手机号脱敏，避免露出无意义的 `@phone.local`。
+/// 关闭脱敏时：占位域名仍只显示手机号（完整号码），其余返回完整邮箱。
 pub fn mask_email(email: &str) -> String {
+    email_for_display(email, masking())
+}
+
+fn email_for_display(email: &str, masked: bool) -> String {
     let email = email.trim();
     if email.is_empty() {
         return String::new();
     }
     let Some((local, domain)) = email.rsplit_once('@') else {
-        return stars(email.chars().count());
+        return if masked {
+            stars(email.chars().count())
+        } else {
+            email.to_string()
+        };
     };
     if local.is_empty() || domain.is_empty() {
-        return stars(email.chars().count());
+        return if masked {
+            stars(email.chars().count())
+        } else {
+            email.to_string()
+        };
     }
-    let first: String = local.chars().take(1).collect();
-    format!("{first}***@{domain}")
+    if domain.eq_ignore_ascii_case(PHONE_PLACEHOLDER_DOMAIN)
+        && local.chars().all(|c| c.is_ascii_digit())
+    {
+        return phone_for_display(local, masked);
+    }
+    if !masked {
+        return format!("{local}@{domain}");
+    }
+    let chars: Vec<char> = local.chars().collect();
+    let first = chars[0];
+    if chars.len() == 1 {
+        return format!("{first}***@{domain}");
+    }
+    let last = chars[chars.len() - 1];
+    format!("{first}***{last}@{domain}")
+}
+
+/// 账号副标题展示：适配器给出原文（邮箱、手机号、`ID <账号 ID>` 或普通文字），
+/// 这里按是否脱敏决定展示值。普通文字（如「API Key · 模型」）原样返回。
+pub fn detail_text(raw: &str, masked: bool) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(id) = raw.strip_prefix("ID ") {
+        return format!("ID {}", account_id_for_display(id, masked));
+    }
+    if raw.contains('@') {
+        return email_for_display(raw, masked);
+    }
+    let phone_like = raw.chars().any(|c| c.is_ascii_digit())
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' '));
+    if phone_like {
+        return phone_for_display(raw, masked);
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]
@@ -421,13 +566,68 @@ mod tests {
     }
 
     #[test]
-    fn email_masking_keeps_only_first_character() {
-        assert_eq!(mask_email("alice@example.com"), "a***@example.com");
-        assert_eq!(mask_email(" 橙子@example.com "), "橙***@example.com");
+    fn email_masking_keeps_first_and_last_character() {
+        assert_eq!(mask_email("alice@example.com"), "a***e@example.com");
+        assert_eq!(mask_email(" 橙子@example.com "), "橙***子@example.com");
+        assert_eq!(mask_email("a@example.com"), "a***@example.com");
         assert_eq!(mask_email("no-at-sign"), "**********");
         assert_eq!(mask_email("@example.com"), "************");
         assert_eq!(mask_email("a@"), "**");
         assert_eq!(mask_email(""), "");
+    }
+
+    #[test]
+    fn placeholder_phone_email_is_masked_as_a_phone_number() {
+        // ZCode 纯手机号账号的 email 是 `<手机号>@phone.local`，只留首字符会变成无意义的 1***@phone.local。
+        assert_eq!(mask_email("13114358063@phone.local"), "131****8063");
+        assert_eq!(mask_email(" 13114358063@Phone.Local "), "131****8063");
+        assert_eq!(mask_email("1234567@phone.local"), "*******");
+        // 非占位域名或非纯数字本地部分仍按邮箱规则。
+        assert_eq!(mask_email("13114358063@example.com"), "1***3@example.com");
+        assert_eq!(mask_email("user1@phone.local"), "u***1@phone.local");
+    }
+
+    #[test]
+    fn unmasked_display_returns_complete_contact() {
+        // 不直接改全局开关，避免并行测试互相影响：验证关闭脱敏时的纯函数结果。
+        assert_eq!(phone_for_display("13812345678", false), "13812345678");
+        assert_eq!(
+            phone_for_display("+86 138-1234-5678", false),
+            "+86138-1234-5678"
+        );
+        assert_eq!(
+            account_id_for_display("123456789012345678", false),
+            "123456789012345678"
+        );
+        assert_eq!(
+            email_for_display("alice@example.com", false),
+            "alice@example.com"
+        );
+        assert_eq!(
+            email_for_display(" 13414358063@phone.local ", false),
+            "13414358063"
+        );
+        assert_eq!(email_for_display("no-at-sign", false), "no-at-sign");
+        assert_eq!(email_for_display("", false), "");
+    }
+
+    #[test]
+    fn detail_text_masks_by_contact_kind_and_can_be_disabled() {
+        assert_eq!(detail_text("alice@example.com", true), "a***e@example.com");
+        assert_eq!(detail_text("alice@example.com", false), "alice@example.com");
+        assert_eq!(detail_text("13114358063@phone.local", true), "131****8063");
+        assert_eq!(detail_text("13114358063@phone.local", false), "13114358063");
+        assert_eq!(detail_text("ID 123456789012345678", true), "ID 123****5678");
+        assert_eq!(
+            detail_text("ID 123456789012345678", false),
+            "ID 123456789012345678"
+        );
+        assert_eq!(detail_text("+8613812345678", true), "+86*******5678");
+        assert_eq!(detail_text("+8613812345678", false), "+8613812345678");
+        // 非联系方式（API Key、登录说明等）与已脱敏值保持原样。
+        assert_eq!(detail_text("API Key · gpt-5", true), "API Key · gpt-5");
+        assert_eq!(detail_text("131****8063", true), "131****8063");
+        assert_eq!(detail_text("", true), "");
     }
 
     #[test]

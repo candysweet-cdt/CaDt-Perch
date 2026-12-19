@@ -23,9 +23,23 @@ pub(crate) fn show(
     oauth: Option<&(PlatformId, crate::app::minimax::OAuthView)>,
     generic_oauth: Option<&(PlatformId, crate::app::types::OAuthView)>,
     reset_cards: Option<&(PlatformId, crate::app::types::ResetCardsView)>,
+    history: Option<&(PlatformId, &crate::app::history::Session)>,
+    backup: Option<&crate::app::backup::Session>,
     oauth_input: &mut String,
     events: &mut Vec<UiEvent>,
 ) {
+    if modal.is_none()
+        && let Some(session) = backup
+    {
+        super::backup_dialog::show(ctx, p, fonts, icon, session, events);
+        return;
+    }
+    if modal.is_none()
+        && let Some((_, view)) = history
+    {
+        super::history_dialog::show(ctx, p, fonts, icon, view, events);
+        return;
+    }
     if modal.is_none()
         && let Some((platform, view)) = generic_oauth
     {
@@ -309,14 +323,7 @@ fn generic_oauth_modal(
                 );
             }
             ui.add_space(t::SPACE[3]);
-            let edit = input_field(
-                ui,
-                p,
-                fonts,
-                oauth_input,
-                Some("授权码或回调地址"),
-                false,
-            );
+            let edit = paste_field(ui, p, fonts, oauth_input, Some("授权码或回调地址"));
             let busy_text = if view.busy {
                 if view.url.is_some() {
                     "正在完成授权…"
@@ -506,7 +513,7 @@ fn return_format(at: std::time::SystemTime) -> String {
 
 /// 底部操作栏固定为一行按钮高度；避免在设定最大高度的模态里用 `with_layout`
 /// 把按钮按剩余高度垂直居中，进而把整个弹层撑满窗口并留下大片空白。
-fn footer_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn footer_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let width = ui.available_width();
     let height = ui.spacing().interact_size.y;
     ui.allocate_ui_with_layout(
@@ -524,12 +531,13 @@ fn input_field(
     text: &mut String,
     hint: Option<&str>,
     password: bool,
+    width: f32,
 ) -> egui::Response {
     let background = ui.painter().add(egui::Shape::Noop);
     let mut edit = TextEdit::singleline(text)
         .font(fonts.regular(t::BODY.size))
         .text_color(p.text.color32())
-        .desired_width(f32::INFINITY)
+        .desired_width(width)
         .frame(Frame::new().inner_margin(Margin::symmetric(10, 8)));
     if let Some(hint) = hint {
         edit = edit.hint_text(hint);
@@ -559,6 +567,41 @@ fn input_field(
         StrokeKind::Inside,
     );
     response
+}
+
+/// 单行输入框 + 右侧「粘贴」按钮：给不方便按 Ctrl+V 的场景一个可点击入口。
+/// 输入框占满剩余宽度；粘贴成功（剪贴板有非空文本）后焦点回到输入框，可直接按 Enter 提交。
+fn paste_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    fonts: Fonts,
+    text: &mut String,
+    hint: Option<&str>,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let reserve = widgets::button_size(ui, fonts, "粘贴", BtnKind::Secondary).x
+            + ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - reserve).max(80.0);
+        let edit = input_field(ui, p, fonts, text, hint, false, width);
+        let paste = widgets::button(ui, p, fonts, "粘贴", BtnKind::Secondary, true);
+        if widgets::activated(ui, &paste) && fill_pasted(text, crate::core::clipboard::text()) {
+            edit.request_focus();
+        }
+        edit
+    })
+    .inner
+}
+
+/// 把剪贴板文本填进输入框：去掉首尾空白；剪贴板为空或只有空白时不覆盖已输入的内容。
+fn fill_pasted(target: &mut String, clipboard: Option<String>) -> bool {
+    let Some(text) = clipboard.as_deref().map(str::trim) else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    *target = text.to_owned();
+    true
 }
 
 /// 授权链接只占一行：省略显示、悬停可看全文，并提供不依赖弹层宽度的复制入口。
@@ -618,7 +661,7 @@ fn inline_action(ui: &mut egui::Ui, p: &Palette, fonts: Fonts, label: &str) -> b
             galley,
             p.accent.color32(),
         );
-        if response.has_focus() {
+        if widgets::focus_ring(&response) {
             ui.painter().rect_stroke(
                 rect.shrink(1.0),
                 t::RADIUS,
@@ -710,7 +753,7 @@ fn labelled_field(
         p.secondary.color32(),
     ));
     ui.add_space(4.0);
-    let response = input_field(ui, p, fonts, text, None, password);
+    let response = input_field(ui, p, fonts, text, None, password, f32::INFINITY);
     let focused = response.has_focus();
     if *focus {
         response.request_focus();
@@ -719,7 +762,7 @@ fn labelled_field(
     focused
 }
 
-fn title_row(
+pub(super) fn title_row(
     ui: &mut egui::Ui,
     p: &Palette,
     fonts: Fonts,
@@ -1004,6 +1047,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                     &mut oauth_input,
                     &mut events,
                 );
@@ -1029,6 +1074,8 @@ mod tests {
                 fonts(),
                 None,
                 &mut modal,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -1085,6 +1132,8 @@ mod tests {
                         None,
                         Some(&(platform, view.clone())),
                         None,
+                        None,
+                        None,
                         &mut oauth_input,
                         &mut events,
                     );
@@ -1112,7 +1161,26 @@ mod tests {
                 url_rect.height() <= 20.0,
                 "授权链接应限制为单行：{url_rect:?}"
             );
+            let paste = out
+                .shapes
+                .iter()
+                .find_map(|clipped| text_rect(&clipped.shape, "粘贴"))
+                .expect("粘贴按钮");
+            assert!(
+                paste.center().y > url_rect.bottom(),
+                "粘贴按钮应位于授权码输入框那一行：{paste:?}"
+            );
         }
+    }
+
+    #[test]
+    fn paste_only_replaces_text_with_non_blank_clipboard_content() {
+        let mut target = String::from("已输入");
+        assert!(!fill_pasted(&mut target, None));
+        assert!(!fill_pasted(&mut target, Some("  \n ".into())));
+        assert_eq!(target, "已输入");
+        assert!(fill_pasted(&mut target, Some("  code=abc \r\n".into())));
+        assert_eq!(target, "code=abc");
     }
 
     #[test]
@@ -1146,6 +1214,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                     &mut oauth_input,
                     &mut events,
                 );
@@ -1154,6 +1224,131 @@ mod tests {
         }
         assert!(events.is_empty());
         assert!(modal.is_some());
+    }
+
+    #[test]
+    fn primary_button_focus_ring_differs_from_its_fill() {
+        // 主按钮底色是松针绿，焦点环若同色就看不见；渲染后必须能找到与底色不同的环。
+        fn rings(shape: &egui::Shape, out: &mut Vec<(Color32, f32)>) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    if r.stroke.width >= t::FOCUS_WIDTH {
+                        out.push((r.stroke.color.to_opaque(), r.stroke.width));
+                    }
+                }
+                egui::Shape::Vec(parts) => parts.iter().for_each(|s| rings(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let p: Palette = tokens::LIGHT;
+        let mut raw = input();
+        let mut found = None;
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let _ = widgets::button(ui, &p, fonts(), "确定", BtnKind::Primary, true);
+            });
+            out.textures_delta.clear();
+            let mut all = Vec::new();
+            for clipped in &out.shapes {
+                rings(&clipped.shape, &mut all);
+            }
+            if let Some(ring) = all.iter().find(|(ink, _)| *ink != p.accent.color32()) {
+                found = Some(*ring);
+                break;
+            }
+            raw.events.push(egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let (ink, _) = found.expect("主按钮获得键盘焦点后应绘制与底色不同的焦点环");
+        assert_eq!(ink, p.on_accent.color32());
+    }
+
+    #[test]
+    fn confirm_modal_focus_ring_only_follows_keyboard() {
+        // 淡入动画会把焦点环染成半透明，只比较还原 alpha 后的 RGB。
+        fn focus_ring(shape: &egui::Shape, inks: [Color32; 2]) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke.width >= t::FOCUS_WIDTH && inks.contains(&r.stroke.color.to_opaque())
+                }
+                egui::Shape::Vec(parts) => parts.iter().any(|s| focus_ring(s, inks)),
+                _ => false,
+            }
+        }
+        fn frame(ctx: &egui::Context, raw: &egui::RawInput, modal: &mut Option<Modal>) -> bool {
+            let p: Palette = tokens::LIGHT;
+            let mut events = Vec::new();
+            let mut oauth_input = String::new();
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                show(
+                    ui.ctx(),
+                    &p,
+                    fonts(),
+                    None,
+                    modal,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut oauth_input,
+                    &mut events,
+                );
+            });
+            out.textures_delta.clear();
+            // 「取消」用 focus 环，「确定」是主按钮、用 on_accent 环，两者都算焦点环。
+            let inks = [p.focus.color32(), p.on_accent.color32()];
+            out.shapes
+                .iter()
+                .any(|clipped| focus_ring(&clipped.shape, inks))
+        }
+        let ctx = egui::Context::default();
+        let mut modal = Some(Modal::Confirm {
+            conf: Confirmation {
+                action: crate::ui::actions::ID_ADD,
+                target: Target {
+                    platform: PlatformId::new(PlatformKind::ZCode, Edition::China),
+                    account: None,
+                },
+                unverified: false,
+                title: "关闭并添加账号".into(),
+                body: "ZCode · 国内版\n\n将先请求关闭正在运行的 ZCode。".into(),
+            },
+            focus: true,
+        });
+        let mut raw = input();
+        // 淡入动画会把描边染成半透明，推进时间到动画结束再比较颜色。
+        let mut time = 0.0;
+        let mut advance = |raw: &mut egui::RawInput| {
+            time += 1.0;
+            raw.time = Some(time);
+        };
+        // 默认焦点落在「取消」上，但弹层刚出现时不应套焦点环。
+        for _ in 0..6 {
+            advance(&mut raw);
+            assert!(!frame(&ctx, &raw, &mut modal), "默认焦点不应绘制焦点环");
+        }
+        // 键盘 Tab 移动焦点后仍要能看见焦点环。
+        let mut ring = false;
+        for _ in 0..3 {
+            advance(&mut raw);
+            raw.events.push(egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ring |= frame(&ctx, &raw, &mut modal);
+            raw.events.clear();
+        }
+        assert!(ring, "键盘移动焦点后应绘制焦点环");
     }
 
     #[test]
@@ -1179,6 +1374,8 @@ mod tests {
                     fonts(),
                     None,
                     &mut modal,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1238,6 +1435,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                     &mut oauth_input,
                     &mut events,
                 );
@@ -1260,6 +1459,8 @@ mod tests {
                 fonts(),
                 None,
                 &mut modal,
+                None,
+                None,
                 None,
                 None,
                 None,

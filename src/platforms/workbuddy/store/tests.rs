@@ -279,15 +279,15 @@ fn encrypted_fields_are_surfaced_for_runtime_decryption() {
 }
 
 #[test]
-fn detail_masks_plain_phone_and_email_only() {
+fn detail_keeps_plain_phone_and_email_only() {
     let phone = json!({ "account": { "phoneNumber": "13812345678" } });
-    assert_eq!(value_detail(&phone), "138****5678");
+    assert_eq!(value_detail(&phone), "13812345678");
     let spaced = json!({ "account": { "phoneNumber": "+86 138-1234-5678" } });
-    assert_eq!(value_detail(&spaced), "+86*******5678");
+    assert_eq!(value_detail(&spaced), "+8613812345678");
     let email =
         json!({ "account": { "phoneNumber": "not-a-phone", "email": "alice@example.com" } });
-    assert_eq!(value_detail(&email), "a***@example.com");
+    assert_eq!(value_detail(&email), "alice@example.com");
     let secret = json!({ "account": { "phoneNumber": { "$wbEncrypted": 1, "envelope": "ZW52" } } });
     assert_eq!(value_detail(&secret), "");
-    assert_eq!(masked_phone("hello"), None);
+    assert_eq!(phone_detail("hello"), None);
 }

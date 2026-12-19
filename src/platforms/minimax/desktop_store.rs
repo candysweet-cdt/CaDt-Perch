@@ -1,5 +1,6 @@
 //! 桌面账号库：每账号一份 DPAPI 加密的登录快照（auth.json + auth-state.json）与非敏感清单。
-//! 快照只保存在本机用户目录；不提供导出或复制入口。
+//! 快照平时只保存在本机用户目录；整库导出与导入（含令牌明文）是用户的显式操作，
+//! 见 `transfer` 子模块，不随其他功能自动进行。
 
 use super::{
     Edition, PlatformError,
@@ -15,6 +16,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
+
+mod transfer;
 
 const MANIFEST_LIMIT: u64 = 512 * 1024;
 const SNAPSHOT_LIMIT: u64 = 256 * 1024;
@@ -268,11 +271,12 @@ impl DesktopStore {
                 current: live_epoch.as_deref() == Some(entry.login_epoch.as_str()),
                 id: entry.id,
                 label: entry.alias,
-                detail: entry.detail,
+                detail: Self::display_detail(&entry.detail),
                 last_started_at: entry
                     .last_ms
                     .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
                 source: AccountSource::Desktop,
+                auth_platform: None,
             })
             .collect())
     }
@@ -299,20 +303,33 @@ impl DesktopStore {
         format!("桌面账号 {}", &id[id.len().saturating_sub(4)..])
     }
 
-    /// 账号副标题：优先脱敏邮箱；手机号登录的账号没有邮箱，退回脱敏账号 ID。
+    /// 账号副标题原文：优先邮箱；手机号登录的账号没有邮箱，退回账号 ID。
+    /// 清单里保存原文，展示时由 [`Self::display_detail`] 按脱敏设置处理。
     fn detail_from(profile: Option<&Profile>) -> String {
         let Some(profile) = profile else {
             return String::new();
         };
-        let email = mask_email(&profile.email);
+        let email = profile.email.trim();
         if !email.is_empty() {
-            return email;
+            return email.to_string();
         }
-        let id = mask_account_id(&profile.user_id);
+        let id = profile.user_id.trim();
         if id.is_empty() {
             String::new()
         } else {
             format!("ID {id}")
+        }
+    }
+
+    /// 把清单里的原始副标题转成界面展示值：`ID <账号 ID>` 或邮箱按当前脱敏开关处理。
+    pub(super) fn display_detail(raw: &str) -> String {
+        let raw = raw.trim();
+        if let Some(id) = raw.strip_prefix("ID ") {
+            format!("ID {}", mask_account_id(id))
+        } else if raw.contains('@') {
+            mask_email(raw)
+        } else {
+            raw.to_string()
         }
     }
 
@@ -382,10 +399,11 @@ impl DesktopStore {
         let account = Account {
             id: id.clone(),
             label: entry.alias.clone(),
-            detail: entry.detail.clone(),
+            detail: Self::display_detail(&entry.detail),
             current: false,
             last_started_at: None,
             source: AccountSource::Desktop,
+            auth_platform: None,
         };
         self.write_snapshot_file(&entry.id, &entry.login_epoch, &auth_bytes, &state_bytes)?;
         entries.push(entry);
@@ -444,7 +462,7 @@ impl DesktopStore {
         self.save_manifest(&entries)
     }
 
-    /// 当前登录对应的清单条目详情为空时补上（其他字段不动），已有详情不覆盖。
+    /// 当前登录对应的清单条目详情为空或是旧版脱敏值时补上原文（其他字段不动），已有原文不覆盖。
     pub fn backfill_detail(
         &self,
         login_epoch: &str,
@@ -455,14 +473,18 @@ impl DesktopStore {
             return Ok(());
         }
         let mut entries = self.manifest()?;
-        let Some(entry) = entries
-            .iter_mut()
-            .find(|entry| entry.login_epoch == login_epoch && entry.detail.is_empty())
-        else {
+        let Some(entry) = entries.iter_mut().find(|entry| {
+            entry.login_epoch == login_epoch && Self::detail_needs_refresh(&entry.detail)
+        }) else {
             return Ok(());
         };
         entry.detail = detail;
         self.save_manifest(&entries)
+    }
+
+    /// 副标题为空，或仍是旧版写入的脱敏文本（含 `*`）时需要重新读取原文。
+    pub(super) fn detail_needs_refresh(detail: &str) -> bool {
+        detail.is_empty() || detail.contains('*')
     }
 
     pub fn remove(&self, id: &str) -> Result<(), PlatformError> {
@@ -499,17 +521,23 @@ mod tests {
     }
 
     #[test]
-    fn detail_prefers_masked_email_then_masked_account_id() {
+    fn detail_prefers_email_then_account_id_and_masks_on_view() {
         let id = "123456789012345678";
+        let raw = DesktopStore::detail_from(Some(&profile(id, "alice@example.com")));
+        assert_eq!(raw, "alice@example.com");
+        assert_eq!(DesktopStore::display_detail(&raw), "a***e@example.com");
+        let raw = DesktopStore::detail_from(Some(&profile(id, "")));
+        assert_eq!(raw, "ID 123456789012345678");
+        assert_eq!(DesktopStore::display_detail(&raw), "ID 123****5678");
+        // 旧清单里已脱敏的值再次展示保持原样，且会被标记为需要回填原文。
         assert_eq!(
-            DesktopStore::detail_from(Some(&profile(id, "alice@example.com"))),
-            "a***@example.com"
-        );
-        assert_eq!(
-            DesktopStore::detail_from(Some(&profile(id, ""))),
+            DesktopStore::display_detail("ID 123****5678"),
             "ID 123****5678"
         );
+        assert!(DesktopStore::detail_needs_refresh("ID 123****5678"));
+        assert!(!DesktopStore::detail_needs_refresh(&raw));
         assert_eq!(DesktopStore::detail_from(Some(&profile("", ""))), "");
         assert_eq!(DesktopStore::detail_from(None), "");
+        assert_eq!(DesktopStore::display_detail(""), "");
     }
 }

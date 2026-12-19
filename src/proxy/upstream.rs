@@ -1,13 +1,14 @@
-//! 反代上游的最小 WinHTTP 流式客户端：只发往 https://chatgpt.com/backend-api/codex/responses，
-//! 返回响应状态并支持逐块读取 SSE。阻塞调用，只在后台线程使用。
+//! 反代上游的最小 WinHTTP 流式客户端：转发请求发往 https://chatgpt.com/backend-api/codex/responses，
+//! 也用于读取 OpenAI Codex 的公开模型目录（不带凭据）；返回响应状态并支持逐块读取响应体。
+//! 阻塞调用，只在后台线程使用。
 
 use crate::core::wide_str;
 use std::{ffi::c_void, mem::size_of, ptr};
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+    WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +228,47 @@ impl StreamingResponse {
             return Err(SendError::Transport);
         }
         Ok(read as usize)
+    }
+
+    /// 读取一个响应头的值；没有该头或读不到时返回 None。
+    pub(crate) fn header(&self, name: &str) -> Option<String> {
+        let name = wide_str(name)?;
+        let mut buffer = vec![0u16; 512];
+        let mut len = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: name 以 NUL 结尾且在调用期间存活；buffer 可写，长度与 len 一致。
+        let found = unsafe {
+            WinHttpQueryHeaders(
+                self.handles.request,
+                WINHTTP_QUERY_CUSTOM,
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &mut len,
+                ptr::null_mut(),
+            )
+        };
+        if found == 0 {
+            return None;
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        let value = String::from_utf16_lossy(&buffer[..end]).trim().to_owned();
+        (!value.is_empty()).then_some(value)
+    }
+
+    /// 最多读出 `limit` 字节的响应体（用于读取限流响应里的提示）；读不到时返回已读到的部分。
+    pub(crate) fn drain(&mut self, limit: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buffer = [0u8; 2048];
+        while out.len() < limit {
+            match self.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => out.extend_from_slice(&buffer[..read]),
+            }
+        }
+        out.truncate(limit);
+        out
     }
 }
 

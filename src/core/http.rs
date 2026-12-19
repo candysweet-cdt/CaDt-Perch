@@ -36,29 +36,33 @@ pub fn form_encode(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
+/// 百分号解码（不把 `+` 当空格；解码失败的部分原样保留）。
+pub fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// 从 URL 查询串里取一个参数（不解析片段；百分号解码失败时原样返回）。
 pub fn query_param(url: &str, name: &str) -> Option<String> {
     let query = url.split_once('?')?.1.split('#').next().unwrap_or_default();
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key == name {
-            let raw = value.replace('+', " ");
-            let bytes = raw.as_bytes();
-            let mut out = Vec::with_capacity(bytes.len());
-            let mut index = 0;
-            while index < bytes.len() {
-                if bytes[index] == b'%' && index + 2 < bytes.len() {
-                    let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-                    if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                        out.push(byte);
-                        index += 3;
-                        continue;
-                    }
-                }
-                out.push(bytes[index]);
-                index += 1;
-            }
-            return Some(String::from_utf8_lossy(&out).into_owned());
+            return Some(percent_decode(&value.replace('+', " ")));
         }
     }
     None
@@ -338,6 +342,7 @@ mod tests {
         assert_eq!(query_param(url, "state").as_deref(), Some("xyz 1"));
         assert_eq!(query_param(url, "missing"), None);
         assert_eq!(query_param("not a url", "code"), None);
+        assert_eq!(percent_decode("a%2Fb+c%2"), "a/b+c%2");
     }
 
     #[test]

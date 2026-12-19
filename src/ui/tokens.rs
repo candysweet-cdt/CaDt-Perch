@@ -18,7 +18,16 @@ impl Ink {
     pub fn from_channels(r: u8, g: u8, b: u8) -> Self {
         Self(u32::from_le_bytes([r, g, b, 255]))
     }
+
+    /// 逐通道的字节值；供界面之外的系统组件（托盘角标）取色，颜色仍只在这里定义。
+    pub const fn channels(self) -> [u8; 3] {
+        let [r, g, b, _] = self.0.to_le_bytes();
+        [r, g, b]
+    }
 }
+
+/// 托盘角标外圈的颜色：任务栏明暗不定，白边在两种底色上都能把圆点衬出来。
+pub const TRAY_BADGE_RING: [u8; 3] = [255, 255, 255];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -68,7 +77,8 @@ pub const LIGHT: Palette = Palette {
     accent_hover: c(0x0c5442),
     accent_pressed: c(0x083e32),
     on_accent: c(0xffffff),
-    focus: c(0x93522b),
+    // 焦点环用松针绿：浅色下直接取主色，对 selected 底 5.9:1，满足 3:1 的轮廓要求。
+    focus: c(0x12634e),
     success: c(0x226333),
     warning: c(0x834509),
     danger: c(0xa02847),
@@ -89,7 +99,8 @@ pub const DARK: Palette = Palette {
     accent_hover: c(0xb2ebce),
     accent_pressed: c(0x6acba1),
     on_accent: c(0x102e24),
-    focus: c(0xffbe82),
+    // 深色下主色 0x92dfbb 对深底只有 1.0:1，焦点环改用更深的松针绿（最差底 5.2:1），仍与主色可辨。
+    focus: c(0x4fc48c),
     success: c(0x99e3a7),
     warning: c(0xffc27c),
     danger: c(0xff9bb6),
@@ -145,6 +156,8 @@ pub(super) const GLYPH_STROKE: f32 = 1.5;
 /// 融合标题栏高度：容纳 36 DIP 品牌图标（上下各留 18 DIP，上边距不挤）与 20 DIP 名称。
 pub const TITLEBAR: f32 = 72.0;
 pub const CAPTION_BUTTON: f32 = 46.0;
+/// 窗控按钮悬停高亮高度：标题栏 72 DIP 内取中间扁条，避免整条高度画成竖长方形。
+pub const CAPTION_HIGHLIGHT: f32 = 36.0;
 /// 宽窗左侧栏宽度；宽窗时标题栏品牌（图标 + 文字）在这 216 DIP 内水平居中。
 pub const RAIL_WIDTH: f32 = 216.0;
 /// 标题栏品牌图标边长：标题栏高 72 DIP，上下各留 18 DIP，不贴窗口上沿。

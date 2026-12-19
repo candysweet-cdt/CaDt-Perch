@@ -143,11 +143,8 @@ pub fn value_detail(value: &Value) -> String {
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == '+' || c == '*')
         {
-            return if cleaned.contains('*') {
-                cleaned
-            } else {
-                crate::core::model::mask_phone(&cleaned)
-            };
+            // 原文（上游本身可能已脱敏）；是否打码由展示层按设置决定。
+            return cleaned;
         }
     }
     if let Some(email) = user["email"]
@@ -155,7 +152,7 @@ pub fn value_detail(value: &Value) -> String {
         .map(str::trim)
         .filter(|email| !email.is_empty())
     {
-        return crate::core::model::mask_email(email);
+        return email.to_string();
     }
     String::new()
 }
@@ -459,6 +456,17 @@ impl AccountStore {
         identity: &Identity,
         rebind: bool,
     ) -> Result<Option<String>, PlatformError> {
+        self.save_snapshot_with_label_locked(identity, rebind, None)
+    }
+
+    /// `imported_label`：账号文件带来的别名（纯空白视为没有）；没有时沿用已有别名或登录里的昵称。
+    /// 快照内容没变时只按需更新别名，不重写凭据，避免无意义的备份轮转。
+    fn save_snapshot_with_label_locked(
+        &self,
+        identity: &Identity,
+        rebind: bool,
+        imported_label: Option<&str>,
+    ) -> Result<Option<String>, PlatformError> {
         let meta_path = self.meta_path(&identity.key);
         let existing = if meta_path.is_file() {
             self.read_meta(&meta_path).ok()
@@ -474,19 +482,35 @@ impl AccountStore {
             if meta.unbound && !rebind {
                 return Ok(None);
             }
-            if !meta.unbound
-                && let Ok(Some(sealed)) = read_limited(&self.secret_path(&identity.key), SEALED_MAX)
-                && let Ok(raw) = secret::unprotect(&sealed)
-                && let Ok(stored) = serde_json::from_slice::<Value>(&raw)
-                && stored == identity.value
-            {
-                return Ok(Some(identity.key.clone()));
-            }
         }
-        let label = existing
-            .as_ref()
-            .map(|meta| meta.label.clone())
+        let imported_label = imported_label
+            .map(str::trim)
             .filter(|label| !label.is_empty())
+            .map(str::to_owned);
+        if let Some(meta) = &existing
+            && !meta.unbound
+            && let Ok(Some(sealed)) = read_limited(&self.secret_path(&identity.key), SEALED_MAX)
+            && let Ok(raw) = secret::unprotect(&sealed)
+            && let Ok(stored) = serde_json::from_slice::<Value>(&raw)
+            && stored == identity.value
+        {
+            if let Some(label) = imported_label
+                .as_deref()
+                .filter(|label| *label != meta.label)
+            {
+                let mut meta = meta.clone();
+                meta.label = label.to_owned();
+                self.write_meta(&meta_path, &meta)?;
+            }
+            return Ok(Some(identity.key.clone()));
+        }
+        let label = imported_label
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|meta| meta.label.clone())
+                    .filter(|label| !label.is_empty())
+            })
             .unwrap_or_else(|| default_label(&identity.value));
         if label.chars().count() > MAX_LABEL_CHARS {
             return Err(PlatformError::Message(LABEL_ERROR.into()));
@@ -530,6 +554,7 @@ impl AccountStore {
                 current: current.as_deref() == Some(meta.key.as_str()),
                 last_started_at: meta.last_started_at.and_then(unix_to_time),
                 source: crate::core::model::AccountSource::Desktop,
+                auth_platform: None,
             });
         }
         Ok(accounts)
@@ -603,6 +628,8 @@ impl AccountStore {
     }
 }
 
+mod transfer;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,10 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn detail_masks_phone_and_email() {
+    fn detail_keeps_raw_phone_and_email() {
         let phone = serde_json::json!({"user":{"phone":"13812345678"}});
-        assert_eq!(value_detail(&phone), "138****5678");
+        assert_eq!(value_detail(&phone), "13812345678");
         let email = serde_json::json!({"user":{"email":"alice@example.com"}});
-        assert_eq!(value_detail(&email), "a***@example.com");
+        assert_eq!(value_detail(&email), "alice@example.com");
     }
 }

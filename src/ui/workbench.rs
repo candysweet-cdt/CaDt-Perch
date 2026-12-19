@@ -2,7 +2,8 @@
 
 use super::{
     actions::{self, Actions, Confirmation, Target},
-    analysis_page, board, capability, dialogs, menu, proxy_page, system, theme,
+    analysis_page, board, capability, codex_config_page, dialogs, menu, proxy_page, settings_page,
+    system, theme,
     theme::Fonts,
     tokens::{self as t, Palette},
     view::{self, Mode},
@@ -31,6 +32,9 @@ pub(crate) enum MenuKind {
 pub(crate) enum ToolPage {
     Analysis,
     Proxy,
+    Settings,
+    /// 仅 Codex 分组下的专用配置页（保留会话、自动预热等）。
+    CodexConfig,
 }
 
 pub(crate) struct OpenMenu {
@@ -95,16 +99,42 @@ pub(crate) enum UiEvent {
     CloseResetCards(PlatformId),
     ApiAccountSubmit(PlatformId, String, String, String, String),
     SelectTool(ToolPage),
+    SetMaskContacts(bool),
+    SetWorkbuddyPreserveSessions(bool),
+    SetCodexPreserveSessions(bool),
+    SetCodexAutoWarmup(bool),
+    SetCodexAutoWarmupSchedule(bool),
+    SetCodexAutoWarmupTime(bool, String),
+    ToggleCodexAutoWarmupAccount(String),
     RefreshAnalysis,
     ProxyStart,
     ProxyStop,
-    ProxyNextStrategy,
+    ProxySetStrategy(&'static str),
     ProxyNewKey,
     ProxySetPort(u16),
     Action(u32, Target),
     Reorder(PlatformId, crate::app::Place),
     Confirm(Confirmation),
     RenameCommit(Target, String),
+    CloseHistory,
+    SetReminders(bool),
+    SetReminderTime(String),
+    ProxyToggleAccount(String),
+    SetAutostart(bool),
+    BackupExportBegin,
+    BackupImportBegin,
+    BackupExport(String),
+    BackupUnlock(String),
+    BackupRestore,
+    BackupClose,
+    BindAsk(crate::app::bindings::Target, bool),
+    BindConfirm(bool),
+    TunnelPick,
+    TunnelAsk,
+    TunnelConfirm(bool),
+    TunnelStop,
+    CheckUpdate,
+    OpenUpdatePage,
 }
 
 pub(crate) struct UiState {
@@ -114,7 +144,7 @@ pub(crate) struct UiState {
     pub(crate) menu: Option<OpenMenu>,
     pub(crate) modal: Option<Modal>,
     pub(crate) drag: Option<RowDrag>,
-    /// 左侧栏 Codex 分组是否展开（账号 / 分析 / API 反代）。
+    /// 左侧栏 Codex 分组是否展开（账号 / 配置 / 分析 / API 反代）。
     pub(super) codex_nav_expanded: bool,
     pub(crate) oauth_input: String,
     pub(crate) tool: Option<ToolPage>,
@@ -209,6 +239,16 @@ impl UiState {
         } else {
             menu::Keys::default()
         };
+        // 反代页显示期间读取 Codex 配置的绑定状态；快照在下面以只读方式传给页面。
+        let on_proxy = self.tool == Some(ToolPage::Proxy);
+        if on_proxy {
+            app.request_bindings();
+        }
+        let fresh_bind_focus = app.take_bind_focus();
+        // 公网隧道的快照每帧取一次：阶段由后台线程推进，没有事件可等。
+        let fresh_tunnel_focus = app.take_tunnel_focus();
+        let tunnel_view = on_proxy.then(|| app.tunnel_view());
+        let bind_snapshot = on_proxy.then(|| app.bindings_view()).flatten();
         {
             let wb = app.workbench();
             let screen = ctx.content_rect();
@@ -273,15 +313,47 @@ impl UiState {
                             ),
                             ToolPage::Proxy => {
                                 let view = app.proxy_view();
-                                proxy_page::show(
-                                    ui,
-                                    &p,
-                                    self.fonts,
-                                    &view,
-                                    &mut self.proxy_port_text,
-                                    &mut self.proxy_port_synced,
-                                    &mut events,
-                                );
+                                if let (Some(bindings), Some(tunnel)) =
+                                    (bind_snapshot, tunnel_view.as_ref())
+                                {
+                                    proxy_page::show(
+                                        ui,
+                                        &p,
+                                        self.fonts,
+                                        &view,
+                                        bindings,
+                                        fresh_bind_focus,
+                                        tunnel,
+                                        fresh_tunnel_focus,
+                                        &mut self.proxy_port_text,
+                                        &mut self.proxy_port_synced,
+                                        &mut events,
+                                    );
+                                }
+                            }
+                            ToolPage::Settings => settings_page::show(
+                                ui,
+                                &p,
+                                self.fonts,
+                                app.mask_contacts(),
+                                app.workbuddy_preserve_sessions(),
+                                app.preserve_status(),
+                                &app.settings_more(),
+                                app.settings_error(),
+                                &mut events,
+                            ),
+                            ToolPage::CodexConfig => {
+                                let view = codex_config_page::View {
+                                    preserve_sessions: app.codex_preserve_sessions(),
+                                    auto_warmup: app.codex_auto_warmup(),
+                                    schedule: app.codex_auto_warmup_schedule(),
+                                    start: app.codex_auto_warmup_window().0.to_owned(),
+                                    end: app.codex_auto_warmup_window().1.to_owned(),
+                                    accounts: app.codex_warmup_accounts(),
+                                    status: app.codex_auto_warmup_status().map(str::to_owned),
+                                    error: app.settings_error().map(str::to_owned),
+                                };
+                                codex_config_page::show(ui, &p, self.fonts, &view, &mut events);
                             }
                         }
                     } else {
@@ -317,6 +389,8 @@ impl UiState {
                     .active_state()
                     .filter(|state| state.reset_cards.open)
                     .map(|state| (wb.active(), state.reset_cards.clone()));
+                let history = app.history_view();
+                let backup = app.backup_view();
                 dialogs::show(
                     &ctx,
                     &p,
@@ -326,6 +400,8 @@ impl UiState {
                     oauth.as_ref(),
                     generic_oauth.as_ref(),
                     reset_cards.as_ref(),
+                    history.as_ref(),
+                    backup,
                     &mut self.oauth_input,
                     &mut events,
                 );
@@ -439,191 +515,228 @@ impl UiState {
     ) {
         let fonts = self.fonts;
         let codex_expanded = self.codex_nav_expanded;
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
-            ui.label(widgets::rich(
-                "平台",
-                fonts.regular(t::CAPTION.size),
-                p.secondary.color32(),
-            ));
-        });
-        ui.add_space(4.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let active = wb.active();
-        for id in wb.navigation_ids() {
-            if id.kind == PlatformKind::Codex {
-                let account_active = tool_page.is_none() && active == id;
-                let child_active = account_active
-                    || matches!(tool_page, Some(ToolPage::Analysis | ToolPage::Proxy));
-                // Codex 分组标题：点击折叠/展开子页面，不直接切换平台。
-                let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
-                let row_id = ui.make_persistent_id(("rail-group", id.kind));
-                let resp = ui.interact(rect, row_id, Sense::click());
-                let mut label = String::from("Codex 分组");
-                label.push_str(if codex_expanded {
-                    "，已展开"
-                } else {
-                    "，已折叠"
+        // 底部版本/设置区固定高度，平台导航放进自己的纵向滚动区：Codex 展开多个子页后
+        // 任何窗口高度下都不会顶到「设置」行（最小宽窗高度也容得下滚动而不是重叠）。
+        let footer_h = if fonts.has_cjk { 96.0 } else { 120.0 };
+        let outer = ui.max_rect();
+        let nav_rect = Rect::from_min_max(
+            outer.min,
+            pos2(outer.right(), (outer.bottom() - footer_h).max(outer.top())),
+        );
+        let footer_rect = Rect::from_min_max(pos2(outer.left(), nav_rect.bottom()), outer.max);
+        let mut nav_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(nav_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("rail-nav-scroll")
+            .auto_shrink([false, false])
+            .show(&mut nav_ui, |ui| {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(widgets::rich(
+                        "平台",
+                        fonts.regular(t::CAPTION.size),
+                        p.secondary.color32(),
+                    ));
                 });
-                resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &label));
-                let body = rect.shrink2(vec2(8.0, 2.0));
-                if resp.hovered() {
-                    ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
-                }
-                let ink = if child_active {
-                    p.accent.color32()
-                } else {
-                    p.text.color32()
-                };
-                widgets::label_at(
-                    ui,
-                    pos2(rect.left() + 24.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Codex",
-                    if child_active {
-                        fonts.strong(t::BODY.size)
-                    } else {
-                        fonts.regular(t::BODY.size)
-                    },
-                    ink,
-                );
-                let arrow = pos2(rect.right() - 22.0, rect.center().y);
-                let arrow_ink = if child_active || resp.hovered() {
-                    p.accent.color32()
-                } else {
-                    p.secondary.color32()
-                };
-                if codex_expanded {
-                    widgets::arrow_down(ui, arrow, arrow_ink);
-                } else {
-                    widgets::arrow_right(ui, arrow, arrow_ink);
-                }
-                if widgets::activated(ui, &resp) {
-                    resp.request_focus();
-                    events.push(UiEvent::ToggleCodexNav);
-                }
-                if codex_expanded {
-                    let children: [(&str, Option<ToolPage>, &str); 3] = [
-                        ("账号", None, "Codex 账号"),
-                        ("分析", Some(ToolPage::Analysis), "Codex 分析"),
-                        ("API 反代", Some(ToolPage::Proxy), "Codex API 反代"),
-                    ];
-                    for (index, (child_label, page, accessible_name)) in
-                        children.into_iter().enumerate()
-                    {
-                        let is_active = match page {
-                            None => account_active,
-                            Some(page) => tool_page == Some(page),
-                        };
-                        let (rect, _) = ui.allocate_exact_size(vec2(216.0, 36.0), Sense::hover());
-                        let row_id = ui.make_persistent_id(("rail-codex-child", index));
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let active = wb.active();
+                for id in wb.navigation_ids() {
+                    if id.kind == PlatformKind::Codex {
+                        let account_active = tool_page.is_none() && active == id;
+                        let child_active = account_active
+                            || matches!(
+                                tool_page,
+                                Some(ToolPage::Analysis | ToolPage::Proxy | ToolPage::CodexConfig)
+                            );
+                        // Codex 分组标题：点击折叠/展开子页面，不直接切换平台。
+                        let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
+                        let row_id = ui.make_persistent_id(("rail-group", id.kind));
                         let resp = ui.interact(rect, row_id, Sense::click());
-                        let mut accessible = accessible_name.to_string();
-                        if is_active {
-                            accessible.push_str("，当前页面");
-                        }
-                        resp.widget_info(move || {
-                            WidgetInfo::selected(Role::ListItem, true, is_active, &accessible)
+                        let mut label = String::from("Codex 分组");
+                        label.push_str(if codex_expanded {
+                            "，已展开"
+                        } else {
+                            "，已折叠"
                         });
+                        resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &label));
                         let body = rect.shrink2(vec2(8.0, 2.0));
-                        if is_active {
-                            ui.painter()
-                                .rect_filled(body, t::RADIUS, p.selected.color32());
-                        } else if resp.hovered() {
+                        if resp.hovered() {
                             ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
                         }
-                        if is_active {
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(
-                                    pos2(body.left() + 2.0, rect.center().y - 8.0),
-                                    vec2(3.0, 16.0),
-                                ),
-                                2.0,
-                                p.accent.color32(),
-                            );
-                        }
-                        let ink = if is_active {
+                        let ink = if child_active {
                             p.accent.color32()
                         } else {
                             p.text.color32()
                         };
                         widgets::label_at(
                             ui,
-                            pos2(rect.left() + 42.0, rect.center().y),
+                            pos2(rect.left() + 24.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            child_label,
-                            if is_active {
+                            "Codex",
+                            if child_active {
                                 fonts.strong(t::BODY.size)
                             } else {
                                 fonts.regular(t::BODY.size)
                             },
                             ink,
                         );
+                        let arrow = pos2(rect.right() - 22.0, rect.center().y);
+                        let arrow_ink = if child_active || resp.hovered() {
+                            p.accent.color32()
+                        } else {
+                            p.secondary.color32()
+                        };
+                        if codex_expanded {
+                            widgets::arrow_down(ui, arrow, arrow_ink);
+                        } else {
+                            widgets::arrow_right(ui, arrow, arrow_ink);
+                        }
                         if widgets::activated(ui, &resp) {
                             resp.request_focus();
-                            if !is_active {
-                                match page {
-                                    None => events.push(UiEvent::SelectPlatform(id)),
-                                    Some(page) => events.push(UiEvent::SelectTool(page)),
+                            events.push(UiEvent::ToggleCodexNav);
+                        }
+                        if codex_expanded {
+                            let children: [(&str, Option<ToolPage>, &str); 4] = [
+                                ("账号", None, "Codex 账号"),
+                                ("配置", Some(ToolPage::CodexConfig), "Codex 配置"),
+                                ("分析", Some(ToolPage::Analysis), "Codex 分析"),
+                                ("API 反代", Some(ToolPage::Proxy), "Codex API 反代"),
+                            ];
+                            for (index, (child_label, page, accessible_name)) in
+                                children.into_iter().enumerate()
+                            {
+                                let is_active = match page {
+                                    None => account_active,
+                                    Some(page) => tool_page == Some(page),
+                                };
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(216.0, 36.0), Sense::hover());
+                                let row_id = ui.make_persistent_id(("rail-codex-child", index));
+                                let resp = ui.interact(rect, row_id, Sense::click());
+                                let mut accessible = accessible_name.to_string();
+                                if is_active {
+                                    accessible.push_str("，当前页面");
+                                }
+                                resp.widget_info(move || {
+                                    WidgetInfo::selected(
+                                        Role::ListItem,
+                                        true,
+                                        is_active,
+                                        &accessible,
+                                    )
+                                });
+                                let body = rect.shrink2(vec2(8.0, 2.0));
+                                if is_active {
+                                    ui.painter()
+                                        .rect_filled(body, t::RADIUS, p.selected.color32());
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+                                }
+                                if is_active {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            pos2(body.left() + 2.0, rect.center().y - 8.0),
+                                            vec2(3.0, 16.0),
+                                        ),
+                                        2.0,
+                                        p.accent.color32(),
+                                    );
+                                }
+                                let ink = if is_active {
+                                    p.accent.color32()
+                                } else {
+                                    p.text.color32()
+                                };
+                                widgets::label_at(
+                                    ui,
+                                    pos2(rect.left() + 42.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    child_label,
+                                    if is_active {
+                                        fonts.strong(t::BODY.size)
+                                    } else {
+                                        fonts.regular(t::BODY.size)
+                                    },
+                                    ink,
+                                );
+                                if widgets::activated(ui, &resp) {
+                                    resp.request_focus();
+                                    if !is_active {
+                                        match page {
+                                            None => events.push(UiEvent::SelectPlatform(id)),
+                                            Some(page) => events.push(UiEvent::SelectTool(page)),
+                                        }
+                                    }
                                 }
                             }
                         }
+                        continue;
+                    }
+                    let is_active = tool_page.is_none() && id == active;
+                    let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
+                    let row_id = ui.make_persistent_id(("rail-row", id.kind));
+                    let resp = ui.interact(rect, row_id, Sense::click());
+                    let mut label = view::platform_label(id);
+                    if is_active {
+                        label.push_str("，当前平台");
+                    }
+                    resp.widget_info(move || {
+                        WidgetInfo::selected(Role::ListItem, true, is_active, &label)
+                    });
+                    let body = rect.shrink2(vec2(8.0, 2.0));
+                    if is_active {
+                        ui.painter()
+                            .rect_filled(body, t::RADIUS, p.selected.color32());
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+                    }
+                    if is_active {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                pos2(body.left() + 2.0, rect.center().y - 9.0),
+                                vec2(3.0, 18.0),
+                            ),
+                            2.0,
+                            p.accent.color32(),
+                        );
+                    }
+                    let ink = if is_active {
+                        p.accent.color32()
+                    } else {
+                        p.text.color32()
+                    };
+                    widgets::label_at(
+                        ui,
+                        pos2(rect.left() + 24.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        id.label(),
+                        if is_active {
+                            fonts.strong(t::BODY.size)
+                        } else {
+                            fonts.regular(t::BODY.size)
+                        },
+                        ink,
+                    );
+                    if widgets::activated(ui, &resp) {
+                        resp.request_focus();
+                        if !is_active {
+                            events.push(UiEvent::SelectPlatform(id));
+                        }
                     }
                 }
-                continue;
-            }
-            let is_active = tool_page.is_none() && id == active;
-            let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
-            let row_id = ui.make_persistent_id(("rail-row", id.kind));
-            let resp = ui.interact(rect, row_id, Sense::click());
-            let mut label = view::platform_label(id);
-            if is_active {
-                label.push_str("，当前平台");
-            }
-            resp.widget_info(move || WidgetInfo::selected(Role::ListItem, true, is_active, &label));
-            let body = rect.shrink2(vec2(8.0, 2.0));
-            if is_active {
-                ui.painter()
-                    .rect_filled(body, t::RADIUS, p.selected.color32());
-            } else if resp.hovered() {
-                ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
-            }
-            if is_active {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(
-                        pos2(body.left() + 2.0, rect.center().y - 9.0),
-                        vec2(3.0, 18.0),
-                    ),
-                    2.0,
-                    p.accent.color32(),
-                );
-            }
-            let ink = if is_active {
-                p.accent.color32()
-            } else {
-                p.text.color32()
-            };
-            widgets::label_at(
-                ui,
-                pos2(rect.left() + 24.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                id.label(),
-                if is_active {
-                    fonts.strong(t::BODY.size)
-                } else {
-                    fonts.regular(t::BODY.size)
-                },
-                ink,
-            );
-            if widgets::activated(ui, &resp) {
-                resp.request_focus();
-                if !is_active {
-                    events.push(UiEvent::SelectPlatform(id));
-                }
-            }
-        }
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            });
+        let mut footer_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(Layout::bottom_up(Align::LEFT)),
+        );
+        {
+            let ui = &mut footer_ui;
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
@@ -643,7 +756,59 @@ impl UiState {
                     ));
                 });
             }
-        });
+            ui.add_space(t::SPACE[1]);
+            // 设置入口固定在侧栏底部、版本号上方；选中样式与平台行一致。
+            let is_active = tool_page == Some(ToolPage::Settings);
+            let (rect, _) = ui.allocate_exact_size(vec2(216.0, 36.0), Sense::hover());
+            let row_id = ui.make_persistent_id("rail-settings");
+            let resp = ui.interact(rect, row_id, Sense::click());
+            let label = if is_active {
+                "设置，当前页面"
+            } else {
+                "设置"
+            };
+            resp.widget_info(move || WidgetInfo::selected(Role::ListItem, true, is_active, label));
+            let body = rect.shrink2(vec2(8.0, 2.0));
+            if is_active {
+                ui.painter()
+                    .rect_filled(body, t::RADIUS, p.selected.color32());
+            } else if resp.hovered() {
+                ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+            }
+            if is_active {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        pos2(body.left() + 2.0, rect.center().y - 8.0),
+                        vec2(3.0, 16.0),
+                    ),
+                    2.0,
+                    p.accent.color32(),
+                );
+            }
+            let ink = if is_active {
+                p.accent.color32()
+            } else {
+                p.text.color32()
+            };
+            widgets::label_at(
+                ui,
+                pos2(rect.left() + 24.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                "设置",
+                if is_active {
+                    fonts.strong(t::BODY.size)
+                } else {
+                    fonts.regular(t::BODY.size)
+                },
+                ink,
+            );
+            if widgets::activated(ui, &resp) {
+                resp.request_focus();
+                if !is_active {
+                    events.push(UiEvent::SelectTool(ToolPage::Settings));
+                }
+            }
+        }
     }
 
     fn show_menu(
@@ -676,6 +841,10 @@ impl UiState {
                         events.push(UiEvent::SelectTool(ToolPage::Analysis));
                     } else if id == actions::ID_TOOL_PROXY {
                         events.push(UiEvent::SelectTool(ToolPage::Proxy));
+                    } else if id == actions::ID_TOOL_SETTINGS {
+                        events.push(UiEvent::SelectTool(ToolPage::Settings));
+                    } else if id == actions::ID_TOOL_CODEX_CONFIG {
+                        events.push(UiEvent::SelectTool(ToolPage::CodexConfig));
                     } else if let Some(index) = id
                         .checked_sub(actions::ID_PLATFORM_BASE)
                         .map(|i| i as usize)
@@ -708,12 +877,50 @@ impl UiState {
                 {
                     app.request_analysis();
                 }
+                if page == ToolPage::Settings {
+                    app.request_preserve_status();
+                    app.request_autostart_status();
+                }
             }
+            UiEvent::SetMaskContacts(on) => app.set_mask_contacts(on),
+            UiEvent::SetWorkbuddyPreserveSessions(on) => app.set_workbuddy_preserve_sessions(on),
+            UiEvent::SetCodexPreserveSessions(on) => app.set_codex_preserve_sessions(on),
+            UiEvent::SetCodexAutoWarmup(on) => app.set_codex_auto_warmup(on),
+            UiEvent::SetCodexAutoWarmupSchedule(on) => app.set_codex_auto_warmup_schedule(on),
+            UiEvent::SetCodexAutoWarmupTime(start, text) => {
+                app.set_codex_auto_warmup_time(start, &text)
+            }
+            UiEvent::ToggleCodexAutoWarmupAccount(id) => app.toggle_codex_auto_warmup_account(&id),
             UiEvent::RefreshAnalysis => app.request_analysis(),
+            UiEvent::CloseHistory => app.close_history(),
+            UiEvent::BackupExportBegin => app.backup_export_begin(),
+            UiEvent::BackupImportBegin => app.backup_import_begin(),
+            UiEvent::BackupExport(text) => app.backup_export(text),
+            UiEvent::BackupUnlock(text) => app.backup_unlock(text),
+            UiEvent::BackupRestore => app.backup_restore(),
+            UiEvent::BackupClose => app.backup_close(),
+            UiEvent::BindAsk(target, bind) => app.bind_ask(&target, bind),
+            UiEvent::BindConfirm(proceed) => {
+                if proceed {
+                    app.bind_confirm(true);
+                } else {
+                    app.bind_cancel();
+                }
+            }
+            UiEvent::TunnelPick => app.tunnel_pick(),
+            UiEvent::TunnelAsk => app.tunnel_ask(),
+            UiEvent::TunnelConfirm(proceed) => app.tunnel_confirm(proceed),
+            UiEvent::TunnelStop => app.tunnel_stop(),
+            UiEvent::CheckUpdate => app.check_update(),
+            UiEvent::OpenUpdatePage => app.open_update_page(),
+            UiEvent::SetReminders(on) => app.set_reminders(on),
+            UiEvent::SetReminderTime(time) => app.set_reminder_time(&time),
             UiEvent::ProxyStart => app.proxy_start(),
             UiEvent::ProxyStop => app.proxy_stop(),
-            UiEvent::ProxyNextStrategy => app.proxy_next_strategy(),
+            UiEvent::ProxySetStrategy(key) => app.proxy_set_strategy(key),
             UiEvent::ProxyNewKey => app.proxy_new_key(),
+            UiEvent::ProxyToggleAccount(id) => app.proxy_toggle_account(&id),
+            UiEvent::SetAutostart(on) => app.set_autostart(on),
             UiEvent::ProxySetPort(port) => {
                 self.proxy_port_synced = false;
                 app.proxy_set_port(port);
@@ -919,6 +1126,17 @@ impl UiState {
                 }
                 return;
             }
+            actions::ID_HISTORY => {
+                // 打开「额度历史」只读取本机样本，不触发任何平台查询。
+                let allowed = app
+                    .workbench()
+                    .active_state()
+                    .is_some_and(|s| Actions::new(platform, s).history);
+                if allowed && let Some(account) = target.account.as_ref() {
+                    app.request_history(platform, &account.id);
+                }
+                return;
+            }
             actions::ID_API_ADD => {
                 if app
                     .workbench()
@@ -1051,7 +1269,7 @@ fn navigation_picker_restores_the_same_edition_as_the_rail() {
     let intl = wb.active_editions().unwrap()[1];
     wb.select_platform(intl);
     let items = menu_items(MenuKind::Picker, &wb);
-    assert_eq!(items.len(), wb.navigation_ids().len() + 2);
+    assert_eq!(items.len(), wb.navigation_ids().len() + 3);
     assert_eq!(items.iter().filter(|item| item.selected).count(), 1);
     for (item, platform) in items
         .iter()
@@ -1090,6 +1308,20 @@ fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
             items.push(menu::Item::new(
                 actions::ID_TOOL_PROXY,
                 "API 反代",
+                true,
+                false,
+            ));
+            if id.kind == PlatformKind::Codex {
+                items.push(menu::Item::new(
+                    actions::ID_TOOL_CODEX_CONFIG,
+                    "Codex 配置",
+                    true,
+                    false,
+                ));
+            }
+            items.push(menu::Item::new(
+                actions::ID_TOOL_SETTINGS,
+                "设置",
                 true,
                 false,
             ));
@@ -1214,6 +1446,14 @@ fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
                 items.push(menu::Item::new(
                     actions::ID_WARMUP,
                     "预热账号…",
+                    true,
+                    false,
+                ));
+            }
+            if a.history {
+                items.push(menu::Item::new(
+                    actions::ID_HISTORY,
+                    "额度历史…",
                     true,
                     false,
                 ));

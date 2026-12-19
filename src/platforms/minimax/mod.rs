@@ -221,8 +221,8 @@ impl MiniMax {
         }
     }
 
-    /// 当前登录在账号库里还没有副标题（旧清单可能只存了邮箱，而账号用手机号注册）时，
-    /// 用只读资料接口补一次脱敏账号 ID；失败保持为空，不影响列表刷新。
+    /// 当前登录在账号库里还没有副标题（旧清单可能只存了邮箱，而账号用手机号注册），
+    /// 或副标题还是旧版写入的脱敏值时，用只读资料接口补一次原文；失败保持原样，不影响列表刷新。
     fn backfill_live_detail(&self, store: &DesktopStore) {
         let Ok(Some(live)) = auth::read_live(&self.paths.home, self.id.edition) else {
             return;
@@ -231,9 +231,10 @@ impl MiniMax {
             return;
         }
         let needs_detail = store.manifest().is_ok_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.login_epoch == live.login_epoch && entry.detail.is_empty())
+            entries.iter().any(|entry| {
+                entry.login_epoch == live.login_epoch
+                    && DesktopStore::detail_needs_refresh(&entry.detail)
+            })
         });
         if !needs_detail {
             return;
@@ -350,12 +351,13 @@ impl Platform for MiniMax {
                 .map(|entry| Account {
                     id: entry.id,
                     label: entry.alias,
-                    detail: entry.detail,
+                    detail: DesktopStore::display_detail(&entry.detail),
                     current: false,
                     last_started_at: entry.last_ms.and_then(|ms| {
                         UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
                     }),
                     source: AccountSource::Desktop,
+                    auth_platform: None,
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -381,11 +383,12 @@ impl Platform for MiniMax {
             current: true,
             id: entry.id,
             label: entry.alias,
-            detail: entry.detail,
+            detail: DesktopStore::display_detail(&entry.detail),
             last_started_at: entry
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))),
             source: AccountSource::Desktop,
+            auth_platform: None,
         })
     }
 
@@ -500,5 +503,16 @@ impl Platform for MiniMax {
         state.get(account_id)?;
         state.entries.retain(|entry| entry.id != account_id);
         profiles.save(&state)
+    }
+
+    /// 只有桌面账号可整库导出与导入；CLI 独立配置只是外部目录的引用，不在此列。
+    fn export_accounts(&self) -> Result<String, PlatformError> {
+        self.desktop_allowed()?;
+        self.store().export_accounts()
+    }
+
+    fn import_accounts(&mut self, payload: &str) -> Result<usize, PlatformError> {
+        self.desktop_allowed()?;
+        self.store().import_accounts(payload)
     }
 }

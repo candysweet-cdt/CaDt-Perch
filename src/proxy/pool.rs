@@ -1,11 +1,22 @@
-//! 账号池选择：平均 / 逐个（session affinity）/ 优先级；纯内存状态，不保存凭据。
+//! 账号池选择：平均 / 逐个（session affinity）/ 优先级 / 按余量；被上游限流的账号先冷却。
+//! 纯内存状态，不保存凭据；冷却与额度快照只在反代运行期间有效。
 
+use crate::core::model::UsageWindow;
 use crate::platforms::codex::account_store::ProxyAccount;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 const MAX_AFFINITY: usize = 512;
 const SESSION_VALUE_LIMIT: usize = 160;
+/// 上游限流后的起步冷却时长；连续命中时逐次翻倍。
+pub(crate) const COOLDOWN_BASE: Duration = Duration::from_secs(15 * 60);
+/// 冷却时长的上限。
+pub(crate) const COOLDOWN_MAX: Duration = Duration::from_secs(2 * 60 * 60);
+/// 传输错误或 5xx 只短暂避让，不算限流。
+const SIDESTEP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub(crate) struct PoolState {
@@ -13,6 +24,12 @@ pub(crate) struct PoolState {
     pub sequential_current: Option<String>,
     affinity: HashMap<String, (String, u64)>,
     tick: u64,
+    /// 冷却截止时刻，按账号 id。
+    cooldowns: HashMap<String, Instant>,
+    /// 连续被限流的次数，用来拉长冷却。
+    strikes: HashMap<String, u32>,
+    /// 各账号最近一次读到的额度窗口。
+    quotas: HashMap<String, Vec<UsageWindow>>,
 }
 
 fn header_session(headers: &HashMap<String, String>, name: &str) -> Option<String> {
@@ -64,42 +81,91 @@ pub(crate) fn session_key(headers: &HashMap<String, String>, body: &Value) -> Op
     None
 }
 
+/// 连续第 `strikes` 次被限流时的冷却时长：15 分钟起步，逐次翻倍，封顶两小时。
+pub(crate) fn cooldown_for(strikes: u32) -> Duration {
+    COOLDOWN_BASE
+        .saturating_mul(1_u32 << strikes.saturating_sub(1).min(3))
+        .min(COOLDOWN_MAX)
+}
+
+/// 从额度窗口里挑出最长与次长的窗口（通常是一周与 5 小时），作为“按余量”的排序依据。
+fn remaining_key(windows: &[UsageWindow]) -> Option<(f64, f64)> {
+    let mut timed: Vec<(u64, f64)> = windows
+        .iter()
+        .filter(|window| !window.unlimited)
+        .filter_map(|window| {
+            window
+                .seconds
+                .filter(|seconds| *seconds > 0)
+                .zip(window.remaining_percent)
+        })
+        .collect();
+    timed.sort_by_key(|(seconds, _)| std::cmp::Reverse(*seconds));
+    match timed.as_slice() {
+        [(_, long), (_, short), ..] => Some((*long, *short)),
+        [(_, only)] => Some((*only, *only)),
+        _ => None,
+    }
+}
+
+fn rank(account_id: &str, state: &PoolState) -> Option<(f64, f64)> {
+    state
+        .quotas
+        .get(account_id)
+        .and_then(|windows| remaining_key(windows))
+}
+
 /// 返回候选下标顺序；不修改 affinity 绑定，绑定在成功响应后由 [`bind`] 完成。
+/// 冷却中的账号这一轮先不用；全都在冷却时退回全体，不让请求无账号可用。
 pub(crate) fn ordered(
     candidates: &[ProxyAccount],
     strategy: &str,
     session: Option<&str>,
     state: &mut PoolState,
+    now: Instant,
 ) -> Vec<usize> {
     let len = candidates.len();
     if len == 0 {
         return Vec::new();
     }
-    let position = |id: &str| candidates.iter().position(|candidate| candidate.id == id);
+    let mut order: Vec<usize> = (0..len)
+        .filter(|index| {
+            !state
+                .cooldowns
+                .get(&candidates[*index].id)
+                .is_some_and(|until| *until > now)
+        })
+        .collect();
+    if order.is_empty() {
+        order = (0..len).collect();
+    }
+    let position = |id: &str| order.iter().position(|index| candidates[*index].id == id);
     match strategy {
+        // 余量多的排前面：先比最长窗口（通常是一周），再比次长窗口；没有额度快照的排最后。
+        "quota" => order.sort_by(|left, right| {
+            let key = |index: usize| rank(&candidates[index].id, state);
+            key(*right)
+                .partial_cmp(&key(*left))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
         "balanced" => {
-            let start = state.round_robin % len;
+            let start = state.round_robin % order.len();
             state.round_robin = state.round_robin.wrapping_add(1);
-            (0..len).map(|offset| (start + offset) % len).collect()
+            order.rotate_left(start);
         }
         "sequential" => {
             let preferred = session
                 .and_then(|key| state.affinity.get(key))
                 .map(|(id, _)| id.clone())
                 .or_else(|| state.sequential_current.clone());
-            let mut order = Vec::with_capacity(len);
-            if let Some(index) = preferred.as_deref().and_then(position) {
-                order.push(index);
+            if let Some(at) = preferred.as_deref().and_then(position) {
+                let index = order.remove(at);
+                order.insert(0, index);
             }
-            for index in 0..len {
-                if !order.contains(&index) {
-                    order.push(index);
-                }
-            }
-            order
         }
-        _ => (0..len).collect(),
+        _ => {}
     }
+    order
 }
 
 pub(crate) fn bind(strategy: &str, session: Option<&str>, account_id: &str, state: &mut PoolState) {
@@ -124,6 +190,78 @@ pub(crate) fn bind(strategy: &str, session: Option<&str>, account_id: &str, stat
     }
 }
 
+/// 上游限流：冷却到 `until`；上游没有给出重置时间时按连续命中次数拉长。
+pub(crate) fn penalize(state: &mut PoolState, account_id: &str, until: Option<Instant>) {
+    let strikes = state.strikes.entry(account_id.to_owned()).or_insert(0);
+    *strikes = strikes.saturating_add(1).min(4);
+    let until = until.unwrap_or_else(|| Instant::now() + cooldown_for(*strikes));
+    let entry = state
+        .cooldowns
+        .entry(account_id.to_owned())
+        .or_insert(until);
+    *entry = (*entry).max(until);
+}
+
+/// 传输错误或 5xx：只短暂避让，不计入连续限流。
+pub(crate) fn sidestep(state: &mut PoolState, account_id: &str) {
+    state
+        .cooldowns
+        .insert(account_id.to_owned(), Instant::now() + SIDESTEP);
+}
+
+/// 请求成功：解除冷却并清零连续计数。
+pub(crate) fn recover(state: &mut PoolState, account_id: &str) {
+    state.cooldowns.remove(account_id);
+    state.strikes.remove(account_id);
+}
+
+/// 记下一次读到的额度窗口，供“按余量”排序与界面展示。
+pub(crate) fn note_quota(state: &mut PoolState, account_id: &str, windows: &[UsageWindow]) {
+    state.quotas.insert(account_id.to_owned(), windows.to_vec());
+}
+
+/// 给界面看的一行账号池状态；不含凭据。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row {
+    pub id: String,
+    pub label: String,
+    pub plan_type: String,
+    /// 是否参与反代（没有被用户停用）。
+    pub included: bool,
+    /// 最长窗口（通常是一周）的剩余百分比。
+    pub long: Option<f64>,
+    /// 次长窗口（通常是 5 小时）的剩余百分比。
+    pub short: Option<f64>,
+    /// 距冷却结束还有多久；不在冷却中为 None。
+    pub cooldown_left: Option<Duration>,
+}
+
+pub(crate) fn rows(
+    candidates: &[ProxyAccount],
+    state: &PoolState,
+    now: Instant,
+    excluded: &[String],
+) -> Vec<Row> {
+    candidates
+        .iter()
+        .map(|candidate| {
+            let key = rank(&candidate.id, state);
+            Row {
+                id: candidate.id.clone(),
+                label: candidate.label.clone(),
+                plan_type: candidate.plan_type.clone(),
+                included: !excluded.contains(&candidate.id),
+                long: key.map(|(long, _)| long),
+                short: key.map(|(_, short)| short),
+                cooldown_left: state
+                    .cooldowns
+                    .get(&candidate.id)
+                    .and_then(|until| until.checked_duration_since(now)),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,40 +277,143 @@ mod tests {
         }
     }
 
+    fn windows(short: f64, long: f64) -> Vec<UsageWindow> {
+        vec![
+            UsageWindow {
+                label: "5 小时窗口".into(),
+                seconds: Some(18_000),
+                remaining_percent: Some(short),
+                ..Default::default()
+            },
+            UsageWindow {
+                label: "一周窗口".into(),
+                seconds: Some(604_800),
+                remaining_percent: Some(long),
+                ..Default::default()
+            },
+        ]
+    }
+
     #[test]
     fn strategies_order_and_bind_sessions() {
         let candidates = vec![candidate("a"), candidate("b"), candidate("c")];
+        let now = Instant::now();
         let mut state = PoolState::default();
         assert_eq!(
-            ordered(&candidates, "priority", None, &mut state),
+            ordered(&candidates, "priority", None, &mut state, now),
             vec![0, 1, 2]
         );
         assert_eq!(
-            ordered(&candidates, "balanced", None, &mut state),
+            ordered(&candidates, "balanced", None, &mut state, now),
             vec![0, 1, 2]
         );
         assert_eq!(
-            ordered(&candidates, "balanced", None, &mut state),
+            ordered(&candidates, "balanced", None, &mut state, now),
             vec![1, 2, 0]
         );
         assert_eq!(
-            ordered(&candidates, "sequential", Some("s1"), &mut state),
+            ordered(&candidates, "sequential", Some("s1"), &mut state, now),
             vec![0, 1, 2]
         );
         bind("sequential", Some("s1"), "b", &mut state);
         assert_eq!(
-            ordered(&candidates, "sequential", Some("s1"), &mut state),
+            ordered(&candidates, "sequential", Some("s1"), &mut state, now),
             vec![1, 0, 2]
         );
         assert_eq!(
-            ordered(&candidates, "sequential", Some("s2"), &mut state),
+            ordered(&candidates, "sequential", Some("s2"), &mut state, now),
             vec![1, 0, 2]
         );
         bind("sequential", Some("s1"), "c", &mut state);
         assert_eq!(
-            ordered(&candidates, "sequential", Some("s1"), &mut state),
+            ordered(&candidates, "sequential", Some("s1"), &mut state, now),
             vec![2, 0, 1]
         );
+    }
+
+    #[test]
+    fn cooldown_skips_limited_account_until_it_recovers() {
+        let candidates = vec![candidate("a"), candidate("b"), candidate("c")];
+        let now = Instant::now();
+        let mut state = PoolState::default();
+        // 上游给出了重置时间：冷却到那一刻。
+        penalize(&mut state, "b", Some(now + Duration::from_secs(600)));
+        assert_eq!(
+            ordered(&candidates, "priority", None, &mut state, now),
+            vec![0, 2]
+        );
+        assert_eq!(
+            rows(&candidates, &state, now, &[])[1].cooldown_left,
+            Some(Duration::from_secs(600))
+        );
+        // 冷却结束后自动回到池中。
+        assert_eq!(
+            ordered(
+                &candidates,
+                "priority",
+                None,
+                &mut state,
+                now + Duration::from_secs(601)
+            ),
+            vec![0, 1, 2]
+        );
+        // 全部冷却时退回全体，不让请求无账号可用。
+        penalize(&mut state, "a", None);
+        penalize(&mut state, "c", None);
+        assert_eq!(
+            ordered(&candidates, "priority", None, &mut state, now).len(),
+            3
+        );
+        // 成功一次后解除冷却并清零连续计数。
+        recover(&mut state, "b");
+        assert_eq!(state.strikes.get("b"), None);
+        assert!(!state.cooldowns.contains_key("b"));
+        // 连续命中时冷却逐次翻倍，封顶两小时。
+        assert_eq!(cooldown_for(1), COOLDOWN_BASE);
+        assert_eq!(cooldown_for(2), COOLDOWN_BASE * 2);
+        assert_eq!(cooldown_for(4), COOLDOWN_MAX);
+        assert_eq!(cooldown_for(9), COOLDOWN_MAX);
+        // 传输错误只短暂避让。
+        let fresh = PoolState::default();
+        sidestep(&mut state, "c");
+        let left = rows(&candidates, &state, now, &[])[2]
+            .cooldown_left
+            .unwrap_or_default();
+        assert!(left > Duration::from_secs(30) && left <= SIDESTEP + Duration::from_secs(1));
+        assert!(
+            rows(&candidates, &fresh, now, &[])[0]
+                .cooldown_left
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quota_strategy_prefers_accounts_with_more_remaining() {
+        let candidates = vec![candidate("a"), candidate("b"), candidate("c")];
+        let now = Instant::now();
+        let mut state = PoolState::default();
+        note_quota(&mut state, "a", &windows(10.0, 50.0));
+        note_quota(&mut state, "b", &windows(80.0, 90.0));
+        // 周额度多的排前面；没有额度快照的排最后。
+        assert_eq!(
+            ordered(&candidates, "quota", None, &mut state, now),
+            vec![1, 0, 2]
+        );
+        // 周额度相同时比 5 小时窗口。
+        note_quota(&mut state, "a", &windows(95.0, 90.0));
+        assert_eq!(
+            ordered(&candidates, "quota", None, &mut state, now),
+            vec![0, 1, 2]
+        );
+        // 其它策略不按余量排序。
+        assert_eq!(
+            ordered(&candidates, "priority", None, &mut state, now),
+            vec![0, 1, 2]
+        );
+        let view = rows(&candidates, &state, now, &[]);
+        assert_eq!(view[0].short, Some(95.0));
+        assert_eq!(view[0].long, Some(90.0));
+        assert_eq!(view[2].short, None);
     }
 
     #[test]

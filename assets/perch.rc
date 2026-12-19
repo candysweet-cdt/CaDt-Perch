@@ -1,1 +1,34 @@
+// 图标与版本资源：任务管理器、资源管理器属性与文件版本信息读取这里的元数据。
+// 版本号与 Cargo.toml 保持一致（tests/ui_contract.rs 校验）。
+#pragma code_page(65001)
+
 1 ICON "assets/perch.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "CandySweet"
+            VALUE "FileDescription", "CaDt · 栖木"
+            VALUE "FileVersion", "0.2.0"
+            VALUE "InternalName", "cadt-perch"
+            VALUE "LegalCopyright", "Copyright © 2026 CandySweet"
+            VALUE "OriginalFilename", "cadt-perch.exe"
+            VALUE "ProductName", "CaDt-Perch"
+            VALUE "ProductVersion", "0.2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

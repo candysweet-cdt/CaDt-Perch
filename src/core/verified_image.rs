@@ -85,10 +85,10 @@ pub(crate) fn pin_image(path: &Path) -> io::Result<File> {
     Ok(image)
 }
 
-pub(crate) fn signed_by(path: &Path, image: &File, publisher: &str) -> bool {
-    let Some(name) = wide_os(path.as_os_str()) else {
-        return false;
-    };
+/// 离线签名有效时返回签发者的显示名（如 “OpenAI, Inc.”）；签名无效或取不到时为 None。
+/// `image` 必须是 `pin_image` 固定住的同一个文件，校验期间不要释放。
+pub(crate) fn signer_name(path: &Path, image: &File) -> Option<String> {
+    let name = wide_os(path.as_os_str())?;
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: name.as_ptr(),
@@ -113,7 +113,7 @@ pub(crate) fn signed_by(path: &Path, image: &File, publisher: &str) -> bool {
             &mut action,
             ptr::from_mut(&mut data).cast(),
         );
-        let mut result = false;
+        let mut result = None;
         if status == 0 && !data.hWVTStateData.is_null() {
             let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
             if !provider.is_null() {
@@ -132,9 +132,9 @@ pub(crate) fn signed_by(path: &Path, image: &File, publisher: &str) -> bool {
                         company.as_mut_ptr(),
                         company.len() as u32,
                     );
-                    result = len > 1
-                        && len as usize <= company.len()
-                        && String::from_utf16_lossy(&company[..len as usize - 1]) == publisher;
+                    if len > 1 && len as usize <= company.len() {
+                        result = Some(String::from_utf16_lossy(&company[..len as usize - 1]));
+                    }
                 }
             }
         }
@@ -148,6 +148,11 @@ pub(crate) fn signed_by(path: &Path, image: &File, publisher: &str) -> bool {
         }
         result
     }
+}
+
+/// 签名有效且签发者与 `publisher` 完全一致。
+pub(crate) fn signed_by(path: &Path, image: &File, publisher: &str) -> bool {
+    signer_name(path, image).is_some_and(|signer| signer == publisher)
 }
 
 pub(crate) fn product_matches(

@@ -4,16 +4,24 @@
 // 当前阶段 core 先于适配器落地，公开接口暂由单元测试覆盖；workbuddy 接入后移除本行。
 #![allow(dead_code)]
 
+pub(crate) mod autostart;
+pub(crate) mod backup;
+pub mod clipboard;
 pub mod clock;
 pub mod crypto;
+pub mod history;
 pub mod http;
 pub mod jobs;
 pub mod model;
 pub mod platform;
 pub mod process;
 pub mod secret;
+pub mod settings;
+pub(crate) mod shortcut;
 pub mod single_instance;
 pub mod tray;
+pub(crate) mod tray_badge;
+pub mod update;
 pub(crate) mod verified_image;
 
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt};

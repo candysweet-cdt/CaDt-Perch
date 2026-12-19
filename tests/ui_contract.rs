@@ -49,6 +49,35 @@ fn ui_does_not_own_colors_or_platform_io() {
 }
 
 #[test]
+fn exe_version_resource_matches_package_metadata() {
+    let rc = include_str!("../assets/perch.rc");
+    let version = env!("CARGO_PKG_VERSION");
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let csv = format!(
+        "{},{},{},{}",
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0)
+    );
+    // 任务管理器进程名优先取 VERSIONINFO，缺失时退回到奇怪的回退标识。
+    for needle in [
+        format!("FILEVERSION {csv}"),
+        format!("PRODUCTVERSION {csv}"),
+        format!("VALUE \"FileVersion\", \"{version}\""),
+        format!("VALUE \"ProductVersion\", \"{version}\""),
+        "VALUE \"FileDescription\", \"CaDt · 栖木\"".to_string(),
+        "VALUE \"ProductName\", \"CaDt-Perch\"".to_string(),
+        "VALUE \"CompanyName\", \"CandySweet\"".to_string(),
+        "VALUE \"OriginalFilename\", \"cadt-perch.exe\"".to_string(),
+    ] {
+        assert!(rc.contains(&needle), "assets/perch.rc 缺少 {needle}");
+    }
+}
+
+#[test]
 fn optical_icon_frames_are_present_and_well_formed() {
     let ico = include_bytes!("../assets/perch.ico");
     let sizes = [16u32, 24, 32, 48, 64, 128, 256];

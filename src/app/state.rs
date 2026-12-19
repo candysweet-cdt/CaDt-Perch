@@ -29,13 +29,20 @@ impl Workbench {
         s.notice = None;
         true
     }
-    pub(in crate::app) fn apply_codex_scan(&mut self, id: PlatformId, r: u64, p: Presence) {
+    pub(in crate::app) fn apply_codex_scan(
+        &mut self,
+        id: PlatformId,
+        r: u64,
+        p: Presence,
+        running: bool,
+    ) {
         if id == super::codex_desktop::ID
             && let Some(s) = self.platforms.get_mut(&id)
             && s.list_request == r
             && s.accounts_loading
         {
             s.codex_desktop = p;
+            s.codex_running = running;
         }
     }
     pub(in crate::app) fn finish_open_codex_desktop(
@@ -49,10 +56,13 @@ impl Workbench {
         {
             s.codex_desktop_opening = false;
             s.notice = Some(match result {
-                Ok(()) => Notice {
-                    kind: NoticeKind::Info,
-                    text: "已请求打开桌面版。没有更改现有登录。".into(),
-                },
+                Ok(()) => {
+                    s.codex_running = true;
+                    Notice {
+                        kind: NoticeKind::Info,
+                        text: "已请求打开桌面版。没有更改现有登录。".into(),
+                    }
+                }
                 Err(e) => Notice {
                     kind: NoticeKind::Warning,
                     text: e.to_string(),
@@ -281,6 +291,26 @@ impl Workbench {
     /// 刷新当前平台的账号列表；结果到达后会自动查询每个账号的积分与签到状态。
     pub fn refresh(&mut self) -> Vec<Command> {
         self.refresh_platform(self.active)
+    }
+
+    /// 脱敏显示设置变化后：当前平台立即重读账号列表，其余已加载的平台在下次进入时重读。
+    pub fn refresh_details_after_privacy_change(&mut self) -> Vec<Command> {
+        for (id, state) in self.platforms.iter_mut() {
+            if *id != self.active {
+                // 复位为“尚未加载”，让 select_platform 下次进入时重新读取列表；
+                // 在途结果因请求号不匹配会被丢弃，同时清掉加载标记避免卡在“加载中”。
+                state.list_request = 0;
+                state.accounts_loading = false;
+            }
+        }
+        let commands = self.refresh_platform(self.active);
+        if let Some(state) = self.platforms.get_mut(&self.active)
+            && !commands.is_empty()
+        {
+            // 当前平台只重读列表，不因一次展示设置变化重新查询所有账号的积分与签到。
+            state.relist_only = true;
+        }
+        commands
     }
 
     /// 选择账号（稳定 ID）；传入不存在的 ID 时保持原选择，返回是否发生变化。
@@ -524,6 +554,17 @@ impl Workbench {
         }
         command.into_iter().collect()
     }
+    /// 后台自动预热结束后只刷新该账号的额度显示，不改变选择或发起写操作。
+    pub(crate) fn auto_refresh_status(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+    ) -> Vec<Command> {
+        self.start_status(platform, account_id)
+            .into_iter()
+            .collect()
+    }
+
     fn start_status(&mut self, platform: PlatformId, account_id: &str) -> Option<Command> {
         {
             let state = self.platforms.get(&platform)?;
@@ -553,6 +594,66 @@ impl Workbench {
             request,
             account_id: account_id.to_string(),
         })
+    }
+
+    /// 后台刷新一个平台（不一定是当前显示的那个）：列表还没加载过就先加载；
+    /// 已加载则只重新查询桌面账号的额度，不改选择，也不碰 CLI 独立配置。
+    /// 平台正忙（导入、切换、领取、加载中或上次读取失败）时什么都不做。
+    pub(crate) fn refresh_in_background(&mut self, platform: PlatformId) -> Vec<Command> {
+        {
+            let Some(state) = self.platforms.get(&platform) else {
+                return Vec::new();
+            };
+            let busy = state.global_busy.is_some()
+                || state.oauth.is_some()
+                || !state.busy.is_empty()
+                || state.accounts_loading
+                || state.accounts_error.is_some();
+            if busy {
+                return Vec::new();
+            }
+            if state.list_request == 0 {
+                return self.refresh_platform(platform);
+            }
+        }
+        let Some(state) = self.platforms.get(&platform) else {
+            return Vec::new();
+        };
+        let ids: Vec<String> = state
+            .accounts
+            .iter()
+            .filter(|account| matches!(account.source, crate::core::model::AccountSource::Desktop))
+            .filter(|account| {
+                !state
+                    .statuses
+                    .get(&account.id)
+                    .is_some_and(|status| status.loading)
+            })
+            .map(|account| account.id.clone())
+            .collect();
+        ids.iter()
+            .filter_map(|id| self.start_status(platform, id))
+            .collect()
+    }
+
+    /// 是否还有账号列表或额度查询在途；提醒要等这一轮查询结束再汇总。
+    pub(crate) fn any_status_loading(&self) -> bool {
+        self.platforms
+            .values()
+            .any(|state| state.statuses.values().any(|status| status.loading))
+    }
+
+    /// 整库恢复后让一个平台重读账号列表（不改变当前选择）。
+    /// 平台正忙（导入、切换、领取或列表读取中）时不动，新账号会在下次刷新时出现。
+    pub(crate) fn relist(&mut self, platform: PlatformId) -> Vec<Command> {
+        let quiet = self.platforms.get(&platform).is_some_and(|state| {
+            state.global_busy.is_none() && state.oauth.is_none() && !state.accounts_loading
+        });
+        if quiet {
+            self.refresh_platform(platform)
+        } else {
+            Vec::new()
+        }
     }
 }
 

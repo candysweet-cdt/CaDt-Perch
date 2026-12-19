@@ -3,6 +3,7 @@
 
 pub(crate) mod account_store;
 mod auth_json;
+pub(crate) mod bind;
 pub(crate) mod desktop;
 mod desktop_api;
 mod desktop_switch;
@@ -11,6 +12,7 @@ mod install;
 pub(crate) mod limits;
 mod probe;
 mod profiles;
+mod project_switch;
 mod terminal;
 pub(crate) mod transport;
 
@@ -40,6 +42,11 @@ pub(crate) const LOGIN_STEPS: &str =
     "请添加独立 Codex CLI 配置，在官方界面登录后输入 /status 核对。不切换桌面端或默认终端。";
 
 type Runner = Box<dyn FnMut(terminal::Request) -> Result<(), PlatformError> + Send>;
+
+/// 界面刷新时记录 Codex 桌面/CLI 进程是否在运行；不依赖独立 CLI 是否已核验。
+pub(crate) fn running() -> bool {
+    desktop_switch::running()
+}
 
 pub(crate) struct Codex {
     user: Option<PathBuf>,
@@ -148,14 +155,16 @@ impl Platform for Codex {
 
     fn switch(&mut self, account_id: &str) -> Result<(), PlatformError> {
         if self.desktop_id(account_id) {
-            return desktop_switch::switch(&self.store()?, account_id, false);
+            let preserve = crate::core::settings::load().codex_preserve_sessions;
+            return desktop_switch::switch(&self.store()?, account_id, false, preserve);
         }
         self.launch(Some(account_id))
     }
 
     fn close_and_switch(&mut self, account_id: &str) -> Result<(), PlatformError> {
         if self.desktop_id(account_id) {
-            return desktop_switch::switch(&self.store()?, account_id, true);
+            let preserve = crate::core::settings::load().codex_preserve_sessions;
+            return desktop_switch::switch(&self.store()?, account_id, true, preserve);
         }
         Err(PlatformError::Unavailable)
     }

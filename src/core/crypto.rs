@@ -5,13 +5,13 @@ use std::{mem::size_of, ptr};
 use windows_sys::Win32::{
     Foundation::NTSTATUS,
     Security::Cryptography::{
-        BCRYPT_AES_ALGORITHM, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
+        BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
         BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAIN_MODE_GCM, BCRYPT_CHAINING_MODE,
         BCRYPT_MD5_ALGORITHM, BCRYPT_OBJECT_LENGTH, BCRYPT_SHA256_ALGORITHM,
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCloseAlgorithmProvider, BCryptCreateHash,
-        BCryptDecrypt, BCryptDestroyHash, BCryptDestroyKey, BCryptEncrypt, BCryptFinishHash,
-        BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptGetProperty, BCryptHashData,
-        BCryptOpenAlgorithmProvider, BCryptSetProperty,
+        BCryptDecrypt, BCryptDeriveKeyPBKDF2, BCryptDestroyHash, BCryptDestroyKey, BCryptEncrypt,
+        BCryptFinishHash, BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptGetProperty,
+        BCryptHashData, BCryptOpenAlgorithmProvider, BCryptSetProperty,
     },
 };
 
@@ -164,6 +164,59 @@ pub fn random_bytes(len: usize) -> Result<Vec<u8>, CryptoError> {
         return Err(CryptoError::Unavailable);
     }
     Ok(bytes)
+}
+
+/// PBKDF2-HMAC-SHA256：整库备份的口令派生。迭代次数与输出长度由调用方给定，
+/// 以便读取旧文件时沿用文件头里记录的参数。
+pub fn pbkdf2_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    len: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut algorithm = ptr::null_mut();
+    // 不带 HMAC 标志打开的 SHA-256 句柄不能当作 PRF，派生会直接失败。
+    // SAFETY: 算法句柄由本函数打开并在退出前关闭。
+    if unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut algorithm,
+            BCRYPT_SHA256_ALGORITHM,
+            ptr::null(),
+            BCRYPT_ALG_HANDLE_HMAC_FLAG,
+        )
+    } < 0
+    {
+        return Err(CryptoError::Unavailable);
+    }
+    let result = (|| {
+        let password_len = u32::try_from(password.len()).map_err(|_| CryptoError::Invalid)?;
+        let salt_len = u32::try_from(salt.len()).map_err(|_| CryptoError::Invalid)?;
+        let len = u32::try_from(len).map_err(|_| CryptoError::Invalid)?;
+        if iterations == 0 || len == 0 {
+            return Err(CryptoError::Invalid);
+        }
+        let mut out = vec![0u8; len as usize];
+        // SAFETY: 各输入切片在调用期间存活；输出缓冲区长度与传入长度一致。
+        ok(unsafe {
+            BCryptDeriveKeyPBKDF2(
+                algorithm,
+                password.as_ptr(),
+                password_len,
+                salt.as_ptr(),
+                salt_len,
+                u64::from(iterations),
+                out.as_mut_ptr(),
+                len,
+                0,
+            )
+        })?;
+        Ok(out)
+    })();
+    // SAFETY: algorithm 由本函数打开且只关闭一次。
+    unsafe {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+    result
 }
 
 struct AesKey {
@@ -481,6 +534,38 @@ mod tests {
     fn md5_matches_known_vector() {
         assert_eq!(md5_hex(b"").unwrap(), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc").unwrap(), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn pbkdf2_matches_published_vectors() {
+        // RFC 7914 §11 的 PBKDF2-HMAC-SHA-256 向量。
+        for (iterations, expected) in [
+            (
+                1u32,
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            ),
+            (
+                2,
+                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            ),
+            (
+                4096,
+                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+            ),
+        ] {
+            assert_eq!(
+                hex_lower(&pbkdf2_sha256(b"password", b"salt", iterations, 32).unwrap()),
+                expected
+            );
+        }
+        assert_eq!(
+            pbkdf2_sha256(b"password", b"salt", 1, 64).unwrap().len(),
+            64
+        );
+        assert_eq!(
+            pbkdf2_sha256(b"password", b"salt", 0, 32).unwrap_err(),
+            CryptoError::Invalid
+        );
     }
 
     #[test]

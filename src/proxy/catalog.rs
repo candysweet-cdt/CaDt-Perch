@@ -1,14 +1,91 @@
-//! 反代模型目录、别名归一、推理强度与服务速度映射。与 codex-tools 的对外行为对齐（未逐一实测）。
+//! 反代离线模型目录、别名归一、推理强度与服务速度映射。与 codex-tools 的对外行为对齐（未逐一实测）。
 
+/// 请求未指定模型时的默认值。
 pub(crate) const DEFAULT_MODEL: &str = "gpt-5.6-sol";
+/// 内置离线模型目录（对齐 OpenAI Codex 0.177.4）：官方目录首次拉取前或拉取/缓存失败时使用。
+/// 不含 `gpt-image-*`：栖木反代尚未实现图片接口，列出来也无法调用。
 pub(crate) const MODELS: &[&str] = &[
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
+    "gpt-5.5",
+];
+
+/// 使用 Codex Responses Lite 协议的模型（对齐官方模型目录的 `use_responses_lite`）。
+const LITE_MODELS: &[&str] = &[
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6-astra",
     "gpt-6.1-sol",
+    "gpt-6.1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+];
+
+/// 内置知识判断模型是否走 Responses Lite；带日期快照由调用方先归到家族名。
+pub(crate) fn bundled_uses_lite(model: &str) -> bool {
+    LITE_MODELS.iter().any(|prefix| {
+        model == *prefix
+            || model
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('-'))
+    })
+}
+
+/// 别名 → 官方模型名；也用于 dated 快照（命中前缀且余下部分以 `-` 开头时只替换前缀）。
+/// 具体模型必须排在通用前缀（`gpt-6`、`gpt-5.6`）之前，否则 `gpt-6-sol` 会被 `gpt-6` 截走。
+const MODEL_MAPPINGS: &[(&str, &str)] = &[
+    ("gpt6.3-astra", "gpt-6.3-astra"),
+    ("gpt-6-3-astra", "gpt-6.3-astra"),
+    ("gpt6.2-sol", "gpt-6.2-sol"),
+    ("gpt-6-2-sol", "gpt-6.2-sol"),
+    ("gpt6.2-astra", "gpt-6.2-astra"),
+    ("gpt-6-2-astra", "gpt-6.2-astra"),
+    ("gpt-6.1-terra", "gpt-6.1-terra"),
+    ("gpt6.1-terra", "gpt-6.1-terra"),
+    ("gpt-6-1-terra", "gpt-6.1-terra"),
+    ("gpt-6.1-sol", "gpt-6.1-sol"),
+    ("gpt6.1-sol", "gpt-6.1-sol"),
+    ("gpt-6-1-sol", "gpt-6.1-sol"),
+    ("gpt-6.1", "gpt-6.1-sol"),
+    ("gpt6.1", "gpt-6.1-sol"),
+    ("gpt-6-1", "gpt-6.1-sol"),
+    ("gpt-6-astra", "gpt-6-astra"),
+    ("gpt6-astra", "gpt-6-astra"),
+    ("gpt-6-sol", "gpt-6-sol"),
+    ("gpt6-sol", "gpt-6-sol"),
+    ("gpt-6-luna", "gpt-6-luna"),
+    ("gpt6-luna", "gpt-6-luna"),
+    ("gpt6", "gpt-6-astra"),
+    ("gpt-6", "gpt-6-astra"),
+    ("gpt-5.6-sol", "gpt-5.6-sol"),
+    ("gpt5.6-sol", "gpt-5.6-sol"),
+    ("gpt-5-6-sol", "gpt-5.6-sol"),
+    ("gpt-5.6-terra", "gpt-5.6-terra"),
+    ("gpt5.6-terra", "gpt-5.6-terra"),
+    ("gpt-5-6-terra", "gpt-5.6-terra"),
+    ("gpt-5.6-luna", "gpt-5.6-luna"),
+    ("gpt5.6-luna", "gpt-5.6-luna"),
+    ("gpt-5-6-luna", "gpt-5.6-luna"),
+    ("gpt-5.6", "gpt-5.6-sol"),
+    ("gpt5.6", "gpt-5.6-sol"),
+    ("gpt-5-6", "gpt-5.6-sol"),
+    ("gpt5.5", "gpt-5.5"),
+    ("gpt-5-5", "gpt-5.5"),
+    ("gpt5.4", "gpt-5.4"),
+    ("gpt-5-4", "gpt-5.4"),
 ];
 
 pub(crate) fn normalize_model(requested: Option<&str>) -> String {
@@ -19,41 +96,21 @@ pub(crate) fn normalize_model(requested: Option<&str>) -> String {
     if raw.is_empty() {
         return DEFAULT_MODEL.into();
     }
-    if matches!(raw.as_str(), "gpt5.6" | "gpt-5.6" | "gpt-5-6") {
-        return "gpt-5.6-sol".into();
+    remap_model_name(&raw).unwrap_or(raw)
+}
+
+fn remap_model_name(model: &str) -> Option<String> {
+    for (from, to) in MODEL_MAPPINGS {
+        if model == *from {
+            return Some((*to).to_owned());
+        }
+        if let Some(rest) = model.strip_prefix(from)
+            && rest.starts_with('-')
+        {
+            return Some(format!("{to}{rest}"));
+        }
     }
-    if matches!(
-        raw.as_str(),
-        "gpt6.1-sol" | "gpt-6.1-sol" | "gpt-6-1-sol" | "gpt-6.1" | "gpt6.1" | "gpt-6-1"
-    ) || raw.starts_with("gpt-6.1-sol-")
-        || raw.starts_with("gpt6.1-sol-")
-    {
-        return "gpt-6.1-sol".into();
-    }
-    if matches!(raw.as_str(), "gpt6-astra" | "gpt-6-astra") || raw.starts_with("gpt-6-astra-") {
-        return "gpt-6-astra".into();
-    }
-    if matches!(raw.as_str(), "gpt6-sol" | "gpt-6-sol") || raw.starts_with("gpt-6-sol-") {
-        return "gpt-6-sol".into();
-    }
-    if matches!(raw.as_str(), "gpt6-luna" | "gpt-6-luna") || raw.starts_with("gpt-6-luna-") {
-        return "gpt-6-luna".into();
-    }
-    if matches!(
-        raw.as_str(),
-        "gpt5.6-terra" | "gpt-5.6-terra" | "gpt-5-6-terra"
-    ) || raw.starts_with("gpt-5.6-terra-")
-    {
-        return "gpt-5.6-terra".into();
-    }
-    if matches!(
-        raw.as_str(),
-        "gpt5.6-luna" | "gpt-5.6-luna" | "gpt-5-6-luna"
-    ) || raw.starts_with("gpt-5.6-luna-")
-    {
-        return "gpt-5.6-luna".into();
-    }
-    raw
+    None
 }
 
 pub(crate) fn reasoning_effort(body: &serde_json::Value) -> Result<String, String> {
@@ -112,6 +169,43 @@ mod tests {
         assert_eq!(normalize_model(Some("gpt-6.1")), "gpt-6.1-sol");
         assert_eq!(normalize_model(Some("gpt5.6")), "gpt-5.6-sol");
         assert_eq!(normalize_model(Some("custom-model")), "custom-model");
+        assert_eq!(normalize_model(Some("gpt6.3-astra")), "gpt-6.3-astra");
+        assert_eq!(normalize_model(Some("gpt-6-3-astra")), "gpt-6.3-astra");
+        assert_eq!(normalize_model(Some("gpt6.2-sol")), "gpt-6.2-sol");
+        assert_eq!(normalize_model(Some("gpt-6-2-astra")), "gpt-6.2-astra");
+        assert_eq!(normalize_model(Some("gpt6")), "gpt-6-astra");
+        assert_eq!(normalize_model(Some("gpt-6-sol")), "gpt-6-sol");
+        assert_eq!(normalize_model(Some("gpt-5.6-terra")), "gpt-5.6-terra");
+        assert_eq!(
+            normalize_model(Some("gpt-6-3-astra-2026-12-13")),
+            "gpt-6.3-astra-2026-12-13"
+        );
+        // 已是官方名的 dated 快照保持原样，不能因通用前缀被改写成别的模型。
+        assert_eq!(
+            normalize_model(Some("gpt-6.3-astra-2026-12-13")),
+            "gpt-6.3-astra-2026-12-13"
+        );
+        assert_eq!(
+            normalize_model(Some("gpt-6-sol-2026-08-01")),
+            "gpt-6-sol-2026-08-01"
+        );
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+        ] {
+            assert!(MODELS.contains(&model), "{model} 应在内置目录中");
+        }
+        assert!(
+            !MODELS.iter().any(|model| model.starts_with("gpt-image")),
+            "未实现图片接口前不列出图片模型"
+        );
+        assert!(bundled_uses_lite("gpt-6.3-astra"));
+        assert!(bundled_uses_lite("gpt-6.3-astra-2026-12-13"));
+        assert!(bundled_uses_lite("gpt-5.6-sol"));
+        assert!(!bundled_uses_lite("gpt-5.5"));
+        assert!(!bundled_uses_lite("custom-model"));
         assert_eq!(
             reasoning_effort(&serde_json::json!({"reasoning":{"effort":"ultra"}})).unwrap(),
             "max"

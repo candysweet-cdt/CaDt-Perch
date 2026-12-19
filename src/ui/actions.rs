@@ -38,9 +38,12 @@ pub(crate) const ID_RESET_CREDITS: u32 = 138;
 pub(crate) const ID_API_ADD: u32 = 139;
 pub(crate) const ID_AUTO_CLAIM: u32 = 141;
 pub(crate) const ID_AUTO_INTERVAL: u32 = 142;
+pub(crate) const ID_HISTORY: u32 = 143;
 pub(crate) const ID_PLATFORM_BASE: u32 = 200;
 pub(crate) const ID_TOOL_ANALYSIS: u32 = 300;
 pub(crate) const ID_TOOL_PROXY: u32 = 301;
+pub(crate) const ID_TOOL_SETTINGS: u32 = 302;
+pub(crate) const ID_TOOL_CODEX_CONFIG: u32 = 303;
 
 #[derive(Debug)]
 pub(crate) struct Actions {
@@ -65,6 +68,8 @@ pub(crate) struct Actions {
     pub reset_cards: bool,
     pub api_add: bool,
     pub profile_add: bool,
+    /// 所选账号会记录额度读数（桌面账号），可查看「额度历史」。
+    pub history: bool,
 }
 
 impl Actions {
@@ -84,10 +89,14 @@ impl Actions {
             crate::core::model::PlatformKind::MiniMax => s.minimax.version().is_some(),
             _ => true,
         };
-        let desktop_running = if id.kind == crate::core::model::PlatformKind::MiniMax {
-            s.minimax.running
-        } else {
-            matches!(&s.install, InstallView::Present(i) if i.running)
+        let desktop_running = match id.kind {
+            crate::core::model::PlatformKind::MiniMax => s.minimax.running,
+            // Codex 桌面版与独立 CLI 分开检测：未装 CLI 时也要如实反映桌面/CLI 进程，
+            // 才能像其他平台一样在运行中提供「关闭并切换」。
+            crate::core::model::PlatformKind::Codex => {
+                s.codex_running || matches!(&s.install, InstallView::Present(i) if i.running)
+            }
+            _ => matches!(&s.install, InstallView::Present(i) if i.running),
         };
         let source = account.map(|a| a.source);
         let overlay = mode == Mode::Overlay;
@@ -204,6 +213,7 @@ impl Actions {
                 && ready
                 && installed
                 && crate::app::official::profile(id).is_some(),
+            history: manage && account.is_some_and(|a| a.source == AccountSource::Desktop),
         }
     }
 }
@@ -248,6 +258,7 @@ pub(crate) fn permitted(id: u32, a: &Actions) -> bool {
         ID_WARMUP => a.warmup,
         ID_RESET_CREDITS => a.reset_cards,
         ID_API_ADD => a.api_add,
+        ID_HISTORY => a.history,
         _ => false,
     }
 }
@@ -270,9 +281,13 @@ impl Target {
         let mut name = view::platform_label(self.platform);
         if let Some(a) = &self.account {
             name.push_str(&format!("\n「{}」", view::label(a)));
-            if !a.detail.trim().is_empty() {
+            let detail = view::detail(a);
+            if !detail.is_empty() {
                 name.push_str("  ");
-                name.push_str(&a.detail);
+                name.push_str(&detail);
+            }
+            if let Some(platform) = a.auth_platform {
+                name.push_str(&format!(" · {}", platform.label()));
             }
         }
         name
@@ -532,6 +547,7 @@ mod tests {
                 current: false,
                 last_started_at: None,
                 source: crate::core::model::AccountSource::CliProfile,
+                auth_platform: None,
             });
             state.install = install;
             state.selected = Some("cdx-fixture000000000000000000".into());
@@ -626,6 +642,7 @@ mod tests {
                     current,
                     last_started_at: None,
                     source: crate::core::model::AccountSource::Desktop,
+                    auth_platform: None,
                 });
                 let prompt = confirmation_for(action, &target, mode, true).unwrap();
                 assert_eq!(prompt.target.platform, platform);
@@ -671,6 +688,7 @@ mod tests {
                     current,
                     last_started_at: None,
                     source: crate::core::model::AccountSource::Desktop,
+                    auth_platform: None,
                 });
             }
             // 非当前账号：客户端运行中时显示“关闭并切换”，需确认后走关闭切换命令。
@@ -726,6 +744,7 @@ mod tests {
             current: false,
             last_started_at: None,
             source: crate::core::model::AccountSource::Desktop,
+            auth_platform: None,
         });
         state.selected = Some("a".into());
         let target = Target {
@@ -740,6 +759,54 @@ mod tests {
         assert!(confirmation_for(ID_REFRESH, &target, Mode::Accounts, true).is_none());
         let pending = confirmation_for(ID_SWITCH, &target, Mode::Accounts, true).unwrap();
         assert!(pending.body.contains("切换前请先保存工作并退出 WorkBuddy"));
+    }
+
+    #[test]
+    fn codex_desktop_running_without_cli_offers_close_and_switch() {
+        use crate::core::model::{Edition, PlatformKind};
+        let id = PlatformId::new(PlatformKind::Codex, Edition::International);
+        let mut state = platform_state();
+        // 只装了官方桌面版、未核验独立 CLI：install 缺失但进程在运行。
+        state.install = InstallView::Missing;
+        state.codex_running = true;
+        for (account, current) in [("a", true), ("b", false)] {
+            state.accounts.push(Account {
+                id: account.into(),
+                label: account.into(),
+                detail: String::new(),
+                current,
+                last_started_at: None,
+                source: AccountSource::Desktop,
+                auth_platform: None,
+            });
+        }
+        state.selected = Some("b".into());
+        let a = Actions::new(id, &state);
+        assert_eq!(a.open_label, "关闭并切换");
+        assert!(a.switch_close && a.switch);
+        assert!(permitted(ID_SWITCH_CLOSE, &a));
+        assert!(!permitted(ID_SWITCH, &a));
+        let target = Target {
+            platform: id,
+            account: state.accounts.last().cloned(),
+        };
+        let prompt = confirmation_for(ID_SWITCH_CLOSE, &target, a.mode, a.unverified).unwrap();
+        assert_eq!(prompt.title, "关闭并切换");
+        assert!(prompt.body.contains("关闭正在运行的 Codex"));
+
+        // 当前账号且运行中：显示“正在使用”。
+        state.selected = Some("a".into());
+        let a = Actions::new(id, &state);
+        assert_eq!(a.open_label, "正在使用");
+        assert!(!a.switch && !a.switch_close);
+
+        // 未检测到运行进程时仍提供普通切换。
+        state.selected = Some("b".into());
+        state.codex_running = false;
+        let a = Actions::new(id, &state);
+        assert_eq!(a.open_label, "切换并启动");
+        assert!(a.switch && !a.switch_close);
+        assert!(permitted(ID_SWITCH, &a));
     }
 }
 
@@ -801,6 +868,7 @@ mod minimax_overlay_tests {
             current,
             last_started_at: None,
             source,
+            auth_platform: None,
         }
     }
 

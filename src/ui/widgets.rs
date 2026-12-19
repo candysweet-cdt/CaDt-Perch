@@ -5,8 +5,9 @@ use super::{
     tokens::{self as t, Palette},
 };
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Galley, Key, Modifiers, Pos2, Rect, Response,
-    RichText, Role, Sense, Stroke, StrokeKind, TextureId, Ui, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FocusDirection, FontId, Galley, Key, Modifiers, Pos2,
+    Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2, WidgetInfo,
+    pos2, vec2,
 };
 use std::sync::Arc;
 
@@ -19,6 +20,13 @@ pub(crate) enum BtnKind {
     Refresh,
     Picker,
     Menu,
+}
+
+/// 焦点环只在键盘（Tab / 方向键）移动焦点时绘制。
+/// 对话框打开时会把默认焦点放到「取消」，若按 `has_focus` 直接画环，弹层一出现就套一圈描边；
+/// 鼠标点击同样不画环。egui 用 `focused_via` 区分来源，`None` 表示 request_focus 或点击。
+pub(crate) fn focus_ring(resp: &Response) -> bool {
+    resp.has_focus() && !matches!(resp.focused_via(), None | Some(FocusDirection::None))
 }
 
 /// 指针点击或键盘 Enter/空格激活（仅当该控件持有焦点）。
@@ -211,6 +219,35 @@ pub(crate) fn mascot(ui: &Ui, texture: Option<&TextureId>, rect: Rect, p: &Palet
     }
 }
 
+/// 图标位与箭头占用的左右留白。
+fn button_padding(kind: BtnKind) -> (f32, f32) {
+    let leading = match kind {
+        BtnKind::Add | BtnKind::Refresh => 20.0,
+        _ => 0.0,
+    };
+    let trailing = match kind {
+        BtnKind::Menu | BtnKind::Picker => 18.0,
+        _ => 0.0,
+    };
+    (leading, trailing)
+}
+
+/// 按钮外框尺寸规则；`button` 与 [`button_size`] 共用，避免两处算出的宽度不一致。
+fn button_extent(kind: BtnKind, text_width: f32) -> Vec2 {
+    let (leading, trailing) = button_padding(kind);
+    vec2((text_width + 24.0 + leading + trailing).max(44.0), 36.0)
+}
+
+/// 量出 `button` 将占用的尺寸，不绘制也不占位；给同一行的其它控件预留宽度时用。
+pub(crate) fn button_size(ui: &Ui, fonts: Fonts, label: &str, kind: BtnKind) -> Vec2 {
+    let text = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        fonts.strong(t::BODY.size),
+        Color32::PLACEHOLDER,
+    );
+    button_extent(kind, text.size().x)
+}
+
 /// 自绘按钮，保留与旧 Win32 界面一致的圆角、描边与主/次/静默层级。
 pub(crate) fn button(
     ui: &mut Ui,
@@ -233,17 +270,8 @@ pub(crate) fn button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), ink);
-    let leading = match kind {
-        BtnKind::Add => 20.0,
-        BtnKind::Refresh => 20.0,
-        _ => 0.0,
-    };
-    let trailing = match kind {
-        BtnKind::Menu | BtnKind::Picker => 18.0,
-        _ => 0.0,
-    };
-    let width = (galley.size().x + 24.0 + leading + trailing).max(44.0);
-    let size = vec2(width, 36.0);
+    let (leading, trailing) = button_padding(kind);
+    let size = button_extent(kind, galley.size().x);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -329,11 +357,17 @@ pub(crate) fn button(
         if matches!(kind, BtnKind::Menu | BtnKind::Picker) {
             arrow_down(ui, pos2(rect.right() - 16.0, cy), ink);
         }
-        if resp.has_focus() && enabled {
+        if enabled && focus_ring(&resp) {
+            // 主按钮底色就是松针绿，同色焦点环看不见；主按钮改用与按钮文字同色的环。
+            let ring = if kind == BtnKind::Primary {
+                p.on_accent.color32()
+            } else {
+                p.focus.color32()
+            };
             ui.painter().rect_stroke(
                 rect.shrink(1.0),
                 t::RADIUS,
-                Stroke::new(t::FOCUS_WIDTH, p.focus.color32()),
+                Stroke::new(t::FOCUS_WIDTH, ring),
                 StrokeKind::Inside,
             );
         }
@@ -379,7 +413,7 @@ pub(crate) fn link_button(
         ui.painter()
             .galley(pos2(x, cy - galley.size().y / 2.0), galley.clone(), ink);
         external_glyph(ui, pos2(x + galley.size().x + 3.0 + 6.0, cy), ink);
-        if resp.has_focus() && enabled {
+        if enabled && focus_ring(&resp) {
             ui.painter().rect_stroke(
                 rect.shrink(1.0),
                 t::RADIUS,
@@ -406,8 +440,11 @@ pub(crate) fn caption_button(
     );
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     if resp.hovered() || resp.is_pointer_button_down_on() {
+        // 命中区是整条标题栏高（72 DIP），高亮只取中间扁条：铺满会变成竖长方形，
+        // 与 Windows 窗控按钮的观感不一致。
+        let pad_y = ((rect.height() - t::CAPTION_HIGHLIGHT) / 2.0).max(0.0);
         ui.painter().rect_filled(
-            rect.shrink(2.0),
+            rect.shrink2(vec2(2.0, pad_y)),
             CornerRadius::same(4),
             if resp.is_pointer_button_down_on() {
                 p.selected.color32()
@@ -455,4 +492,333 @@ pub(crate) fn caption_button(
 
 pub(crate) fn rich(text: impl Into<String>, font: FontId, color: Color32) -> RichText {
     RichText::new(text).font(font).color(color)
+}
+
+/// 自绘复选框：方框 + 勾选标记 + 文字标签。鼠标点击或聚焦后 Enter/空格切换，
+/// 可访问角色为 CheckBox，并带勾选状态。返回的 `Response` 由调用方用 [`activated`] 判断切换。
+pub(crate) fn checkbox(
+    ui: &mut Ui,
+    p: &Palette,
+    fonts: Fonts,
+    checked: bool,
+    label: &str,
+) -> Response {
+    let box_side = 18.0;
+    let gap = t::SPACE[2];
+    // 悬停底色要包住方框与整段文字：左侧留 6 DIP，文字后留 10 DIP。
+    let inset_left = 6.0;
+    let inset_right = 10.0;
+    let font = fonts.regular(t::BODY.size);
+    let ink = p.text.color32();
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+    let width = inset_left + box_side + gap + galley.size().x + inset_right;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(44.0), 32.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, label));
+    if ui.is_rect_visible(rect) {
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(rect, t::RADIUS, p.selected.color32());
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, t::RADIUS, p.hover.color32());
+        }
+        let box_rect = Rect::from_min_size(
+            pos2(rect.left() + inset_left, rect.center().y - box_side / 2.0),
+            vec2(box_side, box_side),
+        );
+        if checked {
+            ui.painter()
+                .rect_filled(box_rect, t::RADIUS - 4, p.accent.color32());
+            check(ui, box_rect.center(), p.on_accent.color32());
+        } else {
+            ui.painter()
+                .rect_filled(box_rect, t::RADIUS - 4, p.surface.color32());
+            ui.painter().rect_stroke(
+                box_rect,
+                t::RADIUS - 4,
+                Stroke::new(1.0, p.outline.color32()),
+                StrokeKind::Inside,
+            );
+        }
+        ui.painter().galley(
+            pos2(
+                box_rect.right() + gap,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            ink,
+        );
+        if focus_ring(&resp) {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                t::RADIUS,
+                Stroke::new(t::FOCUS_WIDTH, p.focus.color32()),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    resp
+}
+
+/// 自绘开关（toggle）：胶囊轨道 + 圆形滑块，打开时滑块在右、轨道用主色。
+/// `enabled` 为假时只降饱和呈现、不响应点击。可访问角色为 Switch，读屏名称取 `label`；
+/// 返回的 `Response` 由调用方用 [`activated`] 判断切换。
+pub(crate) fn switch(ui: &mut Ui, p: &Palette, on: bool, enabled: bool, label: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(46.0, 26.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    resp.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, on, label));
+    if ui.is_rect_visible(rect) {
+        let (track, knob) = if !enabled {
+            (
+                if on {
+                    p.disabled.color32()
+                } else {
+                    p.divider.color32()
+                },
+                p.surface.color32(),
+            )
+        } else if on {
+            (p.accent.color32(), p.on_accent.color32())
+        } else {
+            (p.outline.color32(), p.on_accent.color32())
+        };
+        let radius = rect.height() / 2.0;
+        ui.painter().rect_filled(rect, radius, track);
+        let diameter = rect.height() - 6.0;
+        let x = if on {
+            rect.right() - 3.0 - diameter
+        } else {
+            rect.left() + 3.0
+        };
+        ui.painter().circle_filled(
+            pos2(x + diameter / 2.0, rect.center().y),
+            diameter / 2.0,
+            knob,
+        );
+        if enabled && focus_ring(&resp) {
+            // 打开时轨道就是主色，同色环看不见；改用与滑块同色的环。
+            let ring = if on {
+                p.on_accent.color32()
+            } else {
+                p.focus.color32()
+            };
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                radius,
+                Stroke::new(t::FOCUS_WIDTH, ring),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    resp
+}
+
+/// 账号选择胶囊的固定留白与尺寸：左 10 + 方框 18 + 间距 8 + 文字 + 右 14，高 32。
+const CHIP_INSET_LEFT: f32 = 10.0;
+const CHIP_BOX: f32 = 18.0;
+const CHIP_GAP: f32 = 8.0;
+const CHIP_INSET_RIGHT: f32 = 14.0;
+const CHIP_HEIGHT: f32 = 32.0;
+
+/// 量出 [`check_chip`] 将占用的尺寸，不绘制也不占位；同一行右侧列按最宽的胶囊预留宽度。
+pub(crate) fn check_chip_size(ui: &Ui, fonts: Fonts, label: &str) -> Vec2 {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        fonts.regular(t::BODY.size),
+        Color32::PLACEHOLDER,
+    );
+    vec2(
+        CHIP_INSET_LEFT + CHIP_BOX + CHIP_GAP + galley.size().x + CHIP_INSET_RIGHT,
+        CHIP_HEIGHT,
+    )
+}
+
+/// 自绘账号选择胶囊：圆角边框 + 复选框 + 名称，选中时边框与文字用主色。
+/// 可访问角色为 CheckBox；返回的 `Response` 由调用方用 [`activated`] 判断切换。
+pub(crate) fn check_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    fonts: Fonts,
+    checked: bool,
+    label: &str,
+) -> Response {
+    let size = check_chip_size(ui, fonts, label);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, label));
+    if ui.is_rect_visible(rect) {
+        let radius = rect.height() / 2.0;
+        let (edge, ink) = if checked {
+            (p.accent.color32(), p.accent.color32())
+        } else {
+            (p.outline.color32(), p.text.color32())
+        };
+        let fill = if resp.is_pointer_button_down_on() {
+            p.selected.color32()
+        } else if resp.hovered() {
+            p.hover.color32()
+        } else {
+            p.surface.color32()
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let box_rect = Rect::from_min_size(
+            pos2(
+                rect.left() + CHIP_INSET_LEFT,
+                rect.center().y - CHIP_BOX / 2.0,
+            ),
+            vec2(CHIP_BOX, CHIP_BOX),
+        );
+        if checked {
+            ui.painter()
+                .rect_filled(box_rect, t::RADIUS - 4, p.accent.color32());
+            check(ui, box_rect.center(), p.on_accent.color32());
+        } else {
+            ui.painter()
+                .rect_filled(box_rect, t::RADIUS - 4, p.surface.color32());
+            ui.painter().rect_stroke(
+                box_rect,
+                t::RADIUS - 4,
+                Stroke::new(1.0, p.outline.color32()),
+                StrokeKind::Inside,
+            );
+        }
+        let galley =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), fonts.regular(t::BODY.size), ink);
+        ui.painter().galley(
+            pos2(
+                box_rect.right() + CHIP_GAP,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            ink,
+        );
+        if focus_ring(&resp) {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                radius,
+                Stroke::new(t::FOCUS_WIDTH, p.focus.color32()),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tokens::LIGHT;
+    use eframe::egui::{Context, RawInput, Shape};
+
+    #[test]
+    fn checkbox_bounds_cover_box_and_label() {
+        let ctx = Context::default();
+        let fonts = Fonts {
+            has_cjk: false,
+            has_bold: false,
+        };
+        let mut rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = checkbox(ui, &LIGHT, fonts, true, "账号联系方式脱敏");
+                rect = resp.rect;
+            },
+        );
+        out.textures_delta.clear();
+        let (pos, size) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) => Some((text.pos, text.galley.size())),
+                _ => None,
+            })
+            .expect("应绘制标签文字");
+        // 悬停/焦点底色与命中区必须完整包住标签，不能出现文字溢出底色的情况。
+        assert!(pos.x >= rect.left() + 6.0, "文字起点应在方框右侧");
+        assert!(
+            pos.x + size.x <= rect.right() - 8.0,
+            "标签文字超出控件命中区：text_right={} rect_right={}",
+            pos.x + size.x,
+            rect.right()
+        );
+        assert!(pos.y >= rect.top() && pos.y + size.y <= rect.bottom());
+    }
+
+    #[test]
+    fn chip_bounds_cover_box_and_label() {
+        let ctx = Context::default();
+        let fonts = Fonts {
+            has_cjk: false,
+            has_bold: false,
+        };
+        let mut rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| {
+                rect = check_chip(ui, &LIGHT, fonts, true, "oraskyc@hotmail.com").rect;
+            },
+        );
+        out.textures_delta.clear();
+        let (pos, size) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) => Some((text.pos, text.galley.size())),
+                _ => None,
+            })
+            .expect("应绘制标签文字");
+        assert!(
+            pos.x >= rect.left() + CHIP_INSET_LEFT + CHIP_BOX + CHIP_GAP - 0.5,
+            "文字起点应在方框右侧"
+        );
+        assert!(
+            pos.x + size.x <= rect.right() - CHIP_INSET_RIGHT + 0.5,
+            "标签文字超出胶囊：text_right={} rect_right={}",
+            pos.x + size.x,
+            rect.right()
+        );
+        assert!(pos.y >= rect.top() && pos.y + size.y <= rect.bottom());
+    }
+
+    #[test]
+    fn switch_knob_moves_to_the_right_when_on() {
+        fn knob_center(on: bool) -> f32 {
+            let ctx = Context::default();
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120.0, 60.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = switch(ui, &LIGHT, on, true, "自动预热 5h 窗口");
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Circle(circle) => Some(circle.center.x),
+                    _ => None,
+                })
+                .expect("应绘制滑块")
+        }
+        let off = knob_center(false);
+        let on = knob_center(true);
+        assert!(off < 23.0, "关闭时滑块应在左半：{off}");
+        assert!(on > 23.0, "打开时滑块应在右半：{on}");
+    }
 }

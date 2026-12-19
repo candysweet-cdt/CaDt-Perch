@@ -7,7 +7,7 @@ use super::{
     transaction,
 };
 use crate::core::{
-    model::{self, Account, Edition},
+    model::{Account, Edition},
     platform::PlatformError,
     secret,
 };
@@ -45,6 +45,15 @@ pub struct AccountMeta {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// 保存账号快照时如何处理该账号的设备 nonce。
+#[derive(Clone, Copy)]
+enum Nonce<'a> {
+    /// 记住本机客户端当前登录使用的 `login-device-nonce`（本机捕获）。
+    Live,
+    /// 写入导入文件里该账号自己的 nonce；文件里没有时保持现有 nonce 文件不变。
+    Saved(Option<&'a [u8]>),
 }
 
 /// 账号列表项：脱敏视图 + 仍需客户端运行时解密的字段（手机号/昵称）。
@@ -257,6 +266,7 @@ impl AccountStore {
                     current: current.as_deref() == Some(meta.key.as_str()),
                     last_started_at: meta.last_started_at.and_then(unix_to_time),
                     source: crate::core::model::AccountSource::Desktop,
+                    auth_platform: None,
                 },
                 phone_field,
                 name_field,
@@ -335,6 +345,18 @@ impl AccountStore {
         raw: &[u8],
         alias: Option<&str>,
     ) -> Result<super::identity::Identity, PlatformError> {
+        self.capture_with_nonce(raw, alias, Nonce::Live)
+    }
+
+    /// 保存账号快照时如何处理该账号的设备 nonce。
+    /// 导入账号文件不能走 `remember_nonce`：那会把本机当前登录的 nonce 记到导入的账号上，
+    /// 切换后客户端把恢复的令牌当成新设备并要求重新登录。导入必须写文件里该账号自己的 nonce。
+    fn capture_with_nonce<'a>(
+        &self,
+        raw: &[u8],
+        alias: Option<&str>,
+        nonce: Nonce<'a>,
+    ) -> Result<super::identity::Identity, PlatformError> {
         let identity = identify(raw, self.edition)?;
         let meta_path = self.meta_path(&identity.key);
         let existing = if meta_path.is_file() {
@@ -384,7 +406,17 @@ impl AccountStore {
         let sealed = secret::protect(raw)?;
         write_managed(&self.secret_path(&identity.key), &sealed)?;
         self.write_meta(&meta_path, &meta)?;
-        self.remember_nonce(&identity.key);
+        match nonce {
+            Nonce::Live => self.remember_nonce(&identity.key),
+            Nonce::Saved(Some(bytes)) => {
+                let path = self.nonce_path(&identity.key);
+                if transaction::read(&path, NONCE_MAX)?.as_deref() != Some(bytes) {
+                    write_managed(&path, bytes)?;
+                }
+            }
+            // 导出时就没有 nonce 的账号：切号时保持客户端当前的 nonce 不变（见 `saved_nonce`）。
+            Nonce::Saved(None) => {}
+        }
         Ok(identity)
     }
 
@@ -484,8 +516,9 @@ fn encrypted_field(value: &Value) -> Option<Value> {
     .then(|| value.clone())
 }
 
-/// 手机号样式的值才做脱敏；非号码文本返回 None（不把昵称等当成号码裁剪）。
-pub fn masked_phone(raw: &str) -> Option<String> {
+/// 手机号样式的值才作为联系方式；非号码文本返回 None（不把昵称等当成号码裁剪）。
+/// 返回去空白/连字符后的原文（上游本身可能已脱敏）；是否打码由展示层按设置决定。
+pub fn phone_detail(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_whitespace() && !"-()".contains(*c))
@@ -497,16 +530,13 @@ pub fn masked_phone(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if cleaned.contains('*') {
-        return Some(cleaned);
-    }
-    Some(model::mask_phone(&cleaned))
+    Some(cleaned)
 }
 
-/// 从凭据快照里能直接读到的脱敏联系方式（明文手机号或邮箱）。
+/// 从凭据快照里能直接读到的联系方式原文（手机号或邮箱）；展示层按脱敏设置处理。
 pub fn value_detail(value: &Value) -> String {
     let account = &value["account"];
-    if let Some(phone) = account["phoneNumber"].as_str().and_then(masked_phone) {
+    if let Some(phone) = account["phoneNumber"].as_str().and_then(phone_detail) {
         return phone;
     }
     if let Some(email) = account["email"]
@@ -514,10 +544,11 @@ pub fn value_detail(value: &Value) -> String {
         .map(str::trim)
         .filter(|email| !email.is_empty())
     {
-        return model::mask_email(email);
+        return email.to_string();
     }
     String::new()
 }
 
 #[cfg(test)]
 mod tests;
+mod transfer;

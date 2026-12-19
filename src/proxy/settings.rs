@@ -9,10 +9,11 @@ use std::{
 };
 
 pub(crate) const DEFAULT_PORT: u16 = 8787;
-pub(crate) const STRATEGIES: [(&str, &str); 3] = [
+pub(crate) const STRATEGIES: [(&str, &str); 4] = [
     ("balanced", "平均"),
     ("sequential", "逐个"),
     ("priority", "优先级"),
+    ("quota", "按余量"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -20,6 +21,13 @@ pub(crate) struct Settings {
     pub port: u16,
     pub api_key: String,
     pub strategy: String,
+    /// 不参与反代的 Codex 桌面账号（栖木内部标识）。
+    /// 新增字段必须带默认值：这个文件缺字段会解析失败，而解析失败会重新生成 Key。
+    #[serde(default)]
+    pub excluded: Vec<String>,
+    /// 公网隧道用的 cloudflared.exe，由用户手动选择；程序不联网下载。
+    #[serde(default)]
+    pub cloudflared_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -28,6 +36,8 @@ impl Default for Settings {
             port: DEFAULT_PORT,
             api_key: String::new(),
             strategy: "balanced".into(),
+            excluded: Vec::new(),
+            cloudflared_path: None,
         }
     }
 }
@@ -85,14 +95,6 @@ pub(crate) fn regenerate_key(settings: &mut Settings) -> Result<(), PlatformErro
     Ok(())
 }
 
-pub(crate) fn strategy_label(strategy: &str) -> &'static str {
-    STRATEGIES
-        .iter()
-        .find(|(key, _)| *key == strategy)
-        .map(|(_, label)| *label)
-        .unwrap_or("平均")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +111,26 @@ mod tests {
         let second = load_or_create(&home).unwrap();
         assert_eq!(first.api_key, second.api_key);
         assert!(!first.api_key.is_empty());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn settings_written_before_the_new_fields_keep_their_key() {
+        // 旧版本写出的文件没有 excluded / cloudflared_path：必须照常读出，不能重新生成 Key。
+        let home = std::env::temp_dir().join(format!(
+            "cadt-proxy-legacy-{}",
+            secret::random_hex(6).unwrap()
+        ));
+        let path = path(&home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy =
+            br#"{"port":8787,"api_key":"sk-legacyfixturekey0000000000","strategy":"quota"}"#;
+        fs::write(&path, secret::protect(legacy).unwrap()).unwrap();
+        let settings = load_or_create(&home).unwrap();
+        assert_eq!(settings.api_key, "sk-legacyfixturekey0000000000");
+        assert_eq!(settings.strategy, "quota");
+        assert!(settings.excluded.is_empty());
+        assert_eq!(settings.cloudflared_path, None);
         let _ = fs::remove_dir_all(&home);
     }
 }

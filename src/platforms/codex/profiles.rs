@@ -103,6 +103,14 @@ fn root(user: &Path) -> PathBuf {
     user.join(".cadt-perch").join(ID.key())
 }
 
+/// 独立配置的 CODEX_HOME 目录：只算路径、不持有目录句柄（绑定反代时读写其中的 config.toml）。
+pub(super) fn cli_home(user: &Path, id: &str) -> Result<PathBuf, PlatformError> {
+    if !valid_id(id) {
+        return Err(PlatformError::AccountNotFound);
+    }
+    Ok(user.join(".codex-perch").join(id).join("home"))
+}
+
 pub(super) fn list(user: &Path) -> Result<Vec<Account>, PlatformError> {
     let base = root(user);
     let _dirs = match Dirs::open(&base, false) {
@@ -121,6 +129,7 @@ pub(super) fn list(user: &Path) -> Result<Vec<Account>, PlatformError> {
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
             source: crate::core::model::AccountSource::CliProfile,
+            auth_platform: None,
         })
         .collect())
 }

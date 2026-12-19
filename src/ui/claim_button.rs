@@ -53,7 +53,7 @@ pub(super) fn show(
     };
     ui.painter()
         .rect_filled(rect.shrink(2.), t::RADIUS, fill.color32());
-    if enabled && resp.has_focus() {
+    if enabled && widgets::focus_ring(&resp) {
         ui.painter().rect_stroke(
             rect,
             t::RADIUS,
@@ -121,6 +121,7 @@ mod tests {
                     current: true,
                     last_started_at: None,
                     source: crate::core::model::AccountSource::Desktop,
+                    auth_platform: None,
                 }]),
             },
         );

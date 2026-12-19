@@ -1,6 +1,6 @@
-//! ZCode 国内版：桌面客户端登录快照切换。
-//! 账号快照保存完整 `credentials.json`（凭据信封按原样保存），并恢复每账号 `deviceMid`；
-//! 切换前须先完全退出客户端；积分与活动仍在官方客户端查看。
+//! ZCode 桌面客户端：登录快照切换。
+//! 同一客户端版本可分别使用 BigModel / Z.ai / Z.ai 中国站登录入口；账号快照保存完整
+//! `credentials.json`，切换时恢复每账号 `deviceMid` / ARMS 身份并对齐登录入口设置。
 
 mod api;
 mod cipher;
@@ -38,18 +38,18 @@ pub(crate) const LOGIN_URL: &str = "https://zcode.z.ai/cn/docs/configuration";
 pub(crate) const USAGE_URL: &str = "https://zcode.z.ai/cn/docs/usage-stats";
 pub(crate) const HELP_URL: &str = "https://zcode.z.ai/cn/docs/qa";
 
-/// 换号由本人在 ZCode 内完成。显示目标区域，不根据系统或界面语言判断当前登录地。
+/// 换号由本人在 ZCode 内完成。不根据系统或界面语言判断登录入口。
 pub(crate) const fn guide(edition: Edition) -> [(&'static str, &'static str); 3] {
-    let authorize = match edition {
-        Edition::China => "确认中国区，点“浏览器授权登录”。",
-        Edition::International => "确认全球站，点“浏览器授权登录”。",
-    };
+    let _ = edition;
     [
         (
             "换号前先保存任务",
             "侧栏底部头像 → 退出登录，确认后会重启。",
         ),
-        ("在登录页授权", authorize),
+        (
+            "在登录页授权",
+            "确认要使用的登录入口（BigModel / Z.ai / Z.ai 中国站），再点“浏览器授权登录”。",
+        ),
         ("核对账号和用量", "点头像核对 ID；用量见设置 → 使用统计。"),
     ]
 }
@@ -593,6 +593,14 @@ impl Platform for ZCode {
         let _ = self.ledger().clear_account(account_id);
         Ok(())
     }
+
+    fn export_accounts(&self) -> Result<String, PlatformError> {
+        self.store.export_accounts()
+    }
+
+    fn import_accounts(&mut self, payload: &str) -> Result<usize, PlatformError> {
+        self.store.import_accounts(payload)
+    }
 }
 
 #[cfg(test)]
@@ -642,7 +650,8 @@ mod live_probe {
                         },
                         !account.label.is_empty() && account.label != "ZCode 账号",
                         account.label != "ZCode 账号",
-                        account.detail.contains('*') || account.detail.is_empty(),
+                        crate::core::model::detail_text(&account.detail, true).contains('*')
+                            || account.detail.is_empty(),
                         account.current
                     );
                 }

@@ -4,14 +4,16 @@
 pub mod credits;
 pub mod identity;
 pub mod paths;
+mod sessions;
+mod sqlite;
 pub mod store;
 mod transaction;
 
 use self::{
     credits::{CheckinResult, CreditResult, MODE_NAMES, MODE_PHONES},
-    identity::{domain_of, enterprise_id, plain_personal},
+    identity::{domain_of, enterprise_id, identify, plain_personal},
     paths::{ClientPresence, Install, Locations, Payload},
-    store::{AccountStore, masked_phone},
+    store::{AccountStore, phone_detail},
 };
 use crate::core::{
     model::{
@@ -32,6 +34,13 @@ pub struct WorkBuddy {
     store: AccountStore,
     #[cfg(test)]
     fixture_client: Option<tests::FixtureClient>,
+    #[cfg(test)]
+    fixture_preserve_sessions: Option<bool>,
+}
+
+/// 设置页读取：两区服里最近一次会话保留结果。
+pub(crate) fn preserve_status_summary() -> Option<String> {
+    sessions::status_summary()
 }
 
 impl WorkBuddy {
@@ -49,6 +58,8 @@ impl WorkBuddy {
             store,
             #[cfg(test)]
             fixture_client: None,
+            #[cfg(test)]
+            fixture_preserve_sessions: None,
         }
     }
 
@@ -92,11 +103,73 @@ impl WorkBuddy {
             .ok_or_else(|| PlatformError::Message("该账号类型暂不支持积分与签到查询。".into()))
     }
 
+    fn preserve_sessions_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = self.fixture_preserve_sessions {
+            return on;
+        }
+        crate::core::settings::load().workbuddy_preserve_sessions
+    }
+
     fn edit_login(
         &self,
         install: &Install,
         operation: transaction::Operation<'_>,
     ) -> Result<(), PlatformError> {
+        // 实验功能默认关闭；任何一步失败都只记账并降级为普通切号。
+        let preserve = self.preserve_sessions_enabled()
+            && matches!(operation, transaction::Operation::Switch { .. });
+        let target_uid = match &operation {
+            transaction::Operation::Switch { auth, .. } => identify(auth, self.edition)
+                .ok()
+                .map(|identity| identity.uid),
+            transaction::Operation::Add => None,
+        };
+        let ready = std::cell::Cell::new(false);
+        let locations = &self.locations;
+        let edition = self.edition;
+        let before_write = || {
+            if !preserve {
+                return;
+            }
+            if target_uid.is_none() {
+                sessions::write_status(
+                    locations,
+                    edition,
+                    false,
+                    "无法识别目标账号，已跳过会话保留。",
+                );
+                return;
+            }
+            match sessions::capture(locations, edition) {
+                Ok(_) => match sessions::backup(locations, edition) {
+                    Ok(()) => ready.set(true),
+                    Err(message) => sessions::write_status(locations, edition, false, message),
+                },
+                Err(message) => sessions::write_status(locations, edition, false, message),
+            }
+        };
+        let launch = || {
+            if preserve && ready.get() {
+                let target = target_uid.as_deref().unwrap_or_default();
+                match sessions::activate(locations, edition, target) {
+                    Ok(report) => {
+                        let skipped = if report.skipped > 0 {
+                            format!("，跳过 {} 条归属不一致的会话", report.skipped)
+                        } else {
+                            String::new()
+                        };
+                        let detail = format!(
+                            "目标账号可见 {} 条，其他账号保留 {} 条，归位 {} 条{}。",
+                            report.visible, report.parked, report.updated, skipped
+                        );
+                        sessions::write_status(locations, edition, true, &detail);
+                    }
+                    Err(message) => sessions::write_status(locations, edition, false, message),
+                }
+            }
+            self.start_client(install)
+        };
         transaction::run(
             &self.locations,
             self.edition,
@@ -108,7 +181,8 @@ impl WorkBuddy {
                 )),
             },
             |raw| self.store.save_snapshot(raw, false).map(|_| ()),
-            || self.start_client(install),
+            before_write,
+            launch,
         )
     }
 
@@ -306,7 +380,7 @@ impl Platform for WorkBuddy {
                     if entry.account.detail.is_empty()
                         && let Some(phone) = decoded
                             .get(&entry.account.id)
-                            .and_then(|raw| masked_phone(raw))
+                            .and_then(|raw| phone_detail(raw))
                     {
                         entry.account.detail = phone;
                     }
@@ -430,6 +504,14 @@ impl Platform for WorkBuddy {
     fn remove(&mut self, account_id: &str) -> Result<(), PlatformError> {
         self.store.unbind(account_id)
     }
+
+    fn export_accounts(&self) -> Result<String, PlatformError> {
+        self.store.export_accounts()
+    }
+
+    fn import_accounts(&mut self, payload: &str) -> Result<usize, PlatformError> {
+        self.store.import_accounts(payload)
+    }
 }
 
 #[cfg(test)]
@@ -482,7 +564,8 @@ mod live_probe {
                         "uid"
                     },
                     account.label.chars().count(),
-                    account.detail.contains('*') || account.detail.is_empty()
+                    crate::core::model::detail_text(&account.detail, true).contains('*')
+                        || account.detail.is_empty()
                 ),
                 Err(error) => println!("import: {error}"),
             }
@@ -503,7 +586,8 @@ mod live_probe {
                     },
                     !account.label.is_empty(),
                     !account.detail.is_empty(),
-                    account.detail.contains('*') || account.detail.is_empty(),
+                    crate::core::model::detail_text(&account.detail, true).contains('*')
+                        || account.detail.is_empty(),
                     account.current,
                     account.last_started_at.is_some()
                 );

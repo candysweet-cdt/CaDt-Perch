@@ -1,17 +1,10 @@
 //! 按平台聚合导航；切换的是工作台视图，而不是客户端的登录账号。
 
-use super::{
-    theme::Fonts,
-    tokens::{self as t, Palette},
-    view, widgets,
-};
+use super::{segmented, theme::Fonts, tokens::Palette, view};
 use crate::core::model::PlatformId;
-use eframe::egui::{
-    Align2, FocusDirection, Key, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
-    pos2, vec2,
-};
+use eframe::egui::Ui;
 
-/// 即使是最小窗，也给两个区服各留一个完整的点击区域。两个按钮都有独立的可访问名称。
+/// 即使是最小窗，也给两个区服各留一个完整的点击区域。两个分段都有独立的可访问名称。
 pub(super) fn selector(
     ui: &mut Ui,
     p: &Palette,
@@ -20,84 +13,23 @@ pub(super) fn selector(
     active: PlatformId,
     interactive: bool,
 ) -> Option<PlatformId> {
-    let (rect, _) = ui.allocate_exact_size(vec2(148.0, 36.0), Sense::hover());
-    let track = rect.shrink(2.0);
-    ui.painter()
-        .rect_filled(track, t::RADIUS, p.canvas.color32());
-    ui.painter().rect_stroke(
-        track,
-        t::RADIUS,
-        Stroke::new(1.0, p.outline.color32()),
-        StrokeKind::Inside,
-    );
-    let mut choice = None;
-    let keys = ids.map(|id| ui.make_persistent_id(("edition", id)));
-    for (i, id) in ids.into_iter().enumerate() {
-        let slot = Rect::from_min_size(
-            pos2(rect.left() + i as f32 * rect.width() / 2.0, rect.top()),
-            vec2(rect.width() / 2.0, rect.height()),
-        );
-        let sense = if interactive {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let resp = ui.interact(slot, keys[i], sense);
-        let selected = id == active;
-        resp.widget_info(|| {
-            WidgetInfo::selected(
-                Role::RadioButton,
-                interactive,
-                selected,
-                view::platform_label(id),
-            )
-        });
-        let body = slot.shrink(4.0);
-        let (ink, font) = if selected {
-            ui.painter()
-                .rect_filled(body, t::RADIUS - 2, p.accent.color32());
-            (p.on_accent.color32(), fonts.strong(t::BODY.size))
-        } else {
-            if interactive && resp.hovered() {
-                ui.painter()
-                    .rect_filled(body, t::RADIUS - 2, p.hover.color32());
-            }
-            (p.text.color32(), fonts.regular(t::BODY.size))
-        };
-        widgets::label_at(
-            ui,
-            body.center(),
-            Align2::CENTER_CENTER,
-            id.edition_label(),
-            font,
-            ink,
-        );
-        if !interactive {
-            continue;
-        }
-        if widgets::activated(ui, &resp) {
-            resp.request_focus();
-            choice = Some(id);
-        } else if resp.has_focus()
-            && ui.input_mut(|input| {
-                input.consume_key(Modifiers::NONE, Key::ArrowLeft)
-                    || input.consume_key(Modifiers::NONE, Key::ArrowRight)
-            })
-        {
-            // 只有两个互斥选项，左右键都循环切换。不要再让 egui 自动将焦点移到工具按钮。
-            ui.memory_mut(|m| {
-                m.move_focus(FocusDirection::None);
-                m.request_focus(keys[1 - i]);
-            });
-            choice = Some(ids[1 - i]);
-        }
-    }
-    choice.filter(|id| *id != active)
+    let options = ids.map(|id| (id.edition_label(), view::platform_label(id)));
+    segmented::show(
+        ui,
+        p,
+        fonts,
+        "edition",
+        &options,
+        usize::from(ids[1] == active),
+        interactive,
+    )
+    .and_then(|index| ids.get(index).copied())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::tokens::{self as t};
     use crate::{
         app::{PLATFORMS, Workbench, types::JobResult},
         core::{
@@ -105,7 +37,7 @@ mod tests {
             platform::PlatformError,
         },
     };
-    use eframe::egui::{self, Event};
+    use eframe::egui::{self, Event, Key, Modifiers, pos2};
 
     #[test]
     fn navigation_groups_editions_without_losing_or_inventing_targets() {
@@ -158,6 +90,7 @@ mod tests {
                     current: key == "x",
                     last_started_at: None,
                     source: crate::core::model::AccountSource::Desktop,
+                    auth_platform: None,
                 })
                 .into()),
         };

@@ -21,6 +21,7 @@ fn fixture(keys: &[&str]) -> Workbench {
             current: key == "one",
             last_started_at: None,
             source: crate::core::model::AccountSource::Desktop,
+            auth_platform: None,
         })
         .collect();
     s.selected = keys.last().map(|s| String::from(*s));

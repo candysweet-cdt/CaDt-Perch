@@ -5,6 +5,7 @@
 mod analysis;
 mod app;
 mod captcha;
+mod cli;
 mod core;
 mod platforms;
 mod proxy;
@@ -50,6 +51,8 @@ struct PerchApp {
     app: App,
     ui: UiState,
     tray: Option<core::tray::Tray>,
+    /// 以 `--tray` 启动：窗口创建时就不显示。托盘没建起来时首帧改为显示，避免藏到找不回。
+    started_hidden: bool,
 }
 
 impl Drop for PerchApp {
@@ -66,8 +69,23 @@ impl eframe::App for PerchApp {
             .to_normalized_gamma_f32()
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        core::clipboard::translate_shortcuts(&mut raw_input.events);
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        core::clipboard::flush_copies(&mut output.platform_output.commands);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.started_hidden {
+            self.started_hidden = false;
+            if self.tray.is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         if core::tray::take_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -100,8 +118,19 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result {
+    // 命令行子命令直接读写账号库，不启动界面，也要排在单实例判断之前。
+    let hidden = match cli::run(std::env::args().skip(1)) {
+        cli::Outcome::Exit(code) => std::process::exit(code),
+        cli::Outcome::Gui { hidden } => hidden,
+    };
     // 重复启动 exe 时只唤起已有实例，不新开进程；锁必须持有到进程退出。
-    let Some(_instance_lock) = core::single_instance::acquire() else {
+    // 开机自启遇到已经在运行的栖木时静默退出，不把主窗口弹到前台。
+    let instance = if hidden {
+        core::single_instance::acquire_quiet()
+    } else {
+        core::single_instance::acquire()
+    };
+    let Some(_instance_lock) = instance else {
         return Ok(());
     };
     let mut app = match App::new() {
@@ -119,9 +148,13 @@ fn main() -> eframe::Result {
         .with_min_inner_size([minimum.0, minimum.1])
         .with_decorations(false)
         .with_resizable(true)
+        // --tray 启动：窗口从创建起就不可见，不会先闪一下再收进托盘。
+        .with_visible(!hidden)
         .with_icon(window_icon().unwrap_or_default());
     let options = eframe::NativeOptions {
         viewport,
+        // 交给 core::clipboard 处理：否则 egui-winit 吞掉 Ctrl+C/V/X 却只用进程内剪贴板兜底。
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -140,10 +173,20 @@ fn main() -> eframe::Result {
                 });
             // 托盘创建失败时保持原有关闭行为，不让窗口藏到无法恢复的地方。
             let wake_ctx = cc.egui_ctx.clone();
+            // 角标颜色来自界面令牌：浅色 warning 在明暗任务栏上都能认出圆点。
+            let badge = core::tray::BadgeColors {
+                dot: ui::tokens::LIGHT.warning.channels(),
+                ring: ui::tokens::TRAY_BADGE_RING,
+            };
             let tray = hwnd.and_then(|hwnd| {
-                core::tray::install(hwnd, Box::new(move || wake_ctx.request_repaint()))
+                core::tray::install(hwnd, Box::new(move || wake_ctx.request_repaint()), badge)
             });
-            Ok(Box::new(PerchApp { app, ui, tray }))
+            Ok(Box::new(PerchApp {
+                app,
+                ui,
+                tray,
+                started_hidden: hidden,
+            }))
         }),
     )
 }

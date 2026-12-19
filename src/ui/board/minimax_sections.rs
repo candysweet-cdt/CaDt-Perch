@@ -475,8 +475,11 @@ fn paint_row(
             p.secondary.color32(),
         );
     } else {
-        let (text, ink) = match super::inline_usage_lines(Mode::Accounts, account, status) {
-            Some(lines) => (lines.join(" · "), p.text.color32()),
+        let (text, ink) = match super::inline_usage(Mode::Accounts, account, status) {
+            Some(usage) => (
+                view::usage_lines(usage, std::time::SystemTime::now()).join(" · "),
+                p.text.color32(),
+            ),
             None => {
                 let (amount, kind) = view::credits(status);
                 let ink = if kind == NoticeKind::Info {
@@ -556,7 +559,7 @@ fn paint_row(
     let marked = account.current && row_mode == Mode::Accounts;
     let desc = match busy {
         Some(op) => view::busy(op).to_string(),
-        None => account.detail.trim().to_string(),
+        None => view::detail(account),
     };
     let name_cy = cy - 10.0;
     let name_w = (name_right - col.name_left).max(20.0);
@@ -1304,6 +1307,7 @@ mod tests {
                             current: true,
                             last_started_at: None,
                             source: AccountSource::Desktop,
+                            auth_platform: None,
                         },
                         Account {
                             id: "cli-a".into(),
@@ -1312,6 +1316,7 @@ mod tests {
                             current: false,
                             last_started_at: None,
                             source: AccountSource::CliProfile,
+                            auth_platform: None,
                         },
                     ]),
                 },
@@ -1331,6 +1336,7 @@ mod tests {
                             account_id,
                             credits: Ok(CreditsState::Usage(Usage {
                                 lines: vec!["5小时剩 55%".into(), "积分剩 3999.58".into()],
+                                windows: Vec::new(),
                                 observed_at: now,
                                 valid_until: now + Duration::from_secs(3600),
                                 exhausted: false,

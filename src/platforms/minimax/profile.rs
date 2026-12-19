@@ -29,6 +29,7 @@ impl Saved {
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
             source: super::AccountSource::CliProfile,
+            auth_platform: None,
         }
     }
 }

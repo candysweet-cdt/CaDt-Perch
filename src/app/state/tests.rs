@@ -24,6 +24,7 @@ fn account(id: &str, label: &str, current: bool) -> Account {
         current,
         last_started_at: None,
         source: crate::core::model::AccountSource::Desktop,
+        auth_platform: None,
     }
 }
 
@@ -1007,4 +1008,42 @@ fn minimax_oauth_session_transitions_clear_and_refresh() {
         wb.oauth_finished(id, 3, Ok(account("y", "y", false)))
             .is_empty()
     );
+}
+
+#[test]
+fn privacy_change_reloads_details_without_new_status_queries() {
+    let mut wb = workbench();
+    let followups = load(&mut wb, vec![account("a1", "甲", true)]);
+    assert!(!followups.is_empty(), "常规刷新后应自动查询状态");
+
+    // 切到国际版并加载一次，模拟“其他平台已加载”。
+    let refresh = wb.select_platform(intl());
+    let request = refresh[0].request();
+    wb.apply(
+        intl(),
+        JobResult::Refreshed {
+            request,
+            installation: Ok(installation(false)),
+            accounts: Ok(vec![account("b1", "乙", true)]),
+        },
+    );
+
+    let commands = wb.refresh_details_after_privacy_change();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].platform(), intl());
+    // 当前平台只重读列表：结果到达后不再自动发起积分/签到查询。
+    let request = commands[0].request();
+    let followups = wb.apply(
+        intl(),
+        JobResult::Refreshed {
+            request,
+            installation: Ok(installation(false)),
+            accounts: Ok(vec![account("b1", "乙", true)]),
+        },
+    );
+    assert!(followups.is_empty(), "仅重算副标题时不应重新查询状态");
+    // 其他平台复位为未加载，下次进入时重新读取账号列表。
+    let state = wb.state(cn()).unwrap();
+    assert_eq!(state.list_request, 0);
+    assert!(!state.accounts_loading);
 }

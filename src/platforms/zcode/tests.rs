@@ -46,16 +46,45 @@ fn seal(plain: &str) -> String {
     )
 }
 
+fn credentials_for(provider: &str, uid: &str, token: &str, name: &str, email: &str) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("oauth:active_provider".into(), json!(seal(provider)));
+    object.insert("zcodejwttoken".into(), json!(seal(token)));
+    object.insert(
+        format!("oauth:{provider}:access_token"),
+        json!(seal(&format!("access-{token}"))),
+    );
+    object.insert(
+        format!("oauth:{provider}:user_info"),
+        json!(seal(
+            &json!({"user_id": uid, "name": name, "email": email}).to_string()
+        )),
+    );
+    object.insert("oauth:session_revision".into(), json!("1"));
+    if provider == "zai_cn" {
+        // 真实 Z.ai 中国站登录会附带 linked bigmodel 信息。
+        object.insert(
+            "oauth:linked_bigmodel".into(),
+            json!(seal(
+                r#"{"customerId":"linked-1","accessToken":"linked-token"}"#
+            )),
+        );
+    }
+    Value::Object(object)
+}
+
 fn credentials(uid: &str, token: &str, name: &str, email: &str) -> Value {
-    json!({
-        "oauth:active_provider": seal("zai_cn"),
-        "zcodejwttoken": seal(token),
-        "oauth:zai_cn:access_token": seal(&format!("access-{token}")),
-        "oauth:zai_cn:user_info": seal(&json!({
-            "user_id": uid, "name": name, "email": email
-        }).to_string()),
-        "oauth:session_revision": "1"
-    })
+    credentials_for("zai_cn", uid, token, name, email)
+}
+
+fn write_setting(client: &ZCode, value: &Value) {
+    let path = client.locations.setting();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn read_setting(client: &ZCode) -> Value {
+    serde_json::from_slice(&fs::read(client.locations.setting()).unwrap()).unwrap()
 }
 
 fn fixture(name: &str, new_gen: bool) -> (ZCode, TempDir, Arc<AtomicUsize>) {
@@ -240,7 +269,11 @@ fn imports_decrypts_identity_and_switches_credentials_and_device_mid() {
 
     let imported = client.import_current().expect("import a");
     assert_eq!(imported.label, "合成甲");
-    assert_eq!(imported.detail, "a***@example.com");
+    assert_eq!(imported.detail, "a@example.com");
+    assert_eq!(
+        imported.auth_platform,
+        Some(crate::core::model::AuthPlatform::ZaiCn)
+    );
     assert!(imported.current);
     assert!(imported.id.starts_with("z-"));
 
@@ -297,6 +330,125 @@ fn old_generation_switches_config_and_clears_plan_cache() {
         serde_json::from_slice(&fs::read(client.locations.config()).unwrap()).unwrap();
     assert_eq!(config, config_a);
     assert!(!client.locations.plan_cache().exists());
+}
+
+#[test]
+fn auth_platform_badge_maps_each_login_entry() {
+    use crate::core::model::AuthPlatform;
+    for (provider, expected) in [
+        ("zai_cn", AuthPlatform::ZaiCn),
+        ("zai", AuthPlatform::Zai),
+        ("bigmodel", AuthPlatform::BigModel),
+    ] {
+        let (mut client, _temp, _launches) = fixture(&format!("badge-{provider}"), true);
+        write_creds(
+            &client,
+            &credentials_for(provider, "uid-x", "token-x", "合成账号", "x@example.com"),
+        );
+        write_telemetry(&client, "mid-x");
+        let imported = client.import_current().expect("import");
+        assert_eq!(imported.auth_platform, Some(expected));
+        let accounts = client.accounts().expect("accounts");
+        assert_eq!(accounts[0].auth_platform, Some(expected));
+    }
+    assert_eq!(AuthPlatform::Zai.label(), "Z.ai");
+    assert_eq!(AuthPlatform::ZaiCn.label(), "Z.ai (CN)");
+    assert_eq!(AuthPlatform::BigModel.label(), "BigModel");
+    assert_eq!(AuthPlatform::Zai.family_domain(), "zai");
+    assert_eq!(AuthPlatform::ZaiCn.family_domain(), "bigmodel");
+    assert_eq!(AuthPlatform::BigModel.family_domain(), "bigmodel");
+    assert_eq!(AuthPlatform::from_provider("unknown"), None);
+}
+
+#[test]
+fn cross_platform_switch_aligns_provider_family_domain_and_preserves_settings() {
+    let (mut client, _temp, launches) = fixture("cross-platform", true);
+    let creds_a = credentials_for("zai_cn", "uid-a", "token-a", "中国站甲", "a@example.com");
+    let creds_b = credentials_for("zai", "uid-b", "token-b", "国际站乙", "b@example.com");
+    let creds_c = credentials_for(
+        "bigmodel",
+        "uid-c",
+        "token-c",
+        "BigModel丙",
+        "c@example.com",
+    );
+    write_setting(
+        &client,
+        &json!({
+            "providerFamilyDomain": "zai",
+            "providerFamilyConnectionSelections": {
+                "zai": {"kind": "individual-coding-plan"},
+                "bigmodel": {"kind": "individual-coding-plan"}
+            },
+            "unrelatedSetting": true
+        }),
+    );
+    write_creds(&client, &creds_a);
+    let a = client.import_current().expect("import a");
+    write_creds(&client, &creds_b);
+    let b = client.import_current().expect("import b");
+    write_creds(&client, &creds_c);
+    let c = client.import_current().expect("import c");
+    // 当前登录 C（BigModel）；将 setting 改回旧入口 zai，模拟跨入口切换前状态。
+    write_setting(
+        &client,
+        &json!({
+            "providerFamilyDomain": "zai",
+            "providerFamilyConnectionSelections": {
+                "zai": {"kind": "individual-coding-plan"},
+                "bigmodel": {"kind": "individual-coding-plan"}
+            },
+            "unrelatedSetting": true
+        }),
+    );
+
+    client.switch(&a.id).expect("switch to zai_cn");
+    let setting = read_setting(&client);
+    assert_eq!(setting["providerFamilyDomain"], json!("bigmodel"));
+    assert_eq!(setting["providerFamilyDomainMigrated"], json!(true));
+    assert!(setting["providerFamilyDomainUpdatedAt"].as_u64().is_some());
+    assert_eq!(setting["unrelatedSetting"], json!(true));
+    assert_eq!(
+        setting["providerFamilyConnectionSelections"]["zai"]["kind"],
+        json!("individual-coding-plan")
+    );
+    assert_eq!(read_creds(&client), creds_a);
+
+    client.switch(&b.id).expect("switch to zai");
+    let setting = read_setting(&client);
+    assert_eq!(setting["providerFamilyDomain"], json!("zai"));
+    assert_eq!(read_creds(&client), creds_b);
+
+    client.switch(&c.id).expect("switch to bigmodel");
+    let setting = read_setting(&client);
+    assert_eq!(setting["providerFamilyDomain"], json!("bigmodel"));
+    assert_eq!(read_creds(&client), creds_c);
+    assert_eq!(launches.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn invalid_setting_json_blocks_cross_platform_switch_without_touching_login_files() {
+    let (mut client, _temp, launches) = fixture("cross-bad-setting", true);
+    let creds_a = credentials_for("zai_cn", "uid-a", "token-a", "中国站甲", "a@example.com");
+    let creds_b = credentials_for("zai", "uid-b", "token-b", "国际站乙", "b@example.com");
+    write_creds(&client, &creds_a);
+    write_telemetry(&client, "mid-a");
+    let a = client.import_current().expect("import a");
+    write_creds(&client, &creds_b);
+    write_telemetry(&client, "mid-b");
+    client.import_current().expect("import b");
+    let setting_path = client.locations.setting();
+    fs::create_dir_all(setting_path.parent().unwrap()).unwrap();
+    fs::write(&setting_path, b"{broken").unwrap();
+
+    let error = client
+        .switch(&a.id)
+        .expect_err("malformed setting must block");
+    assert!(error.to_string().contains("界面设置文件"), "{error}");
+    assert_eq!(read_creds(&client), creds_b);
+    assert_eq!(read_telemetry(&client)["deviceMid"], json!("mid-b"));
+    assert_eq!(fs::read(&setting_path).unwrap(), b"{broken");
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
 }
 
 #[test]

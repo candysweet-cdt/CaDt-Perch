@@ -4,7 +4,7 @@
 use super::{PlatformError, paths};
 use crate::core::{
     crypto::{self, hex_lower},
-    model::{Account, AccountSource, mask_email},
+    model::{Account, AccountSource},
     secret,
 };
 use serde::{Deserialize, Serialize};
@@ -255,7 +255,7 @@ impl AccountStore {
         } else if meta.email.is_empty() {
             "Claude 登录".into()
         } else {
-            mask_email(&meta.email)
+            meta.email.trim().to_string()
         };
         Account {
             id: meta.id.clone(),
@@ -266,6 +266,7 @@ impl AccountStore {
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
             source: AccountSource::Desktop,
+            auth_platform: None,
         }
     }
 

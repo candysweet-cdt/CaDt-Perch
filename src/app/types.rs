@@ -19,14 +19,36 @@ pub struct OAuthView {
     pub error: Option<String>,
 }
 
+/// 反代「账号池」的一行；只有脱敏后的账号信息与额度读数，不含凭据。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoolRow {
+    pub id: String,
+    pub label: String,
+    pub plan_type: String,
+    /// 是否参与反代。
+    pub included: bool,
+    /// 最长窗口（通常是一周）的剩余百分比。
+    pub long: Option<f64>,
+    /// 次长窗口（通常是 5 小时）的剩余百分比。
+    pub short: Option<f64>,
+    /// 距冷却结束的秒数；不在冷却中为 None。
+    pub cooldown_secs: Option<u64>,
+}
+
 /// API 反代页面视图（不含上游账号凭据）。
 #[derive(Clone, Debug, Default)]
 pub struct ProxyView {
     pub running: bool,
     pub port: u16,
     pub api_key: String,
-    pub strategy: String,
-    pub strategy_label: &'static str,
+    /// 账号池状态；由后台线程读取后缓存，界面帧不做账号库 I/O。
+    pub pool: Vec<PoolRow>,
+    /// 账号池状态最近一次读取的时间。
+    pub pool_updated: Option<std::time::SystemTime>,
+    /// 账号选择策略的全部选项：（存储键，界面文案），顺序即分段控件的顺序。
+    pub strategies: [(&'static str, &'static str); 4],
+    /// 当前账号选择策略在 `strategies` 里的下标。
+    pub strategy: usize,
     pub stats: crate::proxy::StatsSnapshot,
     pub last_error: Option<String>,
 }
@@ -457,6 +479,8 @@ pub struct Notice {
 pub struct PlatformState {
     pub(crate) codex_desktop: crate::platforms::codex::desktop::Presence,
     pub(crate) codex_desktop_opening: bool,
+    /// Codex 桌面/CLI 进程是否运行的刷新快照；独立 CLI 未核验时界面仍可显示「关闭并切换」。
+    pub(crate) codex_running: bool,
     pub(crate) minimax: super::minimax::Status,
     pub install: InstallView,
     pub accounts: Vec<Account>,
@@ -472,6 +496,8 @@ pub struct PlatformState {
     pub oauth: Option<OAuthView>,
     pub reset_cards: ResetCardsView,
     pub(super) list_request: u64,
+    /// 本次列表刷新只为重算展示副标题（如切换脱敏设置），结果到达后不自动发起状态查询。
+    pub(super) relist_only: bool,
     pub(super) status_requests: BTreeMap<String, u64>,
     pub(super) op_requests: BTreeMap<String, u64>,
     pub(super) global_request: u64,

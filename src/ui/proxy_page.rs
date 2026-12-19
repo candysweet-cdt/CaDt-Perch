@@ -2,6 +2,7 @@
 //! 所有启停与设置变更都通过 UiEvent 交给应用层执行，不在渲染帧内做 I/O。
 
 use super::{
+    segmented,
     theme::Fonts,
     tokens::{self as t, Palette},
     widgets::{self, BtnKind},
@@ -43,6 +44,10 @@ pub(crate) fn show(
     p: &Palette,
     fonts: Fonts,
     view: &ProxyView,
+    bindings: &crate::app::bindings::Snapshot,
+    fresh_ask: bool,
+    tunnel: &crate::app::tunnel::View,
+    fresh_tunnel: bool,
     port_text: &mut String,
     port_synced: &mut bool,
     events: &mut Vec<UiEvent>,
@@ -147,7 +152,7 @@ pub(crate) fn show(
             });
             ui.add(
                 egui::Label::new(widgets::rich(
-                    "OpenAI 兼容客户端填写上面的 Base URL 与 API Key；Anthropic Messages 客户端请求地址为同一主机的 /v1/messages，并带 anthropic-version: 2023-06-01。图片接口与本地客户端一键绑定尚未包含在本次版本。",
+                    "OpenAI 兼容客户端填写上面的 Base URL 与 API Key；Anthropic Messages 客户端请求地址为同一主机的 /v1/messages，并带 anthropic-version: 2023-06-01。Codex CLI 的配置可在下方「客户端绑定」里一键指向本机反代；图片接口尚未包含。",
                     fonts.regular(t::CAPTION.size),
                     p.secondary.color32(),
                 ))
@@ -183,23 +188,45 @@ pub(crate) fn show(
             });
             ui.horizontal(|ui| {
                 ui.label(widgets::rich(
-                    format!("账号选择策略：{}", view.strategy_label),
-                    fonts.regular(t::BODY.size),
-                    p.text.color32(),
+                    "账号选择策略",
+                    fonts.regular(t::CAPTION.size),
+                    p.secondary.color32(),
                 ));
-                let next = widgets::button(ui, p, fonts, "切换策略", BtnKind::Secondary, true);
-                if widgets::activated(ui, &next) {
-                    events.push(UiEvent::ProxyNextStrategy);
+                // 读屏名称带上设置项，单听“平均”不知道是在选什么。
+                let options: Vec<_> = view
+                    .strategies
+                    .iter()
+                    .map(|(_, label)| (*label, format!("账号选择策略：{label}")))
+                    .collect();
+                let picked = segmented::show(
+                    ui,
+                    p,
+                    fonts,
+                    "strategy",
+                    &options,
+                    view.strategy,
+                    true,
+                )
+                .and_then(|index| view.strategies.get(index))
+                .map(|(key, _)| *key);
+                if let Some(key) = picked {
+                    events.push(UiEvent::ProxySetStrategy(key));
                 }
             });
             ui.add(
                 egui::Label::new(widgets::rich(
-                    "平均：按请求轮询账号；逐个：同一会话优先绑定同一账号（最多 512 条内存记录）；优先级：按账号列表顺序。设置修改后若服务正在运行会自动重启监听。",
+                    "平均：按请求轮询账号；逐个：同一会话优先绑定同一账号（最多 512 条内存记录）；优先级：按账号列表顺序；按余量：额度剩余多的排前面。任何策略都会先跳过被上游限流、正在冷却的账号。设置修改后若服务正在运行会自动重启监听。",
                     fonts.regular(t::CAPTION.size),
                     p.secondary.color32(),
                 ))
                 .wrap(),
             );
+
+            super::proxy_pool_section::section(ui, p, fonts, view, events);
+
+            super::proxy_bind_section::section(ui, p, fonts, bindings, fresh_ask, events);
+
+            super::proxy_tunnel_section::section(ui, p, fonts, tunnel, fresh_tunnel, events);
 
             section(ui, p, fonts, "运行统计");
             ui.label(widgets::rich(

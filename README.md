@@ -2,7 +2,7 @@
   <h1>CaDt-Perch</h1>
   <p><b>多平台 AI 账号的栖木 · 快捷账号切换 + 每日积分/签到领取</b></p>
   <p>单文件 · 零运行时依赖 · 全本地</p>
-  <p><a href="https://gitee.com/candysweet-cdt/CaDt-Perch"><img src="https://img.shields.io/badge/repo-Gitee-C71D23" alt="Gitee"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License"></a> <a href="https://gitee.com/candysweet-cdt/CaDt-Perch/releases"><img src="https://img.shields.io/badge/download-Gitee_Releases-C71D23" alt="Download"></a> <a href="#系统要求"><img src="https://img.shields.io/badge/platform-Windows-0078D6?logo=windows" alt="Platform"></a> <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024_edition-000000?logo=rust" alt="Rust"></a> <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-green" alt="Version"></a></p>
+  <p><a href="https://gitee.com/candysweet-cdt/CaDt-Perch"><img src="https://img.shields.io/badge/repo-Gitee-C71D23" alt="Gitee"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License"></a> <a href="https://gitee.com/candysweet-cdt/CaDt-Perch/releases"><img src="https://img.shields.io/badge/download-Gitee_Releases-C71D23" alt="Download"></a> <a href="#系统要求"><img src="https://img.shields.io/badge/platform-Windows-0078D6?logo=windows" alt="Platform"></a> <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024_edition-000000?logo=rust" alt="Rust"></a> <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-green" alt="Version"></a></p>
   <p>简体中文 · <a href="CHANGELOG.md">更新日志</a></p>
   <p><a href="#简介">简介</a> · <a href="#仓库地址">仓库地址</a> · <a href="#特性">特性</a> · <a href="#快速开始">快速开始</a> · <a href="#使用">使用</a> · <a href="#平台支持">平台支持</a> · <a href="#文档">文档</a> · <a href="#从源码构建">从源码构建</a> · <a href="#项目结构">项目结构</a> · <a href="#已知限制">已知限制</a> · <a href="#贡献">贡献</a> · <a href="#许可证">许可证</a> · <a href="#第三方组件">第三方组件</a></p>
 </div>
@@ -16,13 +16,13 @@
 CaDt-Perch（栖木）用一个本地绿色程序回答这些痛点：**账号在这里停一停，随手换一只，顺便把每日积分收了。** 它支持多平台账号切换与积分/签到领取，并按计划扩展御三家（Codex / Claude / Antigravity）的账号管理与分析、以及仅绑定本机的 API 反代——凭据只在本机加解密，反代默认只监听 `127.0.0.1` 且由用户显式启动。
 
 - **技术栈**：Rust（edition 2024）+ `egui` / `eframe`（winit 窗口、glow 渲染、AccessKit）自绘界面，`windows-sys` 负责系统 API。主界面不使用 WebView、Electron 或 Node 运行时；唯一例外是 ZCode 领取验证码的独立辅助小窗口（`wry` / 系统 WebView2 Runtime，缺失时降级为官方客户端手动领取）。
-- **体积**：单个 `cadt-perch.exe`，release 构建约 6.1 MB，主程序无需安装；ZCode 领取验证码的独立辅助窗口使用系统 WebView2 Runtime，缺失时降级为在官方客户端领取。图标由 `build.rs` 编译进 EXE。
+- **体积**：单个 `cadt-perch.exe`，release 构建约 6.8 MB，主程序无需安装；ZCode 领取验证码的独立辅助窗口使用系统 WebView2 Runtime，缺失时降级为在官方客户端领取。图标与版本信息（`FileDescription` 等，任务管理器显示名）由 `build.rs` 编译进 EXE。
 - **更新内容**：见 [CHANGELOG.md](CHANGELOG.md)。
 - **阶段一（账号管理）**：Codex 桌面账号（DPAPI 快照切换、5h/一周窗口额度、重置卡、手动预热、导入导出，保留 CLI 独立配置）、Claude（OAuth 凭据切换、API Key 账户、额度、导入导出）、Antigravity（Google 账号快照切换、OAuth/导入导出、额度）；均沿用现有 `egui` 界面与 `%USERPROFILE%\.cadt-perch` 状态目录。研究记录见 `docs/research/codex-tools-*.md`。
 - **阶段二（账号分析）**：左侧「Codex → 分析」页扫描本机 Codex / Claude / Antigravity 会话日志与反代用量记录，展示累计估算费用、累计 Token、会话数、星期×小时活跃分布、来源/项目/会话汇总，按文件指纹缓存到 `%USERPROFILE%\.cadt-perch\analysis\`。费用为按公开 API 价目的估算，不是账单。
 - **阶段三（本机 API 反代）**：左侧「Codex → API 反代」页可显式启动/停止只监听 `127.0.0.1` 的本地服务（默认 8787），对外提供 `/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`，上游使用账号库中的 Codex 桌面账号并支持平均 / 逐个（会话绑定）/ 优先级策略。实现记录与未验证项见 `docs/research/codex-proxy.md`。
 - **系统托盘**：点击关闭（或 Alt+F4 / 任务栏关闭）收进右下角通知区域，后台代理与分析任务继续运行；左键托盘图标恢复窗口，右键菜单可「显示主窗口 / 退出栖木」。
-- **阶段四（未完成）**：Codex CLI/App 一键绑定本机反代并可恢复、cloudflared 公网访问、CLI/TUI 子命令、任务栏额度组件、图片接口与 Claude Desktop 快照切换尚未实现。
+- **阶段四（进行中）**：已实现重置倒计时与「即将结束」提醒、额度历史曲线、反代账号池（限流冷却 / 按余量排序 / 单账号停用）、整库备份与换机恢复、开机自启并收进托盘、每日活动提醒、命令行子命令与简易 TUI、Codex 配置一键绑定本机反代（可解除）、用户自选 `cloudflared.exe` 的公网隧道。**尚未实现**：任务栏额度组件、图片接口与 Claude Desktop 快照切换。未验证项见 [docs/research/perch-resident-features.md](docs/research/perch-resident-features.md)。
 
 ## 仓库地址
 
@@ -52,6 +52,44 @@ CaDt-Perch（栖木）用一个本地绿色程序回答这些痛点：**账号�
 - **响应式布局**：宽窗显示左侧平台导航，窄窗收成一个平台选择按钮；紧凑密度只减留白，不缩小字与焦点环。
 - **键盘可达**：`Tab` / `Shift+Tab` 遍历操作区，方向键与 `Home` / `End` 浏览平台，`Enter` / 空格打开，`F5` 刷新；自绘控件保留可访问名称与状态。
 - **状态用文字表达**：成功、警告、失败都并列文案，不靠颜色区分；焦点环画在控件外，不被滚动容器裁切。
+
+### 常驻与提醒
+
+- **托盘摘要**：收进托盘后提示文字汇总「可领 N · 需重新登录 M ｜ 各平台窗口剩余」，有待办时图标带角标；后台额度刷新默认每小时一次。
+- **重置倒计时**：有重置时间的额度窗口直接显示「N 小时 N 分后重置」，ZCode 可领套餐显示「N 分钟后结束」。
+- **额度历史**：每次查到的读数自动记在本机（保留 90 天），账号「更多 → 额度历史…」查看最近 7 天的曲线与摘要，不产生额外请求。
+- **活动提醒（默认关闭）**：设置页开启后每天在设定时间刷新一次，有可领项或需重新登录的账号时弹托盘气泡；可领套餐 30 分钟内结束时另提醒一次。
+- **开机自启（默认关闭）**：设置页开启后登录 Windows 直接收进托盘，不弹主窗口、不写注册表。
+
+### 检查更新
+
+- 设置页「关于与更新」显示当前版本；点「检查更新」查询 Gitee Releases 的最新版本号，发现新版本时提示并可打开 Gitee Releases 发布页。
+- 只做版本号比对，不在程序内下载、替换或重启；接口失败、限流或暂无发行版时只显示提示，不影响账号切换与领取。
+
+### 命令行
+
+```text
+cadt-perch.exe list   [--platform <key>]        列出各平台账号（别名、当前使用标记）
+cadt-perch.exe status [--platform <key>]        查询额度与签到状态
+cadt-perch.exe claim  [--platform <key>] --all  领取今日可领积分（需 --all 确认）
+cadt-perch.exe switch <key> <别名或序号>        切换账号（序号来自 list）
+cadt-perch.exe tui                              简易交互界面：↑/↓ 选择，Enter 两次确认，Esc 退出
+cadt-perch.exe --tray                           启动后直接收进托盘
+```
+
+子命令在主程序运行时只提示并退出；ZCode 需要验证码的活动套餐请到主窗口领取。
+
+### 备份与迁移
+
+- 设置页「备份与迁移」把所有平台的账号（含登录凭据）与账号排列加密成一个 `.cadt-backup` 文件：口令 + PBKDF2 + AES-256-GCM。**口令只由你保管，忘记后无法解开**，栖木不保存口令。
+- 导出前需输入两遍口令并确认风险；恢复时先解密预览各平台账号数，再确认导入。恢复只新增或合并，不删除本机已有账号。
+- 换机：在新电脑上安装栖木，选择同一个文件并输入同一口令。部分平台的登录凭据与设备或系统账户绑定（如 WorkBuddy 5.13+、MiniMax 的刷新令牌），换机后可能需要在对应客户端重新登录。
+
+### 反代增强
+
+- **账号池**：被上游限流的账号按重置时间冷却，所有策略都会跳过；新增「按余量」排序，可单独停用某个账号；运行期间定时只读刷新额度。
+- **客户端绑定**：一键把全局 Codex 配置或某个独立 CLI 配置指向本机反代，再点一次即解除并逐字节还原。本地 Key 会以明文写进该配置的 `config.toml`（覆盖前留 `config.toml.1.bak`）。
+- **公网访问**：用你自己下载的 `cloudflared.exe`（栖木不代为下载）临时把反代暴露到公网；开启前核对数字签名，签发者不是 Cloudflare 则拒绝运行。地址每次开启都会变，请求仍需本地 Key，请只在需要时开启、用完即停。
 
 ### 截图
 
@@ -116,6 +154,8 @@ CaDt-Perch（栖木）用一个本地绿色程序回答这些痛点：**账号�
 | 内容 | 位置 |
 | --- | --- |
 | 栖木自己的状态与账号库 | `%USERPROFILE%\.cadt-perch` |
+| 额度历史（每次查询的读数，保留 90 天） | `%USERPROFILE%\.cadt-perch\history\<平台>.jsonl` |
+| 整库备份文件 | 由你在导出时选择保存位置；文件已加密，口令不会写入任何文件 |
 | 凭据保护 | Windows DPAPI，只有保存它的 Windows 账户能解开 |
 | 目标客户端的登录文件 | 由各平台适配器按「版本探测 + 兼容回退」解析，不写死单一版本路径 |
 
@@ -127,7 +167,7 @@ CaDt-Perch（栖木）用一个本地绿色程序回答这些痛点：**账号�
 | --- | --- | --- | --- | --- |
 | **WorkBuddy** | 国内版 / 国际版 | ✅ 完整 | ✅ 查询 + 领取 | 凭据位置按 5.13 前后版本回退；积分通过客户端运行时查询与领取 |
 | **MiniMax Code** | 国内版 / 国际版 | ✅ 桌面账号快照切换（含关闭并切换）+ CLI 独立配置 | ✅ 桌面账号额度与签到领取（国际版签到仅指引） | [桌面账号与 CLI 叠加](docs/research/minimax-cn.md)：桌面账号用 DPAPI 快照保存/切换，OAuth 设备码添加，查额度与每日签到；CLI 配置只打开官方终端 |
-| **ZCode** | 国内版 | ✅ 完整 | ✅ 查询 + 套餐领取（含批量/可选自动；验证码独立 WebView2 小窗，缺失时仅指引） | 凭据快照切换 + 每账号 `deviceMid` / `_arms_uid`；活动套餐来自 billing + marketing 双来源，领取前补报激活；后端仅访问 `zcode.z.ai` |
+| **ZCode** | 单一客户端 · 多登录入口 | ✅ 完整 | ✅ 查询 + 套餐领取（含批量/可选自动；验证码独立 WebView2 小窗，缺失时仅指引） | 不区分国内版/国际版；账号徽标区分 BigModel / Z.ai / Z.ai (CN)；凭据快照切换 + 每账号 `deviceMid` / `_arms_uid` + `setting.json` 登录入口对齐；活动套餐来自 billing + marketing 双来源，领取前补报激活；后端仅访问 `zcode.z.ai` |
 | **Qoder** | 国内版 / 国际版 | ✅ 完整 | ✅ 查询 + 领取 | Electron safeStorage 合并写回；额度与活动积分查询/领取（国内版已实测，国际版活动可能受设备限制） |
 | **Antigravity** | 国际版 | ❌ 仅指引 | ❌ 仅指引 | 只识别官方默认目录中的 CLI，不代查配额 |
 | **Codex** | 国际版 | 检测并打开官方 Microsoft Store 桌面版；CLI 独立配置 | 已核验独立 CLI 可手动查额度，无签到 | 两端分开，桌面入口不改现有登录，不读取桌面用量 |
@@ -187,6 +227,7 @@ cargo build --release --locked
 CaDt-Perch/
 ├── src/
 │   ├── main.rs            窗口宿主：消息循环、DPI、图标、主题刷新、消息分派
+│   ├── cli/               命令行子命令（list / status / claim / switch / tui）与控制台接管
 │   ├── core/              平台无关公共层
 │   │   ├── secret.rs        DPAPI 加解密、原子写、备份轮转、随机标识
 │   │   ├── model.rs         平台标识、账号与积分/签到状态模型、脱敏函数
@@ -200,7 +241,7 @@ CaDt-Perch/
 │   ├── platforms/         平台适配器（每个平台一个目录，互不共享登录文件读写）
 │   │   ├── workbuddy/       WorkBuddy 国内版 + 国际版
 │   │   ├── minimax/         MiniMax Code 国内版
-│   │   ├── zcode/           ZCode 国内版
+│   │   ├── zcode/           ZCode 桌面客户端（多登录入口）
 │   │   ├── qoder/           Qoder 国内版 + 国际版
 │   │   ├── antigravity/     Antigravity 国际版
 │   │   └── codex/           Codex 国际版
@@ -225,8 +266,9 @@ CaDt-Perch/
 - **仅 Windows**：桌面端面向 Windows 10/11，不做跨平台适配。
 - **写流程未在真实客户端验证**：切换、领取、添加、解绑目前只有合成夹具单测；首次在真实客户端使用前请先保存工作。
 - **真实屏幕行为未测**：键鼠点击、读屏（UIA / 讲述人）、输入法、跨屏 DPI 切换、最小窗 / 最大化 / 高对比下的手测尚未进行。
-- **平台覆盖不均**：WorkBuddy、Qoder（国内 / 国际）、ZCode（国内）已完成账号切换写流程；积分与签到领取已接入 WorkBuddy 与 Qoder，ZCode 支持活动套餐查询、单账号/批量领取与可选自动领取（验证码由独立 WebView2 小窗完成，真实领取写操作仍需本人在真实账号验收），其余平台为只读识别与手动指引。
+- **平台覆盖不均**：WorkBuddy、Qoder（国内 / 国际）、ZCode（单一客户端多登录入口）已完成账号切换写流程；积分与签到领取已接入 WorkBuddy 与 Qoder，ZCode 支持活动套餐查询、单账号/批量领取与可选自动领取（验证码由独立 WebView2 小窗完成，真实领取写操作仍需本人在真实账号验收），其余平台为只读识别与手动指引。
 - **协议会变**：所有接口均为逆向得到的非官方协议，客户端升级后可能失效；失效时降级为手动指引，不影响账号切换。
+- **阶段四新增功能未在真机验收**：托盘气泡在 Windows 11 专注助手下的表现、`--tray` 隐藏启动、TUI 在真实终端的输出、Codex 0.177 是否接受自定义提供方的 `http_headers`（以及是否默认压缩请求体）、`cloudflared.exe` 的签发者名称、跨机器恢复备份，均只有单元测试与合成夹具覆盖；详见 `docs/research/perch-resident-features.md`。
 - **不做的事**：不提供对外公开的匿名网关、批量注册，也不向非本人账号或非授权地址转发凭据；API 反代仅限本机 `127.0.0.1` 且由用户显式启动。
 
 ## 贡献

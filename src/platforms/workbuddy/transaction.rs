@@ -284,6 +284,7 @@ pub(super) fn run(
     operation: Operation<'_>,
     mut stopped: impl FnMut() -> Result<(), PlatformError>,
     save_current: impl FnOnce(&[u8]) -> Result<(), PlatformError>,
+    before_write: impl FnOnce(),
     launch: impl FnOnce() -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     stopped()?;
@@ -304,6 +305,8 @@ pub(super) fn run(
             )),
         };
     }
+    // 登录文件首次写入前执行（客户端已确认退出）：会话档案留存与备份放这里，失败不阻断切号。
+    before_write();
     if before.marker.is_none()
         && let Some(raw) = &before.auth
     {

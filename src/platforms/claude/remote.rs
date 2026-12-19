@@ -7,7 +7,7 @@ use super::{
 };
 use crate::core::{
     clock, http,
-    model::{CreditsState, Usage},
+    model::{CreditsState, Usage, UsageWindow},
 };
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
@@ -71,7 +71,7 @@ pub(crate) fn renew(
     Ok(merged)
 }
 
-fn query_usage_raw(credentials: &Value) -> Result<Vec<String>, FetchError> {
+fn query_usage_raw(credentials: &Value) -> Result<ParsedUsage, FetchError> {
     let access = credentials
         .get("accessToken")
         .and_then(Value::as_str)
@@ -93,14 +93,28 @@ fn query_usage_raw(credentials: &Value) -> Result<Vec<String>, FetchError> {
         200..=299 => {
             let value: Value =
                 serde_json::from_slice(&response.body).map_err(|_| FetchError::Format)?;
-            parse_usage_windows(&value)
+            parse_usage(&value, SystemTime::now())
         }
         401 | 403 => Err(FetchError::Unauthorized),
         status => Err(FetchError::Status(status)),
     }
 }
 
-fn window_line(label: &str, window: Option<&Value>, now: SystemTime) -> Option<(String, bool)> {
+/// 文本行与结构化窗口；`exhausted` 不再借首行标记传递。
+#[derive(Debug)]
+struct ParsedUsage {
+    lines: Vec<String>,
+    windows: Vec<UsageWindow>,
+    exhausted: bool,
+}
+
+fn window_line(
+    label: &str,
+    seconds: u64,
+    window: Option<&Value>,
+    now: SystemTime,
+    line: usize,
+) -> Option<(String, bool, UsageWindow)> {
     let item = window?;
     let utilization = item.get("utilization").and_then(Value::as_f64)?;
     let utilization = utilization.clamp(0.0, 100.0);
@@ -113,32 +127,46 @@ fn window_line(label: &str, window: Option<&Value>, now: SystemTime) -> Option<(
         .map(|time| format!(" · {time} 重置"))
         .unwrap_or_default();
     let exhausted = utilization >= 99.5 && reset.is_none_or(|at| at > now);
+    let window = UsageWindow {
+        label: label.to_owned(),
+        line,
+        remaining_percent: Some(100.0 - utilization),
+        seconds: Some(seconds),
+        resets_at: reset,
+        show_used: true,
+        ..Default::default()
+    };
     Some((
         format!("{label}：已用 {utilization:.0}%{reset_text}"),
         exhausted,
+        window,
     ))
 }
 
-fn parse_usage_windows(value: &Value) -> Result<Vec<String>, FetchError> {
-    let now = SystemTime::now();
+fn parse_usage(value: &Value, now: SystemTime) -> Result<ParsedUsage, FetchError> {
     let mut lines = Vec::new();
+    let mut windows = Vec::new();
     let mut exhausted = false;
-    if let Some((line, hit)) = window_line("5 小时窗口", value.get("five_hour"), now) {
-        lines.push(line);
-        exhausted |= hit;
-    }
-    if let Some((line, hit)) = window_line("一周窗口", value.get("seven_day"), now) {
-        lines.push(line);
-        exhausted |= hit;
+    for (label, key, seconds) in [
+        ("5 小时窗口", "five_hour", 18_000_u64),
+        ("一周窗口", "seven_day", 604_800),
+    ] {
+        if let Some((line, hit, window)) =
+            window_line(label, seconds, value.get(key), now, lines.len())
+        {
+            lines.push(line);
+            windows.push(window);
+            exhausted |= hit;
+        }
     }
     if lines.is_empty() {
         return Err(FetchError::Format);
     }
-    // 用一个前置标记让调用方拿到 exhausted；不进入可见文本。
-    if exhausted {
-        lines.insert(0, "\u{1}exhausted".into());
-    }
-    Ok(lines)
+    Ok(ParsedUsage {
+        lines,
+        windows,
+        exhausted,
+    })
 }
 
 pub(crate) fn fetch_usage(store: &AccountStore, id: &str) -> Result<CreditsState, PlatformError> {
@@ -165,24 +193,21 @@ pub(crate) fn fetch_usage(store: &AccountStore, id: &str) -> Result<CreditsState
         }
     }
     Ok(match result {
-        Ok(mut lines) => {
-            let exhausted = lines.first().is_some_and(|line| line.starts_with('\u{1}'));
-            if exhausted {
-                lines.remove(0);
-            }
+        Ok(mut parsed) => {
             if let Some(plan) = credentials
                 .get("subscriptionType")
                 .and_then(Value::as_str)
                 .filter(|plan| !plan.trim().is_empty())
             {
-                lines.push(format!("计划类型：{}", plan.trim()));
+                parsed.lines.push(format!("计划类型：{}", plan.trim()));
             }
             let now = SystemTime::now();
             CreditsState::Usage(Usage {
-                lines,
+                lines: parsed.lines,
+                windows: parsed.windows,
                 observed_at: now,
                 valid_until: now + Duration::from_secs(300),
-                exhausted,
+                exhausted: parsed.exhausted,
             })
         }
         Err(FetchError::Unauthorized) => CreditsState::NeedsLogin,
@@ -232,15 +257,24 @@ mod tests {
 
     #[test]
     fn parses_usage_windows_and_marks_exhaustion() {
+        // 重置时间取遥远的未来，断言不随运行日期变化。
         let value = json!({
-            "five_hour": {"utilization": 12.4, "resets_at": "2026-12-18T10:00:00Z"},
-            "seven_day": {"utilization": 100.0, "resets_at": "2026-12-20T00:00:00Z"}
+            "five_hour": {"utilization": 12.4, "resets_at": "2096-12-18T10:00:00Z"},
+            "seven_day": {"utilization": 100.0, "resets_at": "2096-12-20T00:00:00Z"}
         });
-        let lines = parse_usage_windows(&value).unwrap();
-        assert!(lines[0].starts_with('\u{1}'));
-        assert!(lines[1].contains("已用 12%"));
-        assert!(lines[2].contains("已用 100%"));
-        let result = parse_usage_windows(&json!({})).unwrap_err();
+        let now = SystemTime::now();
+        let parsed = parse_usage(&value, now).unwrap();
+        assert!(parsed.exhausted);
+        assert!(parsed.lines[0].contains("已用 12%"));
+        assert!(parsed.lines[1].contains("已用 100%"));
+        // 剩余量与重置时间以结构化形式保留，供倒计时与历史曲线使用。
+        let remaining = parsed.windows[0].remaining_percent.unwrap_or_default();
+        assert!((remaining - 87.6).abs() < 1e-9);
+        assert_eq!(parsed.windows[0].line, 0);
+        assert_eq!(parsed.windows[0].seconds, Some(18_000));
+        assert!(parsed.windows[0].resets_at.is_some_and(|at| at > now));
+        assert!(parsed.windows[0].show_used);
+        let result = parse_usage(&json!({}), now).unwrap_err();
         assert_eq!(result, FetchError::Format);
     }
 

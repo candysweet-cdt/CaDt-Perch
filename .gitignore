@@ -6,6 +6,9 @@
 # 便携构建产物与改名让路的临时副本（tools/rebuild-exe.cmd 生成）
 /cadt-perch.exe
 *.running-old*.exe
+# 会话计划与本机快捷方式，不随仓库公开
+/.zcode/
+/tools/*.lnk
 # 内部文档：接手进度与第三方协议逆向笔记，不随仓库公开
 /docs/HANDOVER.md
 /docs/research/

@@ -105,11 +105,11 @@ fn half_rects(cy: f32, left: f32, right: f32, top: f32, bottom: f32) -> (Rect, R
 
 /// 使用“额度窗口文本”（CreditsState::Usage）的桌面账号在行内单独展示额度行；
 /// 返回行数供列表分配更高的行高，避免把多窗口额度挤在右侧单列被省略号截断。
-pub(super) fn inline_usage_lines<'a>(
+pub(super) fn inline_usage<'a>(
     mode: Mode,
     account: &Account,
     status: Option<&'a crate::app::types::StatusView>,
-) -> Option<&'a [String]> {
+) -> Option<&'a crate::core::model::Usage> {
     let desktop = account.source == crate::core::model::AccountSource::Desktop;
     let row_mode = mode == Mode::Accounts || mode == Mode::Overlay;
     if !desktop || !row_mode {
@@ -117,10 +117,18 @@ pub(super) fn inline_usage_lines<'a>(
     }
     match status.map(|value| &value.credits) {
         Some(crate::core::model::CreditsState::Usage(usage)) if !usage.lines.is_empty() => {
-            Some(usage.lines.as_slice())
+            Some(usage)
         }
         _ => None,
     }
+}
+
+pub(super) fn inline_usage_lines<'a>(
+    mode: Mode,
+    account: &Account,
+    status: Option<&'a crate::app::types::StatusView>,
+) -> Option<&'a [String]> {
+    Some(inline_usage(mode, account, status)?.lines.as_slice())
 }
 
 pub(super) fn row_height(
@@ -128,11 +136,38 @@ pub(super) fn row_height(
     mode: Mode,
     account: &Account,
     status: Option<&crate::app::types::StatusView>,
+    width: f32,
 ) -> f32 {
-    match inline_usage_lines(mode, account, status) {
-        Some(lines) => base + lines.len() as f32 * 20.0,
-        None => base,
+    let Some(usage) = inline_usage(mode, account, status) else {
+        return base;
+    };
+    let display = view::usage_display(usage, std::time::SystemTime::now());
+    if !display.meters.is_empty() {
+        return usage_row::row_height(base, width, width < 480.0, &display);
     }
+    base + usage.lines.len() as f32 * 20.0
+}
+
+/// 额度行的副信息：有别名时才带脱敏邮箱（名称本身是邮箱时不重复），再接计划与更新时间。
+fn usage_meta(
+    account: &Account,
+    display: &view::UsageDisplay,
+    status: Option<&crate::app::types::StatusView>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let label = view::label(account);
+    let detail = view::detail(account);
+    if !detail.is_empty() && !(label.contains('@') && detail.contains('@')) {
+        parts.push(detail);
+    }
+    if let Some(plan) = display.plan.as_deref() {
+        parts.push(format!("{plan} 计划"));
+    }
+    let updated = view::timestamp(status);
+    if !updated.is_empty() {
+        parts.push(format!("更新于 {updated}"));
+    }
+    parts.join(" · ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,8 +189,15 @@ pub(super) fn paint_person_row(
     let col = columns(row.left(), row.width(), mode, checkin_enabled);
     let painter = ui.painter().clone();
     let surface = p.surface.color32();
+    let row_bg = if selected {
+        p.selected.color32()
+    } else if hovered {
+        p.hover.color32()
+    } else {
+        surface
+    };
     if selected {
-        painter.rect_filled(row, 0.0, p.selected.color32());
+        painter.rect_filled(row, 0.0, row_bg);
         painter.rect_filled(
             Rect::from_min_size(
                 pos2(row.left() + 4.0, row.top() + 12.0),
@@ -165,11 +207,7 @@ pub(super) fn paint_person_row(
             p.accent.color32(),
         );
     } else {
-        if hovered {
-            painter.rect_filled(row, 0.0, p.hover.color32());
-        } else {
-            painter.rect_filled(row, 0.0, surface);
-        }
+        painter.rect_filled(row, 0.0, row_bg);
         if separate {
             painter.line_segment(
                 [
@@ -183,17 +221,29 @@ pub(super) fn paint_person_row(
     let cy = row.center().y;
     let status = state.statuses.get(&account.id);
     let busy = state.busy.get(&account.id).copied();
+    let usage = inline_usage(mode, account, status);
+    let display = usage.map(|u| view::usage_display(u, std::time::SystemTime::now()));
+    let meters = display.as_ref().filter(|d| !d.meters.is_empty());
     let inline_lines = inline_usage_lines(mode, account, status);
-    let header_bottom = match inline_lines {
-        Some(lines) => row.bottom() - lines.len() as f32 * 20.0,
-        None => row.bottom(),
+    // 旧路径（没有结构化窗口的额度文本）仍按文本行叠在名称下方；进度条行由 usage_row 定高。
+    let header_bottom = match (meters, inline_lines) {
+        (None, Some(lines)) => row.bottom() - lines.len() as f32 * 20.0,
+        _ => row.bottom(),
     };
     let header_cy = (row.top() + header_bottom) / 2.0;
+    let identity = match meters {
+        Some(_) => usage_row::identity_rect(row, &col, row.width()),
+        None => Rect::from_min_max(
+            pos2(col.name_left, row.top()),
+            pos2(col.name_right, header_bottom),
+        ),
+    };
+    let grip_cy = identity.center().y;
     if grip {
         for dy in [-4.0, 0.0, 4.0] {
             for dx in [12.0, 17.0] {
                 painter.rect_filled(
-                    Rect::from_center_size(pos2(row.left() + dx, header_cy + dy), vec2(2.0, 2.0)),
+                    Rect::from_center_size(pos2(row.left() + dx, grip_cy + dy), vec2(2.0, 2.0)),
                     0.0,
                     p.secondary.color32(),
                 );
@@ -201,37 +251,51 @@ pub(super) fn paint_person_row(
         }
     }
     let (top_area, sub_area) = half_rects(
-        header_cy,
-        col.name_left,
-        col.name_right,
-        row.top(),
-        header_bottom,
+        identity.center().y,
+        identity.left(),
+        identity.right(),
+        identity.top(),
+        identity.bottom(),
     );
     let marked = account.current
         && (mode == Mode::Accounts
             || (mode == Mode::Overlay
                 && account.source == crate::core::model::AccountSource::Desktop));
-    let base = if let Some(op) = busy {
-        view::busy(op).to_string()
+    let special = if let Some(op) = busy {
+        Some(view::busy(op).to_string())
     } else if let Some(summary) = view::offer_summary(status) {
-        summary
-    } else if let Some(error) = status.and_then(|value| value.offers_error.as_deref()) {
-        error.to_string()
+        Some(summary)
     } else {
-        account.detail.trim().to_string()
+        status
+            .and_then(|value| value.offers_error.as_deref())
+            .map(str::to_owned)
     };
-    // 「当前使用」徽标紧贴名称右侧；名称区放不下时退回说明行的“当前使用 · 详情”。
-    let badge_w = if marked {
-        widgets::badge_width(ui, p, fonts, "当前使用")
-    } else {
-        0.0
+    let base = match (special.as_deref(), meters) {
+        (Some(special), _) => special.to_string(),
+        (None, Some(display)) => usage_meta(account, display, status),
+        (None, None) => view::detail(account),
     };
-    let badge_fits = marked && top_area.width() >= badge_w + 8.0 + 28.0;
-    let desc = if marked && !badge_fits {
+    // 「当前使用」与登录入口徽标紧贴名称右侧；空间不足时退回说明行。
+    let mut badges: Vec<&str> = Vec::new();
+    if marked {
+        badges.push("当前使用");
+    }
+    if let Some(platform) = view::auth_badge(account) {
+        badges.push(platform);
+    }
+    let badge_widths: Vec<f32> = badges
+        .iter()
+        .map(|text| widgets::badge_width(ui, p, fonts, text))
+        .collect();
+    let badges_width: f32 =
+        badge_widths.iter().sum::<f32>() + 8.0 * badge_widths.len().saturating_sub(1) as f32;
+    let badge_fits = !badges.is_empty() && top_area.width() >= badges_width + 8.0 + 28.0;
+    let desc = if !badges.is_empty() && !badge_fits {
+        let prefix = badges.join(" · ");
         if base.is_empty() {
-            "当前使用".to_string()
+            prefix
         } else {
-            format!("当前使用 · {base}")
+            format!("{prefix} · {base}")
         }
     } else {
         base
@@ -246,7 +310,7 @@ pub(super) fn paint_person_row(
         },
         p.text.color32(),
         if badge_fits {
-            (top_area.width() - badge_w - 8.0).max(24.0)
+            (top_area.width() - badges_width - 8.0).max(24.0)
         } else {
             top_area.width()
         },
@@ -261,14 +325,18 @@ pub(super) fn paint_person_row(
         p.text.color32(),
     );
     if badge_fits {
-        widgets::badge(
-            ui,
-            p,
-            fonts,
-            pos2(top_area.left() + name_w + 8.0, top_area.center().y - 10.0),
-            "当前使用",
-            selected,
-        );
+        let mut x = top_area.left() + name_w + 8.0;
+        for (text, width) in badges.iter().zip(&badge_widths) {
+            widgets::badge(
+                ui,
+                p,
+                fonts,
+                pos2(x, top_area.center().y - 10.0),
+                text,
+                selected,
+            );
+            x += *width + 8.0;
+        }
     }
     if !desc.is_empty() {
         let desc_galley = widgets::elided(
@@ -317,8 +385,30 @@ pub(super) fn paint_person_row(
             galley,
             p.secondary.color32(),
         );
+    } else if let Some(display) = meters {
+        if col.checkin {
+            let checkin = view::checkin(status);
+            let checkin_ink = if checkin == "可领取" {
+                p.accent.color32()
+            } else {
+                p.secondary.color32()
+            };
+            widgets::label_at(
+                ui,
+                pos2(col.check_right.unwrap_or(b_right), identity.center().y),
+                Align2::RIGHT_CENTER,
+                checkin,
+                if col.narrow {
+                    fonts.regular(t::CAPTION.size)
+                } else {
+                    fonts.regular(t::BODY.size)
+                },
+                checkin_ink,
+            );
+        }
+        usage_row::paint(ui, p, fonts, row, &col, display, row_bg);
     } else if let Some(lines) = inline_lines {
-        // 额度直接展开在账号名下方整行显示（每个窗口一行）；顶行右侧保留签到列或最近刷新时间。
+        // 没有结构化窗口的额度文本仍逐行展开在账号名下方；顶行右侧保留签到列或最近刷新时间。
         if col.checkin {
             let checkin = view::checkin(status);
             let checkin_ink = if checkin == "可领取" {
@@ -354,7 +444,11 @@ pub(super) fn paint_person_row(
         let start_x = col.name_left;
         let line_width = (row.right() - inset - start_x).max(40.0);
         let mut y = header_bottom;
-        for line in lines {
+        // 行里的重置时间按当前时刻换算成倒计时；界面每秒重绘，所以会自己走动。
+        let shown = inline_usage(mode, account, status)
+            .map(|usage| view::usage_lines(usage, std::time::SystemTime::now()))
+            .unwrap_or_else(|| lines.to_vec());
+        for line in &shown {
             let galley = widgets::elided(
                 ui,
                 line,
@@ -732,7 +826,7 @@ fn header(
             if let Some(next) = super::navigation::selector(ui, p, fonts, ids, id, interactive) {
                 events.push(UiEvent::SelectPlatform(next));
             }
-        } else {
+        } else if id.kind != crate::core::model::PlatformKind::ZCode {
             ui.label(widgets::rich(
                 id.edition_label(),
                 fonts.regular(t::CAPTION.size),
@@ -859,7 +953,9 @@ pub(crate) fn central(
                                     .id_salt("windows")
                                     .max_height(82.0)
                                     .show(ui, |ui| {
-                                        for line in &u.lines {
+                                        for line in
+                                            view::usage_lines(u, std::time::SystemTime::now())
+                                        {
                                             ui.label(line);
                                         }
                                     });
@@ -908,24 +1004,23 @@ pub(crate) fn central(
     let value_label = if a.mode == Mode::Profiles {
         "上次打开"
     } else if !checkin_enabled {
-        if col.narrow {
-            "额度"
-        } else {
-            "额度（剩余 / 重置）"
-        }
+        // 窄窗的额度表头由进度条自身说明，省出宽度给名称。
+        if col.narrow { "" } else { "剩余额度" }
     } else if col.narrow {
         "积分 / 签到"
     } else {
         "剩余积分"
     };
-    widgets::label_at(
-        ui,
-        pos2(header_left + col.value_right, header_rect.center().y),
-        Align2::RIGHT_CENTER,
-        value_label,
-        fonts.regular(t::CAPTION.size),
-        p.secondary.color32(),
-    );
+    if !value_label.is_empty() {
+        widgets::label_at(
+            ui,
+            pos2(header_left + col.value_right, header_rect.center().y),
+            Align2::RIGHT_CENTER,
+            value_label,
+            fonts.regular(t::CAPTION.size),
+            p.secondary.color32(),
+        );
+    }
     let checkin_label = if capability::activity_claim(id) {
         "礼包状态"
     } else {
@@ -961,7 +1056,8 @@ pub(crate) fn central(
             ui.spacing_mut().item_spacing.y = 0.0;
             let list_w = ui.available_width();
             for (i, account) in st.accounts.iter().enumerate() {
-                let this_row_h = row_height(row_h, a.mode, account, st.statuses.get(&account.id));
+                let this_row_h =
+                    row_height(row_h, a.mode, account, st.statuses.get(&account.id), list_w);
                 let (rect, _) = ui.allocate_exact_size(vec2(list_w, this_row_h), Sense::hover());
                 let row_id = ui.make_persistent_id(("row", id, &account.id));
                 let resp = ui.interact(rect, row_id, Sense::click());
@@ -1253,6 +1349,7 @@ pub(crate) fn central(
 }
 
 mod minimax_sections;
+mod usage_row;
 
 #[cfg(test)]
 mod account_row_tests;

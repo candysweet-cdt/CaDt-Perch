@@ -42,6 +42,15 @@ impl Drop for InstanceLock {
 /// 尝试成为唯一实例。已有实例时先请求它显示主窗口并返回 None，调用方直接退出。
 /// 互斥体创建失败时按主实例继续启动，不因单实例机制故障而打不开程序。
 pub(crate) fn acquire() -> Option<InstanceLock> {
+    acquire_impl(true)
+}
+
+/// 同 [`acquire`]，但已有实例时静默退出：开机自启遇到已经在运行的栖木，不把主窗口弹到前台。
+pub(crate) fn acquire_quiet() -> Option<InstanceLock> {
+    acquire_impl(false)
+}
+
+fn acquire_impl(wake: bool) -> Option<InstanceLock> {
     let Some(name) = wide_str(MUTEX_NAME) else {
         return Some(InstanceLock { handle: None });
     };
@@ -56,12 +65,32 @@ pub(crate) fn acquire() -> Option<InstanceLock> {
         unsafe {
             CloseHandle(handle);
         }
-        wake_existing();
+        if wake {
+            wake_existing();
+        }
         return None;
     }
     Some(InstanceLock {
         handle: Some(handle),
     })
+}
+
+/// 是否已有另一个实例在运行。命令行子命令据此提示：写操作与主程序之间只有各平台自己的文件锁。
+pub(crate) fn another_instance_running() -> bool {
+    let Some(name) = wide_str(MUTEX_NAME) else {
+        return false;
+    };
+    // SAFETY: 只创建或打开命名互斥体来判断存在性；句柄立即关闭，不改变已有实例的锁。
+    unsafe {
+        let handle = CreateMutexW(ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: 紧接 CreateMutexW 读取错误码。
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        CloseHandle(handle);
+        exists
+    }
 }
 
 /// 请求已有实例把主窗口带到前台；找不到任何窗口时返回 false（可能仍在启动）。

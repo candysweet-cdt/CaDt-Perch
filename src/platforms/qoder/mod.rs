@@ -445,6 +445,14 @@ impl Platform for Qoder {
     fn remove(&mut self, account_id: &str) -> Result<(), PlatformError> {
         self.store.unbind(account_id)
     }
+
+    fn export_accounts(&self) -> Result<String, PlatformError> {
+        self.store.export_accounts()
+    }
+
+    fn import_accounts(&mut self, payload: &str) -> Result<usize, PlatformError> {
+        self.store.import_accounts(payload)
+    }
 }
 
 fn previous_auth(auth_path: &std::path::Path) -> Option<Vec<u8>> {
@@ -530,7 +538,8 @@ mod live_probe {
                         println!(
                             "account: label_present={} detail_masked={} current={}",
                             !account.label.is_empty(),
-                            account.detail.contains('*') || account.detail.is_empty(),
+                            crate::core::model::detail_text(&account.detail, true).contains('*')
+                                || account.detail.is_empty(),
                             account.current
                         );
                     }

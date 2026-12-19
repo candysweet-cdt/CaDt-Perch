@@ -4,15 +4,25 @@
 #![allow(dead_code)]
 
 mod account_order;
+mod autostart;
+mod background;
+pub(crate) mod backup;
+pub(crate) mod bindings;
 pub(crate) mod browser;
 mod claims;
 mod codex_desktop;
+mod codex_warmup;
 mod file_dialog;
 pub(crate) mod fonts;
+pub(crate) mod history;
 pub(crate) mod minimax;
 #[cfg(test)]
 mod minimax_picker_tests;
 pub(crate) mod official;
+mod proxy_pool;
+pub(crate) mod settings_more;
+pub(crate) mod tunnel;
+pub(crate) mod update;
 pub(crate) use account_order::Place;
 pub mod state;
 pub mod types;
@@ -25,7 +35,7 @@ use crate::{
         jobs::{JobQueue, JobSender},
         model::{Edition, PlatformId, PlatformKind},
         platform::{Platform, PlatformError},
-        secret,
+        secret, settings,
     },
     platforms::{
         antigravity::Antigravity, claude::Claude, codex::Codex, minimax::MiniMax, qoder::Qoder,
@@ -81,6 +91,40 @@ enum AppEvent {
         Result<account_order::Order, account_order::OrderError>,
     ),
     Analysis(Result<Box<crate::analysis::Snapshot>, String>),
+    CodexAutoWarmup {
+        platform: PlatformId,
+        account_id: String,
+        result: Result<String, PlatformError>,
+    },
+    PreserveStatus(String),
+    /// 「额度历史」读取完成；结果只含时间与数值。
+    History {
+        platform: PlatformId,
+        account_id: String,
+        chart: crate::core::history::Chart,
+    },
+    /// 反代账号池状态读取完成；只有脱敏后的行。
+    ProxyPool(Vec<types::PoolRow>),
+    /// 开机自启的实际状态读取完成。
+    AutostartStatus(Result<crate::core::autostart::Status, String>),
+    /// 开机自启开关的写入结果。
+    AutostartSet(bool, Result<(), String>),
+    /// 整库备份的导出结果；Err 为整份文件没做成的原因。
+    BackupExported(Result<backup::Report, String>),
+    /// 备份文件已解密（或失败）；解密后的文档含明文凭据，只在后台线程与控制器之间传递。
+    BackupInspected(Result<backup::Inspected, String>),
+    /// 整库恢复完成，附逐平台结果。
+    BackupRestored(backup::Report),
+    /// 各份 Codex 配置的绑定状态读取完成。
+    BindingsRead(Vec<bindings::Row>),
+    /// 一次绑定 / 解除绑定的写入完成；随后会再读一次状态。
+    BindingDone {
+        label: String,
+        bind: bool,
+        result: Result<(), String>,
+    },
+    /// 手动检查更新的结果（版本号或可读失败原因）。
+    UpdateChecked(Result<crate::core::update::Outcome, String>),
 }
 
 /// 应用控制器：持有状态机、平台实例与后台任务队列；只在主线程调用。
@@ -101,16 +145,41 @@ pub struct App {
     claim_flow: claims::ClaimFlow,
     auto_next_probe: BTreeMap<PlatformId, std::time::Instant>,
     auto_last_attempt: BTreeMap<PlatformId, std::time::Instant>,
+    settings: settings::Settings,
+    settings_error: Option<String>,
+    codex_auto_warmup_next: BTreeMap<String, std::time::Instant>,
+    codex_auto_warmup_inflight: Option<String>,
+    codex_auto_warmup_status: Option<String>,
+    preserve_status: Option<String>,
+    history: Option<history::Session>,
+    background: background::State,
+    /// 反代账号池的缓存状态；读取在后台线程完成。
+    proxy_pool: Vec<types::PoolRow>,
+    proxy_pool_at: Option<std::time::Instant>,
+    proxy_pool_updated: Option<std::time::SystemTime>,
+    proxy_pool_loading: bool,
+    /// 开机自启的快捷方式正在后台读取或写入。
+    autostart_loading: bool,
+    /// 「备份与迁移」弹窗的会话；关闭弹窗即清空，解密出的文档随之释放。
+    backup: Option<backup::Session>,
+    /// Codex 配置与反代的绑定状态；反代页打开时才有。
+    bindings: bindings::Store,
+    /// 公网隧道的确认与提示；隧道本身由反代控制器持有。
+    tunnel: tunnel::Ui,
+    /// 手动检查更新的进行状态与最近一次结果。
+    update: update::State,
 }
 
 impl App {
     pub fn new() -> Result<Self, PlatformError> {
+        let settings = settings::load();
+        crate::core::model::set_masking(settings.mask_contacts);
         let mut workbench = Workbench::new(PLATFORMS);
         let mut platforms = BTreeMap::new();
         for id in PLATFORMS {
             let platform = new_platform(id)?;
-            if let Ok(settings) = platform.claim_settings() {
-                workbench.seed_claim_settings(id, settings);
+            if let Ok(claim) = platform.claim_settings() {
+                workbench.seed_claim_settings(id, claim);
             }
             platforms.insert(
                 id,
@@ -138,7 +207,218 @@ impl App {
             claim_flow: claims::ClaimFlow::default(),
             auto_next_probe: BTreeMap::new(),
             auto_last_attempt: BTreeMap::new(),
+            settings,
+            settings_error: None,
+            codex_auto_warmup_next: BTreeMap::new(),
+            codex_auto_warmup_inflight: None,
+            codex_auto_warmup_status: None,
+            preserve_status: None,
+            history: None,
+            background: background::State::default(),
+            proxy_pool: Vec::new(),
+            proxy_pool_at: None,
+            proxy_pool_updated: None,
+            proxy_pool_loading: false,
+            autostart_loading: false,
+            backup: None,
+            bindings: bindings::Store::default(),
+            tunnel: tunnel::Ui::default(),
+            update: update::State::default(),
         })
+    }
+
+    /// 界面「账号联系方式脱敏」设置是否开启。
+    pub(crate) fn mask_contacts(&self) -> bool {
+        self.settings.mask_contacts
+    }
+
+    /// 最近一次保存设置失败的原因；成功保存后清空。
+    pub(crate) fn settings_error(&self) -> Option<&str> {
+        self.settings_error.as_deref()
+    }
+
+    fn save_settings(&mut self) {
+        self.settings_error = settings::save(&self.settings)
+            .err()
+            .map(|_| "设置未能保存到本机，重启栖木后会恢复默认值。".to_string());
+    }
+
+    /// 切换联系方式脱敏：立即生效、写入设置文件，并让已缓存的账号列表按新设置重读副标题。
+    pub(crate) fn set_mask_contacts(&mut self, on: bool) {
+        if self.settings.mask_contacts == on {
+            return;
+        }
+        self.settings.mask_contacts = on;
+        crate::core::model::set_masking(on);
+        self.save_settings();
+        let commands = self.workbench.refresh_details_after_privacy_change();
+        self.dispatch(commands);
+    }
+
+    /// Codex 切桌面账号时是否保留本地会话（默认开启）。
+    pub(crate) fn codex_preserve_sessions(&self) -> bool {
+        self.settings.codex_preserve_sessions
+    }
+
+    /// Codex 自动预热是否开启（默认关闭）。
+    pub(crate) fn codex_auto_warmup(&self) -> bool {
+        self.settings.codex_auto_warmup
+    }
+
+    /// 最近一次自动预热的运行结果提示（只含时间、别名与简短结果）。
+    pub(crate) fn codex_auto_warmup_status(&self) -> Option<&str> {
+        self.codex_auto_warmup_status.as_deref()
+    }
+
+    pub(crate) fn set_codex_preserve_sessions(&mut self, on: bool) {
+        if self.settings.codex_preserve_sessions == on {
+            return;
+        }
+        self.settings.codex_preserve_sessions = on;
+        self.save_settings();
+    }
+
+    pub(crate) fn set_codex_auto_warmup(&mut self, on: bool) {
+        if self.settings.codex_auto_warmup == on {
+            return;
+        }
+        self.settings.codex_auto_warmup = on;
+        self.save_settings();
+        if !on {
+            // 关闭时清空轮次计时，下次开启会立即检查一轮。
+            self.codex_auto_warmup_next.clear();
+            self.codex_auto_warmup_status = None;
+        }
+    }
+
+    /// 自动预热是否只限定在每天指定时段内进行。
+    pub(crate) fn codex_auto_warmup_schedule(&self) -> bool {
+        self.settings.codex_auto_warmup_schedule
+    }
+
+    /// 限定自动预热的起止时间（"HH:MM"）。
+    pub(crate) fn codex_auto_warmup_window(&self) -> (&str, &str) {
+        (
+            self.settings.codex_auto_warmup_start.as_str(),
+            self.settings.codex_auto_warmup_end.as_str(),
+        )
+    }
+
+    pub(crate) fn set_codex_auto_warmup_schedule(&mut self, on: bool) {
+        if self.settings.codex_auto_warmup_schedule == on {
+            return;
+        }
+        self.settings.codex_auto_warmup_schedule = on;
+        self.save_settings();
+    }
+
+    /// 设置限定自动预热的开始或结束时间；格式不对时保留原值并给出提示。
+    pub(crate) fn set_codex_auto_warmup_time(&mut self, start: bool, text: &str) {
+        let Some((hour, minute)) = settings::parse_clock(text) else {
+            self.settings_error = Some("自动预热时段应写成 HH:MM，例如 06:00。".to_owned());
+            return;
+        };
+        let next = format!("{hour:02}:{minute:02}");
+        let slot = if start {
+            &mut self.settings.codex_auto_warmup_start
+        } else {
+            &mut self.settings.codex_auto_warmup_end
+        };
+        if *slot == next {
+            return;
+        }
+        *slot = next;
+        self.save_settings();
+    }
+
+    /// 自动预热账号列表（已保存的 Codex 桌面账号）：(id, 展示名, 是否参与)。
+    /// 从未配置过时全部视为参与；展示名遵循当前的脱敏开关。
+    pub(crate) fn codex_warmup_accounts(&self) -> Vec<(String, String, bool)> {
+        let selected = self.settings.codex_auto_warmup_accounts.as_deref();
+        let masked = crate::core::model::masking();
+        self.workbench
+            .state(codex_warmup::CODEX)
+            .map(|state| {
+                state
+                    .accounts
+                    .iter()
+                    .filter(|account| account.id.starts_with("cxa-"))
+                    .map(|account| {
+                        let raw = if account.label.trim().is_empty() {
+                            account.detail.trim()
+                        } else {
+                            account.label.trim()
+                        };
+                        let label = crate::core::model::detail_text(raw, masked);
+                        let checked = selected.is_none_or(|ids| ids.contains(&account.id));
+                        (account.id.clone(), label, checked)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 切换某个账号是否参与自动预热；首次操作时以「全部参与」为起点，只保存显式列表。
+    pub(crate) fn toggle_codex_auto_warmup_account(&mut self, account_id: &str) {
+        let Some(state) = self.workbench.state(codex_warmup::CODEX) else {
+            return;
+        };
+        let all: Vec<String> = state
+            .accounts
+            .iter()
+            .filter(|account| account.id.starts_with("cxa-"))
+            .map(|account| account.id.clone())
+            .collect();
+        if !all.iter().any(|id| id == account_id) {
+            return;
+        }
+        let mut selected = self
+            .settings
+            .codex_auto_warmup_accounts
+            .clone()
+            .unwrap_or_else(|| all.clone());
+        // 丢掉已不存在的账号 id，再切换目标账号是否参与。
+        selected.retain(|id| all.contains(id));
+        if let Some(pos) = selected.iter().position(|id| id == account_id) {
+            selected.remove(pos);
+        } else {
+            selected.push(account_id.to_owned());
+        }
+        selected.sort();
+        self.settings.codex_auto_warmup_accounts = Some(selected);
+        self.save_settings();
+    }
+
+    /// WorkBuddy 切号保留本地会话（实验，默认关闭）。
+    pub(crate) fn workbuddy_preserve_sessions(&self) -> bool {
+        self.settings.workbuddy_preserve_sessions
+    }
+
+    pub(crate) fn set_workbuddy_preserve_sessions(&mut self, on: bool) {
+        if self.settings.workbuddy_preserve_sessions == on {
+            return;
+        }
+        self.settings.workbuddy_preserve_sessions = on;
+        self.save_settings();
+    }
+
+    /// 最近一次 WorkBuddy 会话保留结果（设置页打开时后台重读）。
+    pub(crate) fn preserve_status(&self) -> Option<&str> {
+        self.preserve_status.as_deref()
+    }
+
+    pub(crate) fn request_preserve_status(&mut self) {
+        if self
+            .queue
+            .spawn(|sink| {
+                let text =
+                    crate::platforms::workbuddy::preserve_status_summary().unwrap_or_default();
+                sink.send(AppEvent::PreserveStatus(text));
+            })
+            .is_err()
+        {
+            self.preserve_status = None;
+        }
     }
 
     fn home_path() -> Option<std::path::PathBuf> {
@@ -160,19 +440,21 @@ impl App {
         self.proxy.last_error = None;
     }
 
-    pub(crate) fn proxy_next_strategy(&mut self) {
+    pub(crate) fn proxy_set_strategy(&mut self, strategy: &str) {
+        // 界面只从已知选项里发键；不认识的键直接忽略，不让监听带着无效策略重启。
+        if !crate::proxy::STRATEGIES
+            .iter()
+            .any(|(key, _)| *key == strategy)
+        {
+            return;
+        }
         let Some(home) = Self::home_path() else {
             return;
         };
-        let current = self.proxy.settings.strategy.clone();
-        let index = crate::proxy::STRATEGIES
-            .iter()
-            .position(|(key, _)| *key == current)
-            .unwrap_or(0);
-        let next = crate::proxy::STRATEGIES[(index + 1) % crate::proxy::STRATEGIES.len()].0;
-        match self.proxy.update_settings(&home, |settings| {
-            settings.strategy = next.to_owned();
-        }) {
+        match self
+            .proxy
+            .update_settings(&home, |settings| settings.strategy = strategy.to_owned())
+        {
             Ok(()) => self.proxy.last_error = None,
             Err(error) => self.proxy.last_error = Some(error.to_string()),
         }
@@ -221,8 +503,13 @@ impl App {
             running: self.proxy.running,
             port: self.proxy.bound_port.unwrap_or(self.proxy.settings.port),
             api_key: self.proxy.settings.api_key.clone(),
-            strategy: self.proxy.settings.strategy.clone(),
-            strategy_label: crate::proxy::strategy_label(&self.proxy.settings.strategy),
+            strategies: crate::proxy::STRATEGIES,
+            strategy: crate::proxy::STRATEGIES
+                .iter()
+                .position(|(key, _)| *key == self.proxy.settings.strategy)
+                .unwrap_or(0),
+            pool: self.proxy_pool.clone(),
+            pool_updated: self.proxy_pool_updated,
             last_error: self.proxy.last_error.clone().or(stats.last_error.clone()),
             stats,
         }
@@ -316,6 +603,8 @@ impl App {
         }
         let commands = self.workbench.refresh();
         self.dispatch(commands);
+        // 启动时核对一次开机自启的实际状态：快捷方式可能被手动删除，或 exe 被移动过。
+        self.request_autostart_status();
     }
 
     /// 界面销毁前调用：之后后台结果只入队，不再请求重绘；同时关闭本地反代监听与验证码窗口。
@@ -370,11 +659,39 @@ impl App {
                             .workbench
                             .apply_claim_settings_saved(platform, request, settings, result),
                         result => {
+                            // 成功的额度读数顺手记入历史；状态机本身仍不做 I/O。
+                            if let JobResult::Status {
+                                account_id,
+                                credits: Ok(state),
+                                ..
+                            } = &result
+                            {
+                                self.record_history(platform, account_id, state);
+                            }
                             let followups = self.workbench.apply(platform, result);
                             self.workbench.arrange(platform);
                             self.dispatch(followups);
                         }
                     }
+                }
+                AppEvent::History {
+                    platform,
+                    account_id,
+                    chart,
+                } => self.history_loaded(platform, &account_id, Ok(chart)),
+                AppEvent::ProxyPool(rows) => self.proxy_pool_loaded(rows),
+                AppEvent::AutostartStatus(result) => self.autostart_status_loaded(result),
+                AppEvent::AutostartSet(on, result) => self.autostart_set_done(on, result),
+                AppEvent::BackupExported(result) => self.backup_exported(result),
+                AppEvent::BackupInspected(result) => self.backup_inspected(result),
+                AppEvent::BackupRestored(report) => self.backup_restored(report),
+                AppEvent::BindingsRead(rows) => self.bindings_read(rows),
+                AppEvent::BindingDone {
+                    label,
+                    bind,
+                    result,
+                } => {
+                    self.binding_done(&label, bind, result);
                 }
                 AppEvent::OrderLoaded(id, result) => self.workbench.load_order(id, result),
                 AppEvent::OrderSaved(id, result) => self.workbench.finish_order(id, result),
@@ -388,9 +705,20 @@ impl App {
                         Err(error) => self.analysis_error = Some(error),
                     }
                 }
+                AppEvent::CodexAutoWarmup {
+                    platform,
+                    account_id,
+                    result,
+                } => self.codex_auto_warmup_finished(platform, account_id, result),
+                AppEvent::PreserveStatus(text) => {
+                    self.preserve_status = (!text.is_empty()).then_some(text);
+                }
+                AppEvent::UpdateChecked(result) => self.update_checked(result),
             }
         }
         self.tick_auto_claim();
+        self.tick_codex_auto_warmup();
+        self.tick_background();
         had_events
     }
 
@@ -846,6 +1174,7 @@ impl App {
                         platform_id,
                         *request,
                         crate::platforms::codex::desktop::detect(),
+                        crate::platforms::codex::running(),
                     )));
                 }
                 let result = match &job {
@@ -870,7 +1199,7 @@ impl App {
 
 /// 构造一个平台适配器。实例不保存查询相关状态：启动时用于共享实例，
 /// 每次状态查询也各自构造独立实例（见 `run_status`）。
-fn new_platform(id: PlatformId) -> Result<Box<dyn Platform + Send>, PlatformError> {
+pub(crate) fn new_platform(id: PlatformId) -> Result<Box<dyn Platform + Send>, PlatformError> {
     let platform: Box<dyn Platform + Send> = match id.kind {
         PlatformKind::WorkBuddy => Box::new(WorkBuddy::new(id.edition)?),
         PlatformKind::ZCode if id.edition == Edition::China => Box::new(ZCode::new(id.edition)?),
@@ -901,6 +1230,19 @@ fn run_shared(slot: &PlatformSlot, command: &Command) -> JobResult {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     run_command(&mut **guard, command)
+}
+
+/// 独占一个平台实例执行整库备份的导出与恢复：与写操作、列表刷新互斥。只在后台线程调用。
+fn exclusive<T>(slot: &PlatformSlot, job: impl FnOnce(&mut dyn Platform) -> T) -> T {
+    let _gate = slot
+        .gate
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = slot
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    job(&mut **guard)
 }
 
 /// 状态查询各自构造独立平台实例并行执行：只取读写闸门的读锁，与写操作互斥。

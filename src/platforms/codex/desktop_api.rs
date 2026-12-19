@@ -11,7 +11,7 @@ use crate::core::{
     clock,
     crypto::{self, base64url_encode},
     http::{self, form_encode},
-    model::{Account, CreditsState, ResetCredit, Usage},
+    model::{Account, CreditsState, ResetCredit, Usage, UsageWindow},
     platform::OAuthPrompt,
 };
 use serde_json::{Value, json};
@@ -262,11 +262,24 @@ fn plan_label(plan: &str) -> String {
     }
 }
 
-fn summary_lines(summary: &UsageSummary, now: SystemTime) -> Vec<String> {
+/// 文本行与结构化窗口一起产出：每个窗口行对应一个 [`UsageWindow`]（`line` 指向该行），
+/// 这样界面能在不重新查询的情况下换算重置倒计时。
+fn summary_parts(summary: &UsageSummary, now: SystemTime) -> (Vec<String>, Vec<UsageWindow>) {
     let now_secs = clock::unix_secs(now);
     let mut lines = Vec::new();
+    let mut windows = Vec::new();
     for window in &summary.windows {
         let label = window_label(window.window_seconds);
+        windows.push(UsageWindow {
+            label: label.clone(),
+            line: lines.len(),
+            remaining_percent: Some((100.0 - window.used_percent).clamp(0.0, 100.0)),
+            seconds: (window.window_seconds > 0).then_some(window.window_seconds),
+            // reset_at 为 0 表示上游没有给出重置时间。
+            resets_at: (window.reset_at > 0)
+                .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(window.reset_at)),
+            ..Default::default()
+        });
         if window.reset_at > 0 && window.reset_at <= now_secs {
             lines.push(format!("{label}：已重置，刷新后更新"));
             continue;
@@ -285,7 +298,7 @@ fn summary_lines(summary: &UsageSummary, now: SystemTime) -> Vec<String> {
     if !plan.is_empty() {
         lines.push(format!("计划类型：{plan}"));
     }
-    lines
+    (lines, windows)
 }
 
 fn credits_from_summary(summary: UsageSummary, now: SystemTime) -> CreditsState {
@@ -294,12 +307,13 @@ fn credits_from_summary(summary: UsageSummary, now: SystemTime) -> CreditsState 
         .windows
         .iter()
         .any(|w| w.used_percent >= 99.999 && (w.reset_at == 0 || w.reset_at > now_secs));
-    let lines = summary_lines(&summary, now);
+    let (lines, windows) = summary_parts(&summary, now);
     if lines.is_empty() {
         return CreditsState::Unavailable("额度响应没有可显示的窗口。".into());
     }
     CreditsState::Usage(Usage {
         lines,
+        windows,
         observed_at: now,
         valid_until: now + Duration::from_secs(300),
         exhausted,
@@ -537,29 +551,9 @@ pub(crate) fn warmup(store: &AccountStore, id: &str) -> Result<String, PlatformE
         return Ok("本周额度已用尽，未发送预热请求。".into());
     }
     let session = secret_session()?;
-    let body = json!({
-        "model": WARMUP_MODEL,
-        "input": "hello",
-        "stream": true,
-        "store": false,
-        "reasoning": {"effort": "none", "summary": "auto"},
-        "text": {"verbosity": "low"},
-        "service_tier": "default",
-    })
-    .to_string();
+    let body = warmup_body();
     let version = install::VERSION;
-    let headers = headers_for(
-        &auth,
-        &[
-            ("Accept", "text/event-stream".to_owned()),
-            ("Content-Type", "application/json".to_owned()),
-            ("User-Agent", format!("{USER_AGENT}/{version}")),
-            ("Originator", USER_AGENT.to_owned()),
-            ("Version", version.to_owned()),
-            ("session-id", session),
-            ("x-openai-internal-codex-responses-lite", "true".to_owned()),
-        ],
-    );
+    let headers = warmup_headers(&auth, version, session);
     let outcome = http::request(
         "POST",
         RESPONSES_URL,
@@ -584,6 +578,40 @@ pub(crate) fn warmup(store: &AccountStore, id: &str) -> Result<String, PlatformE
             "预热请求未确认完成，请稍后查看额度。".into(),
         ))
     }
+}
+
+/// 预热请求体：`input` 必须是 Responses 列表项（字符串会被上游以 400 拒绝），
+/// 且不能带 `x-openai-internal-codex-responses-lite` 头（该内部协议要求
+/// `reasoning.context=all_turns`、`parallel_tool_calls=false` 等专用约束）。
+fn warmup_body() -> String {
+    json!({
+        "model": WARMUP_MODEL,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+        }],
+        "stream": true,
+        "store": false,
+        "reasoning": {"effort": "none", "summary": "auto"},
+        "text": {"verbosity": "low"},
+        "service_tier": "default",
+    })
+    .to_string()
+}
+
+fn warmup_headers(auth: &Value, version: &str, session: String) -> Vec<(&'static str, String)> {
+    headers_for(
+        auth,
+        &[
+            ("Accept", "text/event-stream".to_owned()),
+            ("Content-Type", "application/json".to_owned()),
+            ("User-Agent", format!("{USER_AGENT}/{version}")),
+            ("Originator", USER_AGENT.to_owned()),
+            ("Version", version.to_owned()),
+            ("session-id", session),
+        ],
+    )
 }
 
 fn secret_session() -> Result<String, PlatformError> {
@@ -621,22 +649,74 @@ fn secret_hex(bytes: usize) -> Result<String, PlatformError> {
     crate::core::secret::random_hex(bytes).map_err(PlatformError::from)
 }
 
+/// 去掉复制粘贴时可能带入的空白、折行、首尾引号、零宽字符与整段百分号编码，
+/// 避免它们把查询串里的 `code=` 键拆断；返回可直接解析的文本。
+fn normalize_oauth_input(input: &str) -> String {
+    let compact: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}'))
+        .collect();
+    let trimmed = compact
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '`'))
+        .to_owned();
+    let head: String = trimmed
+        .chars()
+        .take(14)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let decoded = if head.starts_with("http%3a%2f%2f") || head.starts_with("https%3a%2f%2f") {
+        http::percent_decode(&trimmed)
+    } else {
+        trimmed
+    };
+    // 从网页或富文本复制的地址会把 & 转义成 &amp;。
+    decoded.replace("&amp;", "&")
+}
+
+/// 是否像地址而非裸授权码：带协议头，或带查询串（`?`）。裸授权码是 URL 安全字符，不含 `?`。
+fn looks_like_url(text: &str) -> bool {
+    let head: String = text
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("http://") || head.starts_with("https://") || text.contains('?')
+}
+
 fn extract_code_state(input: &str) -> (Option<String>, Option<String>) {
-    let trimmed = input.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let normalized = normalize_oauth_input(input);
+    if looks_like_url(&normalized) {
         return (
-            http::query_param(trimmed, "code"),
-            http::query_param(trimmed, "state"),
+            http::query_param(&normalized, "code").filter(|value| !value.is_empty()),
+            http::query_param(&normalized, "state").filter(|value| !value.is_empty()),
         );
     }
-    if let Some((code, state)) = trimmed.split_once('#') {
+    if let Some((code, state)) = normalized.split_once('#') {
         let code = code.trim();
+        let state = state.trim();
         return (
             (!code.is_empty()).then(|| code.to_owned()),
-            (!state.trim().is_empty()).then(|| state.trim().to_owned()),
+            (!state.is_empty()).then(|| state.to_owned()),
         );
     }
-    ((!trimmed.is_empty()).then(|| trimmed.to_owned()), None)
+    let present = !normalized.is_empty();
+    (present.then_some(normalized), None)
+}
+
+/// 输入里没有授权码时给出可执行的下一步提示；不回显输入或服务端原文。
+fn missing_code_message(input: &str) -> String {
+    let normalized = normalize_oauth_input(input);
+    if looks_like_url(&normalized) {
+        if http::query_param(&normalized, "error").is_some_and(|value| !value.is_empty()) {
+            return "授权没有完成（登录被取消或被拒绝），请重新开始添加账号。".into();
+        }
+        if normalized.contains("/oauth/authorize")
+            || http::query_param(&normalized, "response_type").is_some()
+        {
+            return "粘贴的是授权页链接，不是登录后的回调地址；请在浏览器登录完成后，复制地址栏里以 http://localhost:1455/auth/callback 开头的完整地址。".into();
+        }
+    }
+    "没有找到授权码。请粘贴登录完成后浏览器地址栏里的完整回调地址（包含 code=…）。".into()
 }
 
 pub(crate) fn oauth_complete(
@@ -645,6 +725,9 @@ pub(crate) fn oauth_complete(
     input: &str,
 ) -> Result<Account, PlatformError> {
     let (code, state) = extract_code_state(input);
+    let Some(code) = code else {
+        return Err(PlatformError::Message(missing_code_message(input)));
+    };
     if let Some(state) = state
         && state != pending.state
     {
@@ -652,7 +735,6 @@ pub(crate) fn oauth_complete(
             "授权状态不匹配，请重新开始添加账号。".into(),
         ));
     }
-    let code = code.ok_or_else(|| PlatformError::Message("没有找到授权码。".into()))?;
     let body = form_encode(&[
         ("grant_type", "authorization_code"),
         ("code", &code),
@@ -786,5 +868,67 @@ mod tests {
             "event: response.failed {\"status\":\"completed\"}"
         ));
         assert!(!warmup_completed(""));
+    }
+
+    #[test]
+    fn warmup_request_uses_input_list_without_responses_lite_header() {
+        let body: Value = serde_json::from_str(&warmup_body()).unwrap();
+        assert_eq!(body["model"], WARMUP_MODEL);
+        assert!(body["input"].is_array(), "预热 input 必须是列表项");
+        assert_eq!(body["input"][0]["type"], "message");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["stream"], true);
+        let auth = json!({"tokens": {"access_token": "tok", "account_id": "acct"}});
+        let headers = warmup_headers(&auth, "0.0.0-test", "sess".into());
+        let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"Authorization") && names.contains(&"ChatGPT-Account-Id"));
+        assert!(names.contains(&"session-id"));
+        assert!(
+            !names.contains(&"x-openai-internal-codex-responses-lite"),
+            "标准 Responses 预热请求不能带 Responses-Lite 内部头"
+        );
+    }
+
+    #[test]
+    fn accepts_pasted_callback_variants_and_explains_missing_code() {
+        // 用户实际回调地址（含 scope/state/iss 多个后续参数）。
+        let url = "http://localhost:1455/auth/callback?code=ac.1.AAEXNImAxo1Sl1nKMrWxOvsbe-DfYmxxHcSc2pcSLCeY2VtEASsiSVJyjsfih4RnpE5IvfiQuPDMjIiwxFSe5SKsBXemGnLCy1YbVnH700JWhA5O8qFttFZN6L8&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.invoke&state=447c844ea00f90f953919597b183a860&iss=https%3A%2F%2Fauth.openai.com";
+        let (code, state) = extract_code_state(url);
+        assert_eq!(code.as_deref().map(str::len), Some(128));
+        assert!(
+            code.as_deref()
+                .is_some_and(|c| c.starts_with("ac.1.AAEX") && c.ends_with("FZN6L8"))
+        );
+        assert_eq!(state.as_deref(), Some("447c844ea00f90f953919597b183a860"));
+
+        // 折行/换行插在 code= 之前、首尾引号、缺省协议头、整段百分号编码、&amp; 转义。
+        let wrapped = url.replace("?code=", "?\r\ncode=");
+        let (code, state) = extract_code_state(&format!(" \"{wrapped}\" "));
+        assert!(code.is_some() && state.is_some());
+        let (code, state) =
+            extract_code_state("localhost:1455/auth/callback?code=abc%2Fdef&state=xyz");
+        assert_eq!(code.as_deref(), Some("abc/def"));
+        assert_eq!(state.as_deref(), Some("xyz"));
+        let encoded =
+            "http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback%3Fcode%3Dabc%252Fdef%26state%3Dxyz";
+        let (code, state) = extract_code_state(encoded);
+        assert_eq!(code.as_deref(), Some("abc/def"));
+        assert_eq!(state.as_deref(), Some("xyz"));
+        let escaped = url.replace("&state=", "&amp;state=");
+        assert_eq!(
+            extract_code_state(&escaped).1.as_deref(),
+            Some("447c844ea00f90f953919597b183a860")
+        );
+        // 空输入仍是空码而不是裸码。
+        assert_eq!(extract_code_state("  \n "), (None, None));
+
+        // 授权页链接与拒绝回调给出不同的下一步提示，且不回显输入内容。
+        let authorize = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=x&state=447c844ea00f90f953919597b183a860";
+        let hint = missing_code_message(authorize);
+        assert!(hint.contains("授权页链接") && hint.contains("auth/callback"));
+        let denied = "http://localhost:1455/auth/callback?error=access_denied&state=s";
+        assert!(missing_code_message(denied).contains("取消或被拒绝"));
+        let bare = missing_code_message("http://localhost:1455/auth/callback?state=s");
+        assert!(bare.contains("没有找到授权码") && !bare.contains("state=s"));
     }
 }

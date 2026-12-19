@@ -16,6 +16,7 @@
 | 语言 | Rust edition 2024，仅 Windows（原生 Win32） |
 | UI | `egui` + `eframe`（glow 渲染、AccessKit），自绘控件沿用 `tokens.rs`；主界面不使用 WebView / Electron / Node 运行时。**唯一例外**：ZCode 领取验证码可使用 `wry`（WebView2）创建独立辅助小窗口，不得嵌入或替换主界面；缺失 WebView2 时必须降级为官方客户端手动领取 |
 | 系统 API | `windows-sys`（DPAPI、进程、WinHTTP、系统外观与打开官方说明）；窗口由 winit/eframe 托管 |
+| 命令行 | `src/cli` 自实现参数解析与子命令（list / status / claim / switch / tui），经 `AttachConsole` 接管父控制台；在单实例判断之前分发，主程序运行时只提示。不引入 clap 等参数解析 crate |
 | 数据 | `serde` + `serde_json`；本地状态放 `%USERPROFILE%\.cadt-perch` |
 | 禁止 | 再引入第二套 UI 框架、异步运行时、重型 HTTP crate，除非有明确收益并经确认 |
 

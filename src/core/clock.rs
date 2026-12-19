@@ -55,6 +55,12 @@ pub(crate) fn local_datetime(at: SystemTime) -> Option<String> {
     ))
 }
 
+/// 本地时间的当天分钟数（0–1439）；供时段判定使用。
+pub(crate) fn local_minute(at: SystemTime) -> Option<u32> {
+    let st = local(at)?;
+    Some(u32::from(st.wHour) * 60 + u32::from(st.wMinute))
+}
+
 /// 本地时间下的一周内序号（周一=0…周日=6）与小时（0–23）。
 pub(crate) fn local_weekday_hour(at: SystemTime) -> Option<(u8, u8)> {
     let st = local(at)?;

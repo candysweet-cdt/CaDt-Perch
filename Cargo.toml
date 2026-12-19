@@ -1,6 +1,6 @@
 [package]
 name = "cadt-perch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "CaDt-Perch（栖木）：多平台 AI 账号切换与每日积分领取（Windows 原生桌面端）"
 authors = ["CandySweet"]
@@ -10,7 +10,10 @@ name = "cadt-perch"
 path = "src/main.rs"
 
 [dependencies]
+# 不开 eframe 的 clipboard 特性：它会经 egui-winit 拉入 arboard（连带 image 解码器）。
+# 栖木只需要纯文本剪贴板，由 core::clipboard 直接用 clipboard-win 读写。
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+clipboard-win = "5.5"
 egui = "0.38.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
@@ -34,6 +37,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Time",
     "Win32_System_SystemServices",
     "Win32_System_Com",
+    # 命令行子命令接管父控制台（AttachConsole / 原始按键读取）。
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",

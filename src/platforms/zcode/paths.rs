@@ -146,6 +146,11 @@ impl Locations {
         self.data_dir().join("coding-plan-cache.json")
     }
 
+    /// 桌面客户端全局界面设置（始终位于默认 `~/.zcode/v2/setting.json`，即使数据目录被重定向）。
+    pub fn setting(&self) -> PathBuf {
+        self.home.join(".zcode").join("v2").join("setting.json")
+    }
+
     pub(super) fn runtime_provider_dir(&self) -> PathBuf {
         self.data_dir().join("runtime").join("provider")
     }

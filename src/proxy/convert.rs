@@ -1,7 +1,7 @@
 //! 协议转换：下游 OpenAI Chat / Responses / Anthropic Messages 请求 → Codex responses 请求；
 //! 上游 SSE 事件 → 下游流式/非流式响应。全部为纯函数/内存状态，便于单测。
 
-use super::catalog;
+use super::{catalog, discovery};
 use crate::core::secret;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,14 +75,229 @@ fn content_text(value: &Value) -> Option<String> {
     }
 }
 
-fn finish_payload(mut payload: Value, model: &str, effort: &str, tier: &str) -> Value {
+fn finish_payload(
+    mut payload: Value,
+    model: &str,
+    effort: &str,
+    tier: &str,
+) -> Result<Value, ApiError> {
     payload["model"] = json!(model);
     payload["stream"] = json!(true);
     payload["store"] = json!(false);
     payload["reasoning"] = json!({"effort": effort, "summary": "auto"});
-    payload["service_tier"] = json!(tier);
     payload["include"] = json!(["reasoning.encrypted_content"]);
-    payload
+    // 上游不接受显式的 default 速度档；非默认档照常转发。
+    if tier == "default" {
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("service_tier");
+        }
+    } else {
+        payload["service_tier"] = json!(tier);
+    }
+    if discovery::is_lite_model(model) {
+        normalize_lite(&mut payload)?;
+    }
+    Ok(payload)
+}
+
+/// Responses Lite：把 tools / instructions 收进 input 前缀，并标记 reasoning.context=all_turns。
+/// 新版 Codex 模型（除 gpt-5.5 一类经典模型）在携带 Lite 头时只接受这种请求体。
+fn normalize_lite(payload: &mut Value) -> Result<(), ApiError> {
+    let Some(object) = payload.as_object_mut() else {
+        return Err(ApiError::bad("请求体必须是 JSON 对象。"));
+    };
+    if object.contains_key("tools") && !object.get("tools").is_some_and(Value::is_array) {
+        return Err(ApiError::bad("Responses Lite 的 tools 必须是数组。"));
+    }
+    if object.contains_key("instructions")
+        && !object.get("instructions").is_some_and(Value::is_string)
+    {
+        return Err(ApiError::bad(
+            "Responses Lite 的 instructions 必须是字符串。",
+        ));
+    }
+    let extra_tools = object
+        .remove("tools")
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let instructions = object
+        .remove("instructions")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|text| !text.is_empty());
+    let mut input = lite_input_items(object.remove("input"))?;
+    for item in &mut input {
+        prepare_lite_images(item);
+    }
+    for item in &mut input {
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+            if !item.get("tools").is_some_and(Value::is_array) {
+                return Err(ApiError::bad(
+                    "Responses Lite 的 additional_tools.tools 必须是数组。",
+                ));
+            }
+            if let Some(item) = item.as_object_mut() {
+                item.insert("role".into(), json!("developer"));
+            }
+        }
+    }
+    let first_is_additional = input
+        .first()
+        .and_then(Value::as_object)
+        .and_then(|item| item.get("type"))
+        .and_then(Value::as_str)
+        == Some("additional_tools");
+    if first_is_additional {
+        let tools_are_array = input
+            .first()
+            .and_then(Value::as_object)
+            .and_then(|item| item.get("tools"))
+            .is_some_and(Value::is_array);
+        if !tools_are_array {
+            return Err(ApiError::bad(
+                "Responses Lite 的 additional_tools.tools 必须是数组。",
+            ));
+        }
+        if let Some(item) = input.first_mut().and_then(Value::as_object_mut) {
+            item.insert("role".into(), json!("developer"));
+            if !extra_tools.is_empty()
+                && let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut)
+            {
+                tools.extend(extra_tools);
+            }
+        }
+    } else {
+        input.insert(
+            0,
+            json!({"type": "additional_tools", "role": "developer", "tools": extra_tools}),
+        );
+    }
+    if let Some(instructions) = instructions {
+        input.insert(
+            1,
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": instructions}],
+            }),
+        );
+    }
+    if let Some(hosted) = lite_hosted_tool(&input) {
+        return Err(ApiError::bad(format!(
+            "Responses Lite 不支持 hosted tool 类型 {hosted}；请改用客户端扩展工具。"
+        )));
+    }
+    object.insert("input".into(), Value::Array(input));
+    object.insert("parallel_tool_calls".into(), json!(false));
+    if !object.contains_key("tool_choice") {
+        object.insert("tool_choice".into(), json!("auto"));
+    }
+    let reasoning = object
+        .entry("reasoning".to_owned())
+        .or_insert_with(|| json!({}));
+    if !reasoning.is_object() {
+        *reasoning = json!({});
+    }
+    if let Some(reasoning) = reasoning.as_object_mut() {
+        reasoning.insert("context".into(), json!("all_turns"));
+    }
+    Ok(())
+}
+
+fn lite_input_items(input: Option<Value>) -> Result<Vec<Value>, ApiError> {
+    match input {
+        Some(Value::Array(items)) => Ok(items),
+        Some(Value::String(text)) => Ok(vec![json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        })]),
+        Some(Value::Null) | None => Ok(Vec::new()),
+        Some(_) => Err(ApiError::bad(
+            "Responses Lite 的 input 必须是字符串或数组。",
+        )),
+    }
+}
+
+fn lite_hosted_tool(input: &[Value]) -> Option<&str> {
+    input
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+        .filter_map(|item| item.get("tools").and_then(Value::as_array))
+        .flatten()
+        .find_map(|tool| {
+            let kind = tool.get("type").and_then(Value::as_str)?;
+            matches!(
+                kind,
+                "web_search" | "web_search_preview" | "image_generation"
+            )
+            .then_some(kind)
+        })
+}
+
+fn is_remote_url(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+fn is_data_url(url: &str) -> bool {
+    url.get(.."data:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+/// Lite 对图片输入有限制：远程 URL 不能直接传，data URL 不能带 detail=low，整个 input_image 也不收 detail。
+fn prepare_lite_images(value: &mut Value) {
+    let remote_image = value.as_object().is_some_and(|object| {
+        object.get("type").and_then(Value::as_str) == Some("input_image")
+            && object
+                .get("image_url")
+                .and_then(Value::as_str)
+                .is_some_and(is_remote_url)
+    });
+    if remote_image {
+        *value = json!({
+            "type": "input_text",
+            "text": "image content omitted because remote image URLs are not supported",
+        });
+        return;
+    }
+    let low_detail_data = value.as_object().is_some_and(|object| {
+        object.get("type").and_then(Value::as_str) == Some("input_image")
+            && object
+                .get("image_url")
+                .and_then(Value::as_str)
+                .is_some_and(is_data_url)
+            && object
+                .get("detail")
+                .and_then(Value::as_str)
+                .is_some_and(|detail| detail.eq_ignore_ascii_case("low"))
+    });
+    if low_detail_data {
+        *value = json!({
+            "type": "input_text",
+            "text": "image content omitted because detail 'low' is not supported; use 'high', 'original', or 'auto'",
+        });
+        return;
+    }
+    match value {
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                return;
+            }
+            if object.get("type").and_then(Value::as_str) == Some("input_image") {
+                object.remove("detail");
+            }
+            for child in object.values_mut() {
+                prepare_lite_images(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                prepare_lite_images(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn chat_to_responses(body: &Value) -> Result<Value, ApiError> {
@@ -95,10 +310,14 @@ pub(crate) fn chat_to_responses(body: &Value) -> Result<Value, ApiError> {
         .ok_or_else(|| ApiError::bad("messages 不能为空。"))?;
     let mut input = Vec::new();
     for message in messages {
-        let role = message
+        let raw_role = message
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("user");
+        let role = match raw_role {
+            "system" | "developer" => "developer",
+            other => other,
+        };
         if role == "tool" {
             let call_id = message
                 .get("tool_call_id")
@@ -132,7 +351,7 @@ pub(crate) fn chat_to_responses(body: &Value) -> Result<Value, ApiError> {
         if let Some(item) = message_item(role, texts) {
             input.push(item);
         }
-        if role == "assistant"
+        if raw_role == "assistant"
             && let Some(calls) = message.get("tool_calls").and_then(Value::as_array)
         {
             for call in calls {
@@ -193,7 +412,7 @@ pub(crate) fn chat_to_responses(body: &Value) -> Result<Value, ApiError> {
             payload[key] = value.clone();
         }
     }
-    Ok(finish_payload(payload, &model, &effort, &tier))
+    finish_payload(payload, &model, &effort, &tier)
 }
 
 pub(crate) fn anthropic_to_responses(body: &Value) -> Result<Value, ApiError> {
@@ -210,7 +429,7 @@ pub(crate) fn anthropic_to_responses(body: &Value) -> Result<Value, ApiError> {
     if let Some(system) = body.get("system") {
         let text = content_text(system).unwrap_or_default();
         if !text.is_empty()
-            && let Some(item) = message_item("system", vec![text])
+            && let Some(item) = message_item("developer", vec![text])
         {
             input.push(item);
         }
@@ -307,7 +526,7 @@ pub(crate) fn anthropic_to_responses(body: &Value) -> Result<Value, ApiError> {
             payload[key] = value.clone();
         }
     }
-    Ok(finish_payload(payload, &model, &effort, &tier))
+    finish_payload(payload, &model, &effort, &tier)
 }
 
 pub(crate) fn responses_body(body: &Value) -> Result<Value, ApiError> {
@@ -321,8 +540,12 @@ pub(crate) fn responses_body(body: &Value) -> Result<Value, ApiError> {
         object.remove("reasoning_effort");
         object.remove("max_tokens");
         object.remove("max_completion_tokens");
+        // Codex 上游拒收这些字段（max_output_tokens 等）；在 Lite 改写之前先移除。
+        object.remove("max_output_tokens");
+        object.remove("metadata");
+        object.remove("prompt_cache_retention");
     }
-    if payload.get("reasoning").is_none() {
+    if !payload.get("reasoning").is_some_and(Value::is_object) {
         payload["reasoning"] = json!({"effort": effort, "summary": "auto"});
     } else {
         payload["reasoning"]["effort"] = json!(effort);
@@ -333,7 +556,7 @@ pub(crate) fn responses_body(body: &Value) -> Result<Value, ApiError> {
     if payload.get("input").is_none() && payload.get("instructions").is_none() {
         return Err(ApiError::bad("input 不能为空。"));
     }
-    Ok(finish_payload(payload, &model, &effort, &tier))
+    finish_payload(payload, &model, &effort, &tier)
 }
 
 pub(crate) fn wants_stream(body: &Value) -> bool {
@@ -732,10 +955,16 @@ mod tests {
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["store"], false);
         assert_eq!(payload["reasoning"]["effort"], "max");
+        assert_eq!(payload["reasoning"]["context"], "all_turns");
         assert_eq!(payload["service_tier"], "priority");
+        assert_eq!(payload["parallel_tool_calls"], false);
         assert!(payload.get("max_output_tokens").is_none());
-        assert_eq!(payload["input"].as_array().unwrap().len(), 5);
-        assert_eq!(payload["tools"][0]["name"], "f");
+        assert!(payload.get("tools").is_none());
+        let input = payload["input"].as_array().unwrap();
+        assert_eq!(input.len(), 6);
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[0]["tools"][0]["name"], "f");
+        assert_eq!(input[1]["role"], "developer");
         assert_eq!(payload["tool_choice"]["name"], "f");
         assert!(chat_to_responses(&json!({"messages": []})).is_err());
         assert!(chat_to_responses(&json!({"reasoning_effort": "turbo", "messages": [{"role": "user", "content": "x"}]})).is_err());
@@ -760,9 +989,14 @@ mod tests {
         let payload = anthropic_to_responses(&body).unwrap();
         assert_eq!(payload["model"], "gpt-5.6-sol");
         assert_eq!(payload["reasoning"]["effort"], "high");
+        assert_eq!(payload["reasoning"]["context"], "all_turns");
+        assert_eq!(payload["parallel_tool_calls"], false);
         assert!(payload.get("max_tokens").is_none());
+        assert!(payload.get("tools").is_none());
         let input = payload["input"].as_array().unwrap();
-        assert_eq!(input[0]["role"], "system");
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[0]["tools"][0]["name"], "lookup");
+        assert_eq!(input[1]["role"], "developer");
         assert!(
             input
                 .iter()
@@ -773,7 +1007,6 @@ mod tests {
                 .iter()
                 .any(|item| item["type"] == "function_call_output" && item["output"] == "answer")
         );
-        assert_eq!(payload["tools"][0]["name"], "lookup");
         assert_eq!(payload["tool_choice"]["name"], "lookup");
         assert!(anthropic_to_responses(&json!({"messages": []})).is_err());
     }
@@ -820,11 +1053,101 @@ mod tests {
 
     #[test]
     fn responses_body_normalizes_model_and_keeps_input() {
-        let payload = responses_body(&json!({"model": "gpt-6.1", "input": "hi", "max_tokens": 5, "service_tier": "standard"})).unwrap();
+        let payload = responses_body(&json!({
+            "model": "gpt-6.1",
+            "input": "hi",
+            "max_tokens": 5,
+            "max_output_tokens": 100,
+            "service_tier": "standard"
+        }))
+        .unwrap();
         assert_eq!(payload["model"], "gpt-6.1-sol");
-        assert_eq!(payload["service_tier"], "default");
         assert!(payload.get("max_tokens").is_none());
-        assert_eq!(payload["input"], "hi");
+        assert!(payload.get("max_output_tokens").is_none());
+        assert!(payload.get("service_tier").is_none());
+        let input = payload["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["text"], "hi");
+        assert_eq!(payload["parallel_tool_calls"], false);
+        assert_eq!(payload["tool_choice"], "auto");
+        assert_eq!(payload["reasoning"]["context"], "all_turns");
         assert!(responses_body(&json!({"model": "gpt-5.6-sol"})).is_err());
+    }
+
+    #[test]
+    fn lite_request_merges_tools_and_instructions_into_input_prefix() {
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "be brief",
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [{"type": "function", "name": "a"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ],
+            "tools": [{"type": "function", "name": "b"}],
+            "reasoning": {"effort": "high"}
+        });
+        let payload = responses_body(&body).unwrap();
+        assert_eq!(payload["model"], "gpt-6.3-astra");
+        assert_eq!(payload["parallel_tool_calls"], false);
+        assert_eq!(payload["tool_choice"], "auto");
+        assert_eq!(payload["reasoning"]["effort"], "high");
+        assert_eq!(payload["reasoning"]["context"], "all_turns");
+        assert!(payload.get("tools").is_none());
+        assert!(payload.get("instructions").is_none());
+        let input = payload["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[0]["role"], "developer");
+        let tools = input[0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "a");
+        assert_eq!(tools[1]["name"], "b");
+        assert_eq!(input[1]["role"], "developer");
+        assert_eq!(input[1]["content"][0]["text"], "be brief");
+        assert_eq!(input[2]["role"], "user");
+    }
+
+    #[test]
+    fn classic_model_keeps_standard_responses_shape() {
+        let body = json!({
+            "model": "gpt-5.5",
+            "input": "hi",
+            "max_output_tokens": 10,
+            "tools": [{"type": "function", "name": "f"}]
+        });
+        let payload = responses_body(&body).unwrap();
+        assert!(payload.get("max_output_tokens").is_none());
+        assert!(payload.get("service_tier").is_none());
+        assert_eq!(payload["input"], "hi");
+        assert_eq!(payload["tools"][0]["name"], "f");
+        assert!(payload.get("parallel_tool_calls").is_none());
+        assert!(payload["reasoning"].get("context").is_none());
+    }
+
+    #[test]
+    fn lite_rejects_hosted_tools_and_adjusts_image_parts() {
+        let hosted =
+            json!({"model": "gpt-6.3-astra", "input": "hi", "tools": [{"type": "web_search"}]});
+        assert!(
+            responses_body(&hosted)
+                .unwrap_err()
+                .message
+                .contains("web_search")
+        );
+        let images = json!({
+            "model": "gpt-6.3-astra",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": "https://example.com/a.png"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "low"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"}
+            ]}]
+        });
+        let payload = responses_body(&images).unwrap();
+        let parts = payload["input"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "input_text");
+        assert_eq!(parts[1]["type"], "input_text");
+        assert_eq!(parts[2]["type"], "input_image");
+        assert!(parts[2].get("detail").is_none());
     }
 }

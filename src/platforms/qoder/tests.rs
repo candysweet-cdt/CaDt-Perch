@@ -110,7 +110,7 @@ fn imports_current_and_switches_between_two_accounts() {
     let imported = qoder.import_current().expect("import");
     assert_eq!(imported.id, "user-a");
     assert_eq!(imported.label, "合成甲");
-    assert_eq!(imported.detail, "a***@example.com");
+    assert_eq!(imported.detail, "a@example.com");
     assert!(imported.current);
 
     // 客户端里换成账号 B 并登录；B 的明文带一个当前版本新增字段。

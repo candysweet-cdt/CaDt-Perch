@@ -1,0 +1,25 @@
+//! 设置页里后续功能追加的分区所需的数据快照：活动提醒、开机自启、备份与迁移。
+//! 界面每帧取一次，只读；写入走各自的应用层方法。
+
+use super::App;
+
+/// 设置页一次渲染所需的追加设置。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct More {
+    pub reminders: bool,
+    pub reminder_time: String,
+    pub autostart: bool,
+    /// 「关于与更新」：当前版本、是否在检查与最近一次结果。
+    pub update: super::update::View,
+}
+
+impl App {
+    pub(crate) fn settings_more(&self) -> More {
+        More {
+            reminders: self.settings.reminders,
+            reminder_time: self.settings.reminder_time.clone(),
+            autostart: self.settings.autostart,
+            update: self.update_view(),
+        }
+    }
+}

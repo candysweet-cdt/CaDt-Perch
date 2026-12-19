@@ -1,7 +1,9 @@
 //! Codex 桌面账号切换：确认客户端未运行（或关闭后再切），备份当前登录，写回目标 auth.json，
 //! 读回校验并启动官方桌面版。失败由 `AccountStore::write_live` 尝试还原原文件。
 
-use super::{PlatformError, account_store::AccountStore, auth_json, desktop, desktop_api};
+use super::{
+    PlatformError, account_store::AccountStore, auth_json, desktop, desktop_api, project_switch,
+};
 use crate::core::{clock, process};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -76,6 +78,7 @@ pub(crate) fn switch(
     store: &AccountStore,
     id: &str,
     close_first: bool,
+    preserve_sessions: bool,
 ) -> Result<(), PlatformError> {
     let (_, identity, mut auth) = store.read_account(id)?;
     if expired_soon(&identity) {
@@ -91,7 +94,17 @@ pub(crate) fn switch(
     }
     // 先保存当前登录的最新快照（含客户端可能刷新过的令牌），再覆盖本机文件。
     let _ = store.sync_live();
+    let source_auth = store.live_auth().ok().flatten().map(|(auth, _)| auth);
     store.write_live(&auth)?;
+    if preserve_sessions {
+        // 会话保留是增强项：状态文件缺失、格式变化或写入失败都只降级为普通切号，不阻断登录切换。
+        let _ = project_switch::preserve_before_switch(
+            &store.codex_home(),
+            &store.state_root(),
+            source_auth.as_ref(),
+            &auth,
+        );
+    }
     store.mark_started(id);
     if desktop::detect().found() {
         desktop::open().map_err(|_| {

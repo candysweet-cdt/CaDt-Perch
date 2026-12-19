@@ -106,6 +106,7 @@ impl Page {
                 current: false,
                 last_started_at: None,
                 source: crate::core::model::AccountSource::Desktop,
+                auth_platform: None,
             })
             .collect();
         self.view.selected = selected.filter(|key| self.entries.iter().any(|b| &b.id == key));

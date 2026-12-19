@@ -190,9 +190,15 @@ impl Workbench {
                             .or_else(|| state.accounts.first())
                             .map(|account| account.id.clone());
                     }
+                    if state.relist_only {
+                        state.relist_only = false;
+                        // 仅为刷新展示副标题的重读：状态数据与账号一一对应，无需重新查询积分/签到。
+                        return Vec::new();
+                    }
                 }
                 Err(error) => {
                     state.accounts_error = Some(error.to_string());
+                    state.relist_only = false;
                     // 旧列表只能用于提示，失败后绝不能据此再发起一批查询。
                     return Vec::new();
                 }
@@ -317,8 +323,13 @@ impl Workbench {
                     }
                     if platform.kind == crate::core::model::PlatformKind::MiniMax {
                         state.minimax.running = true;
-                    } else if let InstallView::Present(install) = &mut state.install {
-                        install.running = true;
+                    } else {
+                        if platform.kind == crate::core::model::PlatformKind::Codex {
+                            state.codex_running = true;
+                        }
+                        if let InstallView::Present(install) = &mut state.install {
+                            install.running = true;
+                        }
                     }
                     let label = state
                         .accounts

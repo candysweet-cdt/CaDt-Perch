@@ -5,7 +5,12 @@ use super::{
     cipher::{self, CredCipher},
     paths::Locations,
 };
-use crate::core::{crypto, model::Account, platform::PlatformError, secret};
+use crate::core::{
+    crypto,
+    model::{Account, AuthPlatform},
+    platform::PlatformError,
+    secret,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -15,11 +20,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod transfer;
+
 const KEEP_BACKUPS: usize = 3;
 const META_MAX: u64 = 32 * 1024;
 const CRED_MAX: u64 = 4 * 1024 * 1024;
 const SEALED_MAX: u64 = CRED_MAX + 512 * 1024;
 const ARMS_MAX: u64 = 1024 * 1024;
+const SETTING_MAX: u64 = 2 * 1024 * 1024;
 const ARMS_DEFAULT_FILE: &str = "ZGVmYXVsdA.json";
 const ARMS_UID_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const LOCK_FILE: &str = "switch.lock";
@@ -64,6 +72,25 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+/// 目标账号所属的登录入口家族：Z.ai 用 `zai`；BigModel 与 Z.ai 中国站用 `bigmodel`。
+fn target_family_domain(credentials: &Value, cipher: &CredCipher) -> Option<&'static str> {
+    let provider = credentials
+        .as_object()?
+        .get("oauth:active_provider")
+        .and_then(Value::as_str)
+        .and_then(|raw| cipher.decrypt(raw))?;
+    AuthPlatform::from_provider(&provider).map(AuthPlatform::family_domain)
 }
 
 fn unix_to_time(secs: u64) -> Option<SystemTime> {
@@ -638,14 +665,10 @@ impl AccountStore {
         Ok(snapshot)
     }
 
-    fn saved_detail(&self, key: &str) -> String {
-        let Ok(snapshot) = self.saved_snapshot(key) else {
-            return String::new();
-        };
+    fn saved_identity(&self, key: &str) -> Option<cipher::Identity> {
+        let snapshot = self.saved_snapshot(key).ok()?;
         let cipher = self.cipher();
         cipher::identify(&snapshot.credentials, &cipher)
-            .map(|identity| identity.detail)
-            .unwrap_or_default()
     }
 
     pub fn entries(&self) -> Result<Vec<Account>, PlatformError> {
@@ -653,7 +676,14 @@ impl AccountStore {
         let metas = self.list_metas()?;
         let mut accounts = Vec::with_capacity(metas.len());
         for meta in metas {
-            let detail = self.saved_detail(&meta.key);
+            let identity = self.saved_identity(&meta.key);
+            let detail = identity
+                .as_ref()
+                .map(|identity| identity.detail.clone())
+                .unwrap_or_default();
+            let auth_platform = identity
+                .as_ref()
+                .and_then(|identity| AuthPlatform::from_provider(&identity.provider));
             accounts.push(Account {
                 id: meta.key.clone(),
                 label: meta.label.clone(),
@@ -661,6 +691,7 @@ impl AccountStore {
                 current: current.as_deref() == Some(meta.key.as_str()),
                 last_started_at: meta.last_started_at.and_then(unix_to_time),
                 source: crate::core::model::AccountSource::Desktop,
+                auth_platform,
             });
         }
         Ok(accounts)
@@ -688,6 +719,48 @@ impl AccountStore {
         let config_path = self.locations.config();
         let telemetry_path = self.locations.telemetry();
         let new_gen = self.locations.provider_config().is_file();
+
+        // 跨登录入口切换：客户端以 setting.json 的 providerFamilyDomain 选择生效入口；
+        // 若它仍指向旧入口，客户端会沿用旧入口的连接选择。这里只改域字段并保留其余设置。
+        let setting_path = self.locations.setting();
+        let previous_setting = read_limited(&setting_path, SETTING_MAX)?;
+        let target_domain = target_family_domain(&snapshot.credentials, &self.cipher());
+        let setting_update = match target_domain {
+            Some(domain) => {
+                let mut value = match &previous_setting {
+                    Some(bytes) if !bytes.is_empty() => serde_json::from_slice::<Value>(bytes)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(|| {
+                            PlatformError::Message(
+                                "ZCode 的界面设置文件格式无法识别，未切换。".into(),
+                            )
+                        })?,
+                    _ => Value::Object(serde_json::Map::new()),
+                };
+                let current = value
+                    .get("providerFamilyDomain")
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                if current == Some(domain) {
+                    None
+                } else if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "providerFamilyDomain".into(),
+                        Value::String(domain.to_string()),
+                    );
+                    object.insert(
+                        "providerFamilyDomainUpdatedAt".into(),
+                        Value::from(now_millis()),
+                    );
+                    object.insert("providerFamilyDomainMigrated".into(), Value::Bool(true));
+                    Some((domain, pretty_json(&value)?))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
 
         let previous_cred = read_limited(&cred_path, CRED_MAX)?;
         if let Some(bytes) = &previous_cred
@@ -719,6 +792,16 @@ impl AccountStore {
         {
             secret::write_with_backup(
                 &self.locations.backup_file("telemetry-state.json"),
+                bytes,
+                KEEP_BACKUPS,
+            )?;
+        }
+        if setting_update.is_some()
+            && let Some(bytes) = &previous_setting
+            && !bytes.is_empty()
+        {
+            secret::write_with_backup(
+                &self.locations.backup_file("setting.json"),
                 bytes,
                 KEEP_BACKUPS,
             )?;
@@ -757,6 +840,24 @@ impl AccountStore {
             secret::write_atomic(&telemetry_path, &pretty_json(&Value::Object(telemetry))?)?;
             let arms_uid = self.arms_uid_for(key)?;
             self.write_live_arms_uid(&arms_uid)?;
+            if let Some((domain, bytes)) = &setting_update {
+                if let Some(parent) = setting_path.parent() {
+                    fs::create_dir_all(parent).map_err(|_| PlatformError::System)?;
+                }
+                secret::write_atomic(&setting_path, bytes)?;
+                let actual_domain =
+                    Self::read_optional_json(&setting_path, SETTING_MAX).and_then(|value| {
+                        value
+                            .get("providerFamilyDomain")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                if actual_domain.as_deref() != Some(*domain) {
+                    return Err(PlatformError::Message(
+                        "写入 ZCode 登录入口设置后校验失败，已还原原登录状态。请重试。".into(),
+                    ));
+                }
+            }
             let actual = self.read_credentials()?;
             if actual.as_ref() != Some(&snapshot.credentials) {
                 return Err(PlatformError::Message(
@@ -781,6 +882,9 @@ impl AccountStore {
                 restore_file(&config_path, previous_config.as_deref());
             }
             restore_file(&telemetry_path, previous_telemetry.as_deref());
+            if setting_update.is_some() {
+                restore_file(&setting_path, previous_setting.as_deref());
+            }
             for (path, bytes) in &previous_arms {
                 restore_file(path, bytes.as_deref());
             }

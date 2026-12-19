@@ -210,6 +210,35 @@ impl Store {
         secret::write_atomic(&path, &encrypted).map_err(|_| OrderError::Write)?;
         Ok(next)
     }
+    /// 整库备份用：读出某平台已保存的排列；没保存过或读不了都按“无”处理，不阻塞导出。
+    pub(super) fn dump(&self, id: PlatformId) -> Option<Vec<String>> {
+        self.load(id)
+            .ok()
+            .map(|order| order.0)
+            .filter(|ids| !ids.is_empty())
+    }
+    /// 整库恢复用：用备份里的排列整体覆盖本机排列（覆盖前保留上一份）。
+    /// 只接受合法 ID；其余平台数据不受影响。
+    pub(super) fn restore(&self, id: PlatformId, ids: Vec<String>) -> Result<(), OrderError> {
+        let ids = Order(ids);
+        if !local_support(id) || !ids.valid() {
+            return Err(OrderError::Write);
+        }
+        let root = self.root(true)?;
+        let lock = root.join(format!("{}.lock", id.key()));
+        let _guard = take_lock(&lock)?;
+        let path = root.join(format!("{}.bin", id.key()));
+        let (_, raw) = Self::read(&path)?;
+        let json = serde_json::to_vec(&Disk { version: 1, ids }).map_err(|_| OrderError::Write)?;
+        let encrypted = secret::protect(&json).map_err(|_| OrderError::Write)?;
+        if let Some(raw) = raw {
+            let backup = root.join(format!("{}.backup", id.key()));
+            check(&backup, false)?;
+            secret::write_atomic(&backup, &raw).map_err(|_| OrderError::Write)?;
+        }
+        secret::write_atomic(&path, &encrypted).map_err(|_| OrderError::Write)?;
+        Ok(())
+    }
 }
 
 // FILE_FLAG_OPEN_REPARSE_POINT: never follow a file-level symbolic link.
@@ -359,6 +388,7 @@ mod tests {
                 current: false,
                 last_started_at: None,
                 source: crate::core::model::AccountSource::Desktop,
+                auth_platform: None,
             })
             .collect::<Vec<_>>();
         first.arrange(&mut rows);

@@ -4,7 +4,9 @@ use super::{
     tokens::{Ink, Palette},
 };
 use crate::app::types::{BusyKind, GlobalBusy, InstallView, NoticeKind, PlatformState, StatusView};
-use crate::core::model::{Account, CheckinState, CreditsState, Edition, PlatformId, PlatformKind};
+use crate::core::model::{
+    Account, CheckinState, CreditsState, Edition, PlatformId, PlatformKind, Usage, UsageWindow,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -35,7 +37,17 @@ pub(super) fn mode(id: PlatformId) -> Mode {
 }
 
 pub(super) fn platform_label(id: PlatformId) -> String {
+    // ZCode 只有一个桌面客户端与版本，不区分国内版 / 国际版；登录入口属于账号自身，
+    // 由账号行徽标（BigModel / Z.ai / Z.ai (CN)）区分。
+    if id.kind == PlatformKind::ZCode {
+        return id.label().to_string();
+    }
     format!("{} · {}", id.label(), id.edition_label())
+}
+
+/// 账号所属登录认证入口的徽标文案（目前仅 ZCode 使用）。
+pub(super) fn auth_badge(account: &Account) -> Option<&'static str> {
+    account.auth_platform.map(|platform| platform.label())
 }
 
 pub(super) fn selected(state: &PlatformState) -> Option<&Account> {
@@ -123,6 +135,192 @@ pub(super) fn credits(s: Option<&StatusView>) -> (String, NoticeKind) {
         _ => ("未查询".into(), Info),
     }
 }
+/// 秒数换成简短的剩余时间：“25 分钟”“2 小时 5 分钟”“2 天 3 小时”。
+pub(super) fn remaining_short(left_secs: u64) -> String {
+    let (days, hours, minutes) = (
+        left_secs / 86_400,
+        (left_secs % 86_400) / 3_600,
+        (left_secs % 3_600) / 60,
+    );
+    if days > 0 && hours > 0 {
+        format!("{days} 天 {hours} 小时")
+    } else if days > 0 {
+        format!("{days} 天")
+    } else if hours > 0 && minutes > 0 {
+        format!("{hours} 小时 {minutes} 分钟")
+    } else if hours > 0 {
+        format!("{hours} 小时")
+    } else {
+        format!("{} 分钟", minutes.max(1))
+    }
+}
+
+/// 额度窗口的重置倒计时：文本行里的重置时间是查询那一刻写死的，
+/// 这里按 `now` 重新换算；已过重置时间或没有读数的行保持原文。
+pub(super) fn usage_lines(usage: &Usage, now: SystemTime) -> Vec<String> {
+    usage
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            // 只有一个尚未重置的窗口对应这一行时才换算；多个窗口合在一行（MiniMax）保持原文。
+            let mut hits = usage.windows.iter().filter(|window| {
+                window.line == index && window.resets_at.is_some_and(|at| at > now)
+            });
+            match (hits.next(), hits.next().is_some()) {
+                (Some(window), false) => countdown_line(line, window, now),
+                _ => line.clone(),
+            }
+        })
+        .collect()
+}
+
+fn countdown_line(line: &str, window: &UsageWindow, now: SystemTime) -> String {
+    let Some(at) = window.resets_at else {
+        return line.to_owned();
+    };
+    // 保留各平台自己的行首（“5 小时窗口”或“Codex · 300 分钟”）。
+    let head = line
+        .split_once('：')
+        .map_or(window.label.as_str(), |(head, _)| head);
+    let percent = match (window.remaining_percent, window.show_used) {
+        (Some(remaining), true) => format!("已用 {:.0}%", (100.0 - remaining).clamp(0.0, 100.0)),
+        (Some(remaining), false) => format!("剩余 {remaining:.0}%"),
+        (None, _) => String::new(),
+    };
+    let countdown = remaining_short(at.duration_since(now).unwrap_or_default().as_secs());
+    if percent.is_empty() {
+        format!("{head}：{countdown}后重置")
+    } else {
+        format!("{head}：{percent} · {countdown}后重置")
+    }
+}
+
+/// 额度进度条的底色语义：正常、偏低（<50%）、耗尽或极低（<20%）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MeterTone {
+    Normal,
+    Warning,
+    Danger,
+}
+
+/// 账号行里一个额度窗口的展示数据。进度条与百分比统一按“剩余”口径，
+/// 避免 Claude 等平台“已用 N%”的数字与表示剩余的进度条方向相反。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct UsageMeter {
+    pub label: String,
+    pub percent: String,
+    /// 剩余比例 0..=1；已重置或没有读数时为 None（不画填充）。
+    pub fraction: Option<f32>,
+    pub reset: String,
+    pub tone: MeterTone,
+}
+
+/// 一次用量结果拆成可画的窗口、附注和计划类型。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct UsageDisplay {
+    pub meters: Vec<UsageMeter>,
+    /// 不属于任何窗口的文本行（如“额度：不限量”）。
+    pub notes: Vec<String>,
+    /// “计划类型：Team”里的 Team。
+    pub plan: Option<String>,
+}
+
+pub(super) fn usage_display(usage: &Usage, now: SystemTime) -> UsageDisplay {
+    let mut display = UsageDisplay::default();
+    for (index, line) in usage.lines.iter().enumerate() {
+        // 只有一行恰好对应一个窗口时才画进度条；多个窗口合写一行（MiniMax）仍按原文保留。
+        let mut hits = usage.windows.iter().filter(|window| window.line == index);
+        let single = match (hits.next(), hits.next().is_some()) {
+            (Some(window), false) => Some(window),
+            _ => None,
+        };
+        if let Some(window) = single
+            && let Some(meter) = meter_row(line, window, now)
+        {
+            display.meters.push(meter);
+            continue;
+        }
+        if let Some(plan) = line.strip_prefix("计划类型：") {
+            let plan = plan.trim();
+            if !plan.is_empty() {
+                display.plan = Some(plan.to_owned());
+            }
+        } else if !line.trim().is_empty() {
+            display.notes.push(line.clone());
+        }
+    }
+    display
+}
+
+/// “5 小时窗口 / 一周窗口”缩短为“5 小时 / 一周”；其它平台的标签保持原名。
+fn meter_label(label: &str) -> String {
+    let trimmed = label.trim();
+    let short = trimmed.strip_suffix("窗口").unwrap_or(trimmed).trim();
+    if short.is_empty() {
+        "额度".into()
+    } else {
+        short.to_owned()
+    }
+}
+
+fn meter_row(line: &str, window: &UsageWindow, now: SystemTime) -> Option<UsageMeter> {
+    if window.unlimited {
+        return None;
+    }
+    let remaining = window.remaining_percent?.clamp(0.0, 100.0);
+    let label = meter_label(&window.label);
+    // 已过重置时间（Codex / Antigravity）：沿用适配器写的“已重置”，不把旧读数画成满条。
+    let expired = line.contains("已重置") || window.resets_at.is_some_and(|at| at <= now);
+    if expired {
+        return Some(UsageMeter {
+            label,
+            percent: "已重置".into(),
+            fraction: None,
+            reset: "刷新后更新".into(),
+            tone: MeterTone::Normal,
+        });
+    }
+    let exhausted = remaining < 0.5;
+    let percent = if exhausted {
+        "已用尽".into()
+    } else {
+        format!("{remaining:.0}%")
+    };
+    let reset = window
+        .resets_at
+        .map(|at| {
+            let left = at.duration_since(now).unwrap_or_default().as_secs();
+            format!("{}后重置", remaining_short(left))
+        })
+        .unwrap_or_default();
+    let tone = if exhausted || remaining < 20.0 {
+        MeterTone::Danger
+    } else if remaining < 50.0 {
+        MeterTone::Warning
+    } else {
+        MeterTone::Normal
+    };
+    Some(UsageMeter {
+        label,
+        percent,
+        fraction: Some((remaining / 100.0) as f32),
+        reset,
+        tone,
+    })
+}
+
+/// 套餐时间窗的补充说明：未开始给开始倒计时，开始后临近结束（1 小时内）给结束倒计时。
+fn offer_window_note(offer: &crate::core::model::ClaimOffer, now: SystemTime) -> Option<String> {
+    let left = |at: SystemTime| at.duration_since(now).ok().map(|d| d.as_secs());
+    if let Some(secs) = offer.starts_at.and_then(left) {
+        return Some(format!("{}后开始", remaining_short(secs)));
+    }
+    // 结束前 1 小时内才提示，避免每个套餐都挂着倒计时。
+    let secs = offer.ends_at.and_then(left)?;
+    (secs <= 3_600).then(|| format!("{}后结束", remaining_short(secs)))
+}
+
 pub(super) fn format_tokens(units: f64) -> String {
     if units >= 100_000_000.0 {
         let value = units / 100_000_000.0;
@@ -157,11 +355,15 @@ pub(super) fn offer_line(offer: &crate::core::model::ClaimOffer) -> String {
     } else {
         "已结束"
     };
-    if units.is_empty() {
+    let mut text = if units.is_empty() {
         format!("{name} · {state}")
     } else {
         format!("{name} · {units} tokens · {state}")
+    };
+    if let Some(note) = offer_window_note(offer, now) {
+        text.push_str(&format!(" · {note}"));
     }
+    text
 }
 
 /// 账号摘要：优先级最高的可领活动套餐（含 Token 额度/来源/状态）。
@@ -185,6 +387,9 @@ pub(super) fn offer_summary(s: Option<&StatusView>) -> Option<String> {
     } else {
         format!("可领：{name} · {units} tokens · {state}")
     };
+    if let Some(note) = offer_window_note(offer, now) {
+        text.push_str(&format!(" · {note}"));
+    }
     if status.offers.len() > 1 {
         text.push_str(&format!(" 等{}个", status.offers.len()));
     }
@@ -212,13 +417,21 @@ pub(super) fn timestamp(s: Option<&StatusView>) -> String {
         String::new()
     }
 }
+/// 账号副标题的展示文本：适配器给出原文，是否脱敏由设置页开关决定。
+pub(super) fn detail(a: &Account) -> String {
+    crate::core::model::detail_text(&a.detail, crate::core::model::masking())
+}
+
 pub(super) fn accessible_row(
     mode: Mode,
     a: &Account,
     s: Option<&StatusView>,
     op: Option<BusyKind>,
 ) -> String {
-    let mut info = vec![label(a).into(), a.detail.trim().to_string()];
+    let mut info = vec![label(a).into(), detail(a)];
+    if let Some(platform) = a.auth_platform {
+        info.push(format!("登录入口 {}", platform.label()));
+    }
     let desktop_overlay =
         mode == Mode::Overlay && a.source == crate::core::model::AccountSource::Desktop;
     let profile_like = mode == Mode::Profiles
@@ -231,7 +444,7 @@ pub(super) fn accessible_row(
             Some(CreditsState::Usage(usage))
                 if a.source == crate::core::model::AccountSource::Desktop =>
             {
-                usage.lines.join("；")
+                usage_lines(usage, SystemTime::now()).join("；")
             }
             _ => format!("积分 {}", credits(s).0),
         };
@@ -475,8 +688,14 @@ pub(super) fn guide(id: PlatformId) -> [(&'static str, &'static str); 3] {
     }
     match id.kind {
         PlatformKind::ZCode => [
-            ("账号", "在 ZCode 登录页选中国区，再用官方浏览器入口授权。"),
-            ("套餐余量", "设置 → 使用统计，选择个人套餐或组织。"),
+            (
+                "账号",
+                "在 ZCode 登录页选择要使用的认证入口（BigModel / Z.ai / Z.ai 中国站），再用官方浏览器入口授权。",
+            ),
+            (
+                "套餐余量",
+                "设置 → 使用统计，选择个人或组织；账号行徽标标明所属登录入口。",
+            ),
             ("切换套餐", "设置 → 模型设置 → 连接方式；不是切换账号。"),
         ],
         PlatformKind::Qoder => [
@@ -614,6 +833,7 @@ mod tests {
             current: true,
             last_started_at: None,
             source: crate::core::model::AccountSource::CliProfile,
+            auth_platform: None,
         };
         let profile = accessible_row(Mode::Profiles, &a, None, None);
         assert!(!profile.contains("当前使用") && !profile.contains("积分"));
@@ -638,6 +858,7 @@ mod tests {
             current: true,
             last_started_at: None,
             source: crate::core::model::AccountSource::Desktop,
+            auth_platform: None,
         };
         state.selected = Some(account.id.clone());
         state.accounts.push(account);
@@ -655,6 +876,134 @@ mod tests {
         );
         assert_eq!(super::notice(qoder, &state).0, "请在客户端重新登录后刷新。");
     }
+    #[test]
+    fn usage_lines_count_down_to_reset_and_keep_other_lines() {
+        use crate::core::model::UsageWindow;
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000);
+        let later = |secs: u64| Some(now + std::time::Duration::from_secs(secs));
+        let usage = Usage {
+            lines: vec![
+                "5 小时窗口：剩余 45% · 12/19 18:00 重置".into(),
+                "一周窗口：剩余 80% · 12/22 08:00 重置".into(),
+                "计划类型：Plus".into(),
+                "5小时剩 55% · 本周剩 44%".into(),
+            ],
+            windows: vec![
+                UsageWindow {
+                    label: "5 小时窗口".into(),
+                    line: 0,
+                    remaining_percent: Some(45.0),
+                    resets_at: later(4_380),
+                    ..Default::default()
+                },
+                UsageWindow {
+                    label: "一周窗口".into(),
+                    line: 1,
+                    remaining_percent: Some(80.0),
+                    resets_at: later(2 * 86_400 + 3 * 3_600),
+                    ..Default::default()
+                },
+                // 一行对应两个窗口：不换算，保持原文。
+                UsageWindow {
+                    label: "5小时".into(),
+                    line: 3,
+                    remaining_percent: Some(55.0),
+                    ..Default::default()
+                },
+                UsageWindow {
+                    label: "本周".into(),
+                    line: 3,
+                    remaining_percent: Some(44.0),
+                    ..Default::default()
+                },
+            ],
+            observed_at: now,
+            valid_until: later(300).unwrap(),
+            exhausted: false,
+        };
+        let lines = usage_lines(&usage, now);
+        assert_eq!(lines[0], "5 小时窗口：剩余 45% · 1 小时 13 分钟后重置");
+        assert_eq!(lines[1], "一周窗口：剩余 80% · 2 天 3 小时后重置");
+        assert_eq!(lines[2], "计划类型：Plus");
+        assert_eq!(lines[3], "5小时剩 55% · 本周剩 44%");
+        // 过了重置时间后沿用适配器写好的“已重置”文本，不再倒计时。
+        let mut passed = usage.clone();
+        passed.lines[0] = "5 小时窗口：已重置，刷新后更新".into();
+        assert_eq!(
+            usage_lines(&passed, now + std::time::Duration::from_secs(5_000))[0],
+            "5 小时窗口：已重置，刷新后更新"
+        );
+        // Claude 口径保留“已用”，不足一分钟按“1 分钟”。
+        let mut used = usage.clone();
+        used.windows[0].show_used = true;
+        used.windows[0].resets_at = later(30);
+        assert_eq!(
+            usage_lines(&used, now)[0],
+            "5 小时窗口：已用 55% · 1 分钟后重置"
+        );
+    }
+
+    #[test]
+    fn usage_display_builds_meters_plan_and_tones() {
+        use crate::core::model::UsageWindow;
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000);
+        let later = |secs: u64| Some(now + std::time::Duration::from_secs(secs));
+        let usage = Usage {
+            lines: vec![
+                "5 小时窗口：剩余 100% · 12/19 18:00 重置".into(),
+                "一周窗口：剩余 29% · 12/22 08:00 重置".into(),
+                "额度：不限量".into(),
+                "计划类型：Team".into(),
+            ],
+            windows: vec![
+                UsageWindow {
+                    label: "5 小时窗口".into(),
+                    line: 0,
+                    remaining_percent: Some(100.0),
+                    resets_at: later(4_380),
+                    ..Default::default()
+                },
+                UsageWindow {
+                    label: "一周窗口".into(),
+                    line: 1,
+                    remaining_percent: Some(29.0),
+                    resets_at: later(2 * 86_400 + 3 * 3_600),
+                    ..Default::default()
+                },
+            ],
+            observed_at: now,
+            valid_until: later(300).unwrap(),
+            exhausted: false,
+        };
+        let display = usage_display(&usage, now);
+        assert_eq!(display.meters.len(), 2);
+        assert_eq!(display.meters[0].label, "5 小时");
+        assert_eq!(display.meters[0].percent, "100%");
+        assert_eq!(display.meters[0].reset, "1 小时 13 分钟后重置");
+        assert_eq!(display.meters[0].tone, MeterTone::Normal);
+        assert_eq!(display.meters[1].tone, MeterTone::Warning);
+        assert_eq!(display.plan.as_deref(), Some("Team"));
+        assert_eq!(display.notes, vec!["额度：不限量"]);
+
+        // 用尽的窗口写「已用尽」；过了重置时间的不把旧读数画成进度条。
+        let mut exhausted = usage.clone();
+        exhausted.windows[0].remaining_percent = Some(0.0);
+        exhausted.windows[1].resets_at = Some(now);
+        let display = usage_display(&exhausted, now + std::time::Duration::from_secs(1));
+        assert_eq!(display.meters[0].percent, "已用尽");
+        assert_eq!(display.meters[0].tone, MeterTone::Danger);
+        assert_eq!(display.meters[1].percent, "已重置");
+        assert_eq!(display.meters[1].fraction, None);
+
+        // Claude 的“已用”口径在进度条里同样换算成剩余读数。
+        let mut used = usage.clone();
+        used.windows[0].remaining_percent = Some(45.0);
+        used.windows[0].show_used = true;
+        let display = usage_display(&used, now);
+        assert_eq!(display.meters[0].percent, "45%");
+        assert_eq!(display.meters[0].tone, MeterTone::Warning);
+    }
+
     #[test]
     fn independent_types_and_no_fake_zero() {
         let mut s = StatusView::default();
@@ -684,5 +1033,27 @@ mod tests {
             };
             assert_eq!(mode(id), expected);
         }
+    }
+
+    #[test]
+    fn zcode_platform_label_has_no_edition_and_account_badge_names_login_entry() {
+        let zcode = PlatformId::new(PlatformKind::ZCode, Edition::China);
+        assert_eq!(super::platform_label(zcode), "ZCode");
+        let mut account = Account {
+            id: "z-fixture".into(),
+            label: "合成账号".into(),
+            detail: String::new(),
+            current: false,
+            last_started_at: None,
+            source: crate::core::model::AccountSource::Desktop,
+            auth_platform: Some(crate::core::model::AuthPlatform::Zai),
+        };
+        assert_eq!(super::auth_badge(&account), Some("Z.ai"));
+        account.auth_platform = Some(crate::core::model::AuthPlatform::BigModel);
+        assert_eq!(super::auth_badge(&account), Some("BigModel"));
+        account.auth_platform = Some(crate::core::model::AuthPlatform::ZaiCn);
+        assert_eq!(super::auth_badge(&account), Some("Z.ai (CN)"));
+        account.auth_platform = None;
+        assert_eq!(super::auth_badge(&account), None);
     }
 }

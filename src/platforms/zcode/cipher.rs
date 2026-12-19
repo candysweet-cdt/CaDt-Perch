@@ -2,7 +2,7 @@
 //! 只用系统凭据管理器里的密钥或用户环境提供的密钥在内存中解密；
 //! 不保存密钥、不输出密文或令牌。解不开时返回 None，由调用方降级。
 
-use crate::core::{crypto, model, wide_str};
+use crate::core::{crypto, wide_str};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -25,7 +25,7 @@ pub struct Identity {
     pub provider: String,
     pub uid: String,
     pub label: String,
-    /// 脱敏邮箱。
+    /// 联系方式原文（邮箱或 `<手机号>@phone.local` 占位值）；展示层按脱敏设置处理。
     pub detail: String,
 }
 
@@ -63,6 +63,22 @@ impl CredCipher {
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
             });
+        Self {
+            credentials_path,
+            home,
+            os_key,
+            env_secret,
+        }
+    }
+
+    /// 测试夹具：直接注入 `os` 密钥与 `env` 密钥，不读取本机凭据管理器、环境变量或密钥文件。
+    #[cfg(test)]
+    pub(super) fn for_test(
+        credentials_path: PathBuf,
+        home: PathBuf,
+        os_key: Option<[u8; 32]>,
+        env_secret: Option<String>,
+    ) -> Self {
         Self {
             credentials_path,
             home,
@@ -167,8 +183,31 @@ fn open_payload(payload: &str, key: &[u8; 32]) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+/// 用 32 字节密钥封装 `enc:v2:<source>:<指纹>:<nonce>.<tag>.<密文>`，指纹是密钥 SHA-256 的
+/// 前 24 位十六进制，nonce 每次随机，与客户端写出的格式一致。导入账号时用它把明文字段
+/// 重新封成本机信封；密钥只在内存里使用，失败时不带出任何明文。
+pub(super) fn encrypt_v2(
+    key: &[u8; 32],
+    source: &str,
+    plain: &str,
+) -> Result<String, crypto::CryptoError> {
+    let fingerprint = crypto::hex_lower(&crypto::sha256(key)?);
+    let nonce: [u8; 12] = crypto::random_bytes(12)?
+        .try_into()
+        .map_err(|_| crypto::CryptoError::Invalid)?;
+    let (cipher, tag) = crypto::aes256_gcm_seal(key, &nonce, plain.as_bytes())?;
+    Ok(format!(
+        "enc:v2:{source}:{}:{}.{}.{}",
+        &fingerprint[..24],
+        crypto::base64url_encode(&nonce),
+        crypto::base64url_encode(&tag),
+        crypto::base64url_encode(&cipher)
+    ))
+}
+
 /// Windows 凭据管理器：目标名 `<sha256(credentials 路径)>.<服务名>`，口令为 Base64URL 的 32 字节密钥。
-fn read_os_key(credentials_path: &Path) -> Option<[u8; 32]> {
+/// 供导入账号时判断本机是否有自己的 `os` 密钥；只读，不创建或改写凭据条目。
+pub(super) fn read_os_key(credentials_path: &Path) -> Option<[u8; 32]> {
     let path_text = credentials_path.to_string_lossy();
     let digest = crypto::sha256(path_text.as_bytes()).ok()?;
     let target = format!("{}.{SERVICE}", crypto::hex_lower(&digest));
@@ -256,7 +295,7 @@ pub fn identify(credentials: &Value, cipher: &CredCipher) -> Option<Identity> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|email| !email.is_empty())
-        .map(model::mask_email)
+        .map(str::to_string)
         .unwrap_or_default();
     Some(Identity {
         key,
@@ -271,17 +310,8 @@ pub fn identify(credentials: &Value, cipher: &CredCipher) -> Option<Identity> {
 mod tests {
     use super::*;
 
-    fn encrypt_v2(secret: &str, source: &str, plain: &str) -> String {
-        let key = crypto::sha256(secret.as_bytes()).unwrap();
-        let fingerprint = crypto::hex_lower(&crypto::sha256(&key).unwrap())[..24].to_string();
-        let nonce: [u8; 12] = crypto::random_bytes(12).unwrap().try_into().unwrap();
-        let (cipher, tag) = crypto::aes256_gcm_seal(&key, &nonce, plain.as_bytes()).unwrap();
-        format!(
-            "enc:v2:{source}:{fingerprint}:{}.{}.{}",
-            crypto::base64url_encode(&nonce),
-            crypto::base64url_encode(&tag),
-            crypto::base64url_encode(&cipher)
-        )
+    fn seal_env(secret: &str, plain: &str) -> String {
+        encrypt_v2(&crypto::sha256(secret.as_bytes()).unwrap(), "env", plain).unwrap()
     }
 
     fn encrypt_v1(secret: &str, plain: &str) -> String {
@@ -306,7 +336,8 @@ mod tests {
         let path = temp.join("credentials.json");
         fs::write(temp.join("credential-secret"), "fixture-secret-0123456789").unwrap();
         let cipher = CredCipher::new(path, temp.clone());
-        let v2 = encrypt_v2("fixture-secret-0123456789", "env", "hello");
+        let v2 = seal_env("fixture-secret-0123456789", "hello");
+        assert_eq!(v2.split(':').nth(2), Some("env"));
         assert_eq!(cipher.decrypt(&v2).as_deref(), Some("hello"));
         let mut tampered = v2.clone();
         tampered.replace_range(11..35, "000000000000000000000000");
@@ -316,6 +347,33 @@ mod tests {
         // v1 回退密钥按用户名与本机路径派生，无法在此夹具中命中；只需保证不 panic。
         let _ = cipher.decrypt(&encrypt_v1("other", "value"));
         assert!(cipher.decrypt("enc:unknown:x").is_none());
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn os_envelopes_sealed_for_import_open_only_with_the_same_key() {
+        let temp = std::env::temp_dir().join(format!(
+            "cadt-perch-zcode-cipher-os-{}",
+            crypto::hex_lower(&crypto::random_bytes(4).unwrap())
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("credentials.json");
+        let key = [5u8; 32];
+        let sealed = encrypt_v2(&key, "os", "fixture-token").unwrap();
+        assert!(sealed.starts_with("enc:v2:os:"));
+        let fingerprint = crypto::hex_lower(&crypto::sha256(&key).unwrap());
+        assert!(sealed.starts_with(&format!("enc:v2:os:{}:", &fingerprint[..24])));
+        // 指纹只暴露密钥的摘要；明文与密钥本身都不在信封文本里。
+        assert!(!sealed.contains("fixture-token"));
+        // 同一明文两次封装的 nonce 不同，信封也不同。
+        assert_ne!(sealed, encrypt_v2(&key, "os", "fixture-token").unwrap());
+
+        let own = CredCipher::for_test(path.clone(), temp.clone(), Some(key), None);
+        assert_eq!(own.decrypt(&sealed).as_deref(), Some("fixture-token"));
+        let other = CredCipher::for_test(path, temp.clone(), Some([6u8; 32]), None);
+        assert!(other.decrypt(&sealed).is_none());
+        let none = CredCipher::for_test(temp.join("elsewhere.json"), temp.clone(), None, None);
+        assert!(none.decrypt(&sealed).is_none());
         let _ = fs::remove_dir_all(&temp);
     }
 }

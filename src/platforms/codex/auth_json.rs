@@ -2,8 +2,9 @@
 //! 兼容 tokens 嵌套结构与扁平 access_token 结构；身份来自 JWT payload，不依赖显示名。
 
 use super::PlatformError;
-use crate::core::crypto::base64url_decode;
+use crate::core::crypto::{base64url_decode, hex_lower};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Identity {
@@ -133,6 +134,64 @@ pub(crate) fn identity(auth: &Value) -> Identity {
     }
 }
 
+/// 桌面端按账号身份哈希保存每账号的 renderer 状态（项目/会话归属）：
+/// 取 id_token/access_token 里的用户与账号标识（含 tokens.account_id），两组各须唯一，
+/// 结果 = sha256(JSON.stringify([user_id, account_id])) 的小写十六进制。
+/// 只解析已选定的凭据声明，不做签名校验。
+pub(crate) fn renderer_owner(auth: &Value) -> Option<String> {
+    let tokens = auth.get("tokens").filter(|v| v.is_object())?;
+    let mut users = BTreeSet::new();
+    let mut accounts = BTreeSet::new();
+    if let Some(stored) = field(tokens, &["account_id", "accountId"]) {
+        accounts.insert(stored.to_owned());
+    }
+    for key in ["id_token", "access_token"] {
+        let Some(value) = tokens.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let jwt = value.as_str()?;
+        let mut parts = jwt.split('.');
+        let (Some(header), Some(payload), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if [header, payload, signature]
+            .iter()
+            .any(|part| part.is_empty())
+        {
+            return None;
+        }
+        let claims = claims(jwt)?;
+        if let Some(claim) = auth_claim(&claims) {
+            for name in ["chatgpt_user_id", "user_id"] {
+                if let Some(id) = claim
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    users.insert(id.to_owned());
+                }
+            }
+            if let Some(id) = claim
+                .get("chatgpt_account_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                accounts.insert(id.to_owned());
+            }
+        }
+    }
+    if users.len() != 1 || accounts.len() != 1 {
+        return None;
+    }
+    let user = users.into_iter().next()?;
+    let account = accounts.into_iter().next()?;
+    let tuple = serde_json::to_vec(&[user, account]).ok()?;
+    let digest = crate::core::crypto::sha256(&tuple).ok()?;
+    Some(hex_lower(&digest))
+}
+
 pub(crate) fn refresh_token(auth: &Value) -> &str {
     auth.get("tokens")
         .and_then(|t| t.get("refresh_token"))
@@ -225,6 +284,46 @@ mod tests {
         let normalized = normalize(&flat).unwrap();
         assert_eq!(normalized["tokens"]["refresh_token"], "r2");
         assert!(normalize(&json!({"hello": 1})).is_err());
+    }
+
+    #[test]
+    fn renderer_owner_hashes_identity_tuple_and_rejects_contradictions() {
+        let claims = json!({
+            "email": "fixture@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-fixture",
+                "chatgpt_user_id": "user-fixture"
+            }
+        });
+        let jwt = fixture_jwt(&claims);
+        let auth = normalize(&json!({"tokens": {
+            "access_token": jwt, "id_token": jwt, "refresh_token": "r", "account_id": "acct-fixture"
+        }}))
+        .unwrap();
+        let expected = {
+            let bytes = serde_json::to_vec(&["user-fixture", "acct-fixture"]).unwrap();
+            hex_lower(&crate::core::crypto::sha256(&bytes).unwrap())
+        };
+        assert_eq!(renderer_owner(&auth).as_deref(), Some(expected.as_str()));
+        assert_eq!(expected.len(), 64);
+
+        // 缺少账号声明、令牌结构异常或两组标识冲突时不猜 owner，由调用方降级。
+        let no_claim = fixture_jwt(&json!({"email": "fixture@example.com"}));
+        let missing = normalize(&json!({"tokens": {"access_token": no_claim}})).unwrap();
+        assert!(renderer_owner(&missing).is_none());
+        let other = fixture_jwt(&json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-other", "chatgpt_user_id": "user-fixture"
+            }
+        }));
+        let conflict = normalize(&json!({"tokens": {
+            "access_token": jwt, "id_token": other, "refresh_token": "r", "account_id": "acct-fixture"
+        }}))
+        .unwrap();
+        assert!(renderer_owner(&conflict).is_none());
+        let malformed =
+            normalize(&json!({"tokens": {"access_token": "a.b", "refresh_token": "r"}})).unwrap();
+        assert!(renderer_owner(&malformed).is_none());
     }
 
     #[test]

@@ -45,7 +45,8 @@ fn fixture(name: &str) -> (TempDir, WorkBuddy) {
         program_dirs: Vec::new(),
         state: dir.0.join("state"),
     };
-    let platform = WorkBuddy::from_locations(locations, Edition::China);
+    let mut platform = WorkBuddy::from_locations(locations, Edition::China);
+    platform.fixture_preserve_sessions = Some(false);
     (dir, platform)
 }
 
@@ -513,4 +514,131 @@ fn intermediate_failure_restores_first_changed_file_without_spawning() {
     assert_eq!(fs::read(wb.store.auth_path()).unwrap(), original);
     assert!(!marker.exists());
     assert!(!recovery(&wb).exists());
+}
+
+fn create_preserve_sessions_db(wb: &WorkBuddy, source: &str, target: &str) -> PathBuf {
+    use super::sqlite::{Conn, OPEN_CREATE, OPEN_READ_WRITE, Param};
+    let path = wb.locations.data_dir(Edition::China).join("workbuddy.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = Conn::open(&path, OPEN_READ_WRITE | OPEN_CREATE).unwrap();
+    let columns = super::sessions::SESSION_COLUMNS
+        .iter()
+        .map(|name| match *name {
+            "id" => "\"id\" TEXT PRIMARY KEY NOT NULL".to_string(),
+            "user_id" | "transport" => format!("\"{name}\" TEXT NOT NULL"),
+            "deleted_at" => "\"deleted_at\" INTEGER".to_string(),
+            _ => format!("\"{name}\" TEXT"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    conn.exec(&format!("CREATE TABLE sessions ({columns})"))
+        .unwrap();
+    conn.exec("CREATE TABLE spaces (id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL)")
+        .unwrap();
+    for (space, owner) in [("sp-source", source), ("sp-target", target)] {
+        conn.execute(
+            "INSERT INTO spaces (id, user_id) VALUES (?1, ?2)",
+            &[Param::Text(space), Param::Text(owner)],
+        )
+        .unwrap();
+    }
+    for (session, owner, space) in [
+        ("s-source", source, "sp-source"),
+        ("s-target", target, "sp-target"),
+    ] {
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, transport, deleted_at, space_id) \
+             VALUES (?1, ?2, 'local', NULL, ?3)",
+            &[Param::Text(session), Param::Text(owner), Param::Text(space)],
+        )
+        .unwrap();
+    }
+    path
+}
+
+fn session_uid(path: &std::path::Path, id: &str) -> Option<String> {
+    use super::sqlite::{Conn, OPEN_READ_ONLY, Param};
+    let conn = Conn::open(path, OPEN_READ_ONLY).ok()?;
+    conn.query(
+        "SELECT user_id FROM sessions WHERE id = ?1",
+        &[Param::Text(id)],
+    )
+    .ok()?
+    .first()?
+    .first()?
+    .text()
+    .map(str::to_owned)
+}
+
+#[test]
+fn preserve_sessions_setting_records_owner_and_repairs_drift_on_switch() {
+    let (_dir, mut wb) = fixture("preserve-switch");
+    let target = credential("target", "fixture-token-1", "目标");
+    let current = credential("source", "fixture-token-2", "起点");
+    write_auth(&wb, &target);
+    wb.store.sync_current(false).unwrap();
+    write_auth(&wb, &current);
+    let db_path = create_preserve_sessions_db(&wb, "source", "target");
+    set_client(&mut wb, stopped, || Ok(()));
+    let archive = super::sessions::archive_path(&wb.locations);
+    let backups = super::sessions::backups_dir(&wb.locations);
+
+    // 默认关闭：不创建档案也不备份。
+    wb.switch("target").unwrap();
+    assert!(!archive.exists());
+    assert!(!backups.exists());
+    wb.switch("source").unwrap();
+
+    // 开启后：切号前捕获并备份，切号后把本地会话归位到档案 owner。
+    wb.fixture_preserve_sessions = Some(true);
+    wb.switch("target").unwrap();
+    assert!(archive.is_file());
+    assert_eq!(fs::read_dir(&backups).unwrap().count(), 1);
+    assert_eq!(session_uid(&db_path, "s-target").as_deref(), Some("target"));
+    assert_eq!(session_uid(&db_path, "s-source").as_deref(), Some("source"));
+
+    // 模拟别的工具把 target 的会话改挂到 source；切回 source 时应由档案 owner 归位。
+    {
+        use super::sqlite::{Conn, OPEN_READ_WRITE, Param};
+        let conn = Conn::open(&db_path, OPEN_READ_WRITE).unwrap();
+        conn.execute(
+            "UPDATE sessions SET user_id = ?1 WHERE id = ?2",
+            &[Param::Text("source"), Param::Text("s-target")],
+        )
+        .unwrap();
+    }
+    wb.switch("source").unwrap();
+    assert_eq!(session_uid(&db_path, "s-target").as_deref(), Some("target"));
+    assert_eq!(session_uid(&db_path, "s-source").as_deref(), Some("source"));
+    assert_eq!(fs::read_dir(&backups).unwrap().count(), 2);
+    let status: serde_json::Value =
+        serde_json::from_slice(&fs::read(super::sessions::status_path(&wb.locations)).unwrap())
+            .unwrap();
+    assert_eq!(status["ok"], true);
+}
+
+#[test]
+fn preserve_sessions_failures_degrade_to_ordinary_switch() {
+    let (_dir, mut wb) = fixture("preserve-degrade");
+    let target = credential("target", "fixture-token-1", "目标");
+    let current = credential("source", "fixture-token-2", "起点");
+    write_auth(&wb, &target);
+    wb.store.sync_current(false).unwrap();
+    write_auth(&wb, &current);
+    set_client(&mut wb, stopped, || Ok(()));
+    wb.fixture_preserve_sessions = Some(true);
+
+    // 客户端会话库不存在：会话保留失败，但登录切换照常完成并留下简短结果。
+    wb.switch("target").unwrap();
+    assert_eq!(fs::read(wb.store.auth_path()).unwrap(), target);
+    assert!(!super::sessions::archive_path(&wb.locations).exists());
+    let status: serde_json::Value =
+        serde_json::from_slice(&fs::read(super::sessions::status_path(&wb.locations)).unwrap())
+            .unwrap();
+    assert_eq!(status["ok"], false);
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|text| text.contains("未找到客户端会话数据库"))
+    );
 }

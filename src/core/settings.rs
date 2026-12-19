@@ -1,0 +1,367 @@
+//! 应用级设置：账号联系方式脱敏与 Codex 专用选项。
+//! 非敏感，以 JSON 保存在 `%USERPROFILE%\.cadt-perch\settings.json`；读取失败时按默认值。
+
+use super::secret;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::PathBuf};
+
+const VERSION: u8 = 1;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_warmup_interval() -> u64 {
+    30
+}
+
+fn default_warmup_start() -> String {
+    "06:00".to_owned()
+}
+
+fn default_warmup_end() -> String {
+    "22:00".to_owned()
+}
+
+/// 把 "H:MM"/"HH:MM" 规整成补零形式；格式不对时回到给定默认值。
+fn normalize_clock(text: &str, fallback: fn() -> String) -> String {
+    parse_clock(text)
+        .map(|(hour, minute)| format!("{hour:02}:{minute:02}"))
+        .unwrap_or_else(fallback)
+}
+
+fn default_reminder_time() -> String {
+    "10:00".to_owned()
+}
+
+fn default_background_refresh() -> u64 {
+    60
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub version: u8,
+    pub mask_contacts: bool,
+    /// Codex 切桌面账号时把当前账号的本地项目/会话状态复制给目标账号（默认开启）。
+    #[serde(default = "default_true")]
+    pub codex_preserve_sessions: bool,
+    /// 定时自动预热 Codex 桌面账号；会发送真实请求，默认关闭。
+    #[serde(default)]
+    pub codex_auto_warmup: bool,
+    /// 自动预热的检查间隔（分钟），范围 5–1440。
+    #[serde(default = "default_warmup_interval")]
+    pub codex_auto_warmup_interval_minutes: u64,
+    /// 自动预热只在限定的本地时段内进行（默认 06:00–22:00，允许跨午夜）；默认不限制。
+    #[serde(default)]
+    pub codex_auto_warmup_schedule: bool,
+    /// 限定自动预热的开始时间（"HH:MM"，本地时间）。
+    #[serde(default = "default_warmup_start")]
+    pub codex_auto_warmup_start: String,
+    /// 限定自动预热的结束时间（"HH:MM"，本地时间）；早于开始时间表示跨午夜。
+    #[serde(default = "default_warmup_end")]
+    pub codex_auto_warmup_end: String,
+    /// 参与自动预热的 Codex 桌面账号 id：`None` 表示从未配置（默认全部参与），`Some(空)` 表示一个都不预热。
+    #[serde(default)]
+    pub codex_auto_warmup_accounts: Option<Vec<String>>,
+    /// WorkBuddy 切号时按本地归属档案保留会话（实验，默认关闭）。
+    #[serde(default)]
+    pub workbuddy_preserve_sessions: bool,
+    /// 开机自启并直接收进托盘：在「启动」文件夹放快捷方式，不写注册表。
+    #[serde(default)]
+    pub autostart: bool,
+    /// 活动提醒：每天在 `reminder_time` 提醒可领项，并对临近结束的活动套餐提醒；默认关闭。
+    #[serde(default)]
+    pub reminders: bool,
+    /// 每日提醒的本地时间（"HH:MM"）。
+    #[serde(default = "default_reminder_time")]
+    pub reminder_time: String,
+    /// 后台刷新全部平台额度的间隔（分钟）：0 关闭，否则 15–360；供托盘摘要与提醒使用。
+    #[serde(default = "default_background_refresh")]
+    pub background_refresh_minutes: u64,
+}
+
+/// 解析 "H:MM" 或 "HH:MM"；只认 24 小时制的纯数字。
+pub fn parse_clock(text: &str) -> Option<(u8, u8)> {
+    let (hour, minute) = text.trim().split_once(':')?;
+    if hour.is_empty()
+        || minute.len() != 2
+        || !hour
+            .bytes()
+            .chain(minute.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour = hour.parse::<u8>().ok()?;
+    let minute = minute.parse::<u8>().ok()?;
+    (hour < 24 && minute < 60).then_some((hour, minute))
+}
+
+impl Settings {
+    pub fn normalized(mut self) -> Self {
+        self.codex_auto_warmup_interval_minutes =
+            self.codex_auto_warmup_interval_minutes.clamp(5, 1440);
+        if self.background_refresh_minutes != 0 {
+            self.background_refresh_minutes = self.background_refresh_minutes.clamp(15, 360);
+        }
+        self.reminder_time = parse_clock(&self.reminder_time)
+            .map(|(hour, minute)| format!("{hour:02}:{minute:02}"))
+            .unwrap_or_else(default_reminder_time);
+        self.codex_auto_warmup_start =
+            normalize_clock(&self.codex_auto_warmup_start, default_warmup_start);
+        self.codex_auto_warmup_end =
+            normalize_clock(&self.codex_auto_warmup_end, default_warmup_end);
+        if let Some(ids) = &mut self.codex_auto_warmup_accounts {
+            // 去空白、去重并排序，调度与界面都不再依赖用户勾选的先后顺序。
+            for id in ids.iter_mut() {
+                *id = id.trim().to_owned();
+            }
+            ids.retain(|id| !id.is_empty());
+            ids.sort();
+            ids.dedup();
+        }
+        self
+    }
+
+    /// 每日提醒时间换算成当天的分钟数；格式不对时为 None（normalized 之后不会发生）。
+    pub fn reminder_minute_of_day(&self) -> Option<u32> {
+        parse_clock(&self.reminder_time)
+            .map(|(hour, minute)| u32::from(hour) * 60 + u32::from(minute))
+    }
+
+    /// 限定的自动预热时段换算成当天分钟数 (start, end)；格式不对时回到默认 06:00–22:00。
+    pub fn warmup_window(&self) -> (u32, u32) {
+        let minutes = |text: &str, fallback: (u32, u32)| {
+            parse_clock(text)
+                .map(|(hour, minute)| u32::from(hour) * 60 + u32::from(minute))
+                .unwrap_or(fallback.0 * 60 + fallback.1)
+        };
+        (
+            minutes(&self.codex_auto_warmup_start, (6, 0)),
+            minutes(&self.codex_auto_warmup_end, (22, 0)),
+        )
+    }
+}
+
+/// 本地时间 `minute`（当天分钟数）是否落在 `[start, end)` 内。
+/// `start == end` 视为全天；`start > end` 表示跨午夜（如 22:00–06:00）。
+pub fn in_daily_window(start: u32, end: u32, minute: u32) -> bool {
+    if start == end {
+        true
+    } else if start < end {
+        minute >= start && minute < end
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            mask_contacts: true,
+            codex_preserve_sessions: true,
+            codex_auto_warmup: false,
+            codex_auto_warmup_interval_minutes: default_warmup_interval(),
+            codex_auto_warmup_schedule: false,
+            codex_auto_warmup_start: default_warmup_start(),
+            codex_auto_warmup_end: default_warmup_end(),
+            codex_auto_warmup_accounts: None,
+            workbuddy_preserve_sessions: false,
+            autostart: false,
+            reminders: false,
+            reminder_time: default_reminder_time(),
+            background_refresh_minutes: default_background_refresh(),
+        }
+    }
+}
+
+fn path() -> Result<PathBuf, secret::SecretError> {
+    Ok(secret::state_dir()?.join("settings.json"))
+}
+
+/// 读取设置；文件不存在、损坏或版本不符时回到默认值。
+pub fn load() -> Settings {
+    let Ok(path) = path() else {
+        return Settings::default();
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return Settings::default();
+    };
+    match serde_json::from_slice::<Settings>(&bytes) {
+        Ok(settings) if settings.version == VERSION => settings.normalized(),
+        _ => Settings::default(),
+    }
+}
+
+/// 原子写入设置文件。
+pub fn save(settings: &Settings) -> Result<(), secret::SecretError> {
+    let path = path()?;
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|_| secret::SecretError::Write)?;
+    secret::write_atomic(&path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_masked_and_round_trips_file_contents() {
+        let settings = Settings::default();
+        assert!(settings.mask_contacts);
+        assert!(settings.codex_preserve_sessions);
+        assert!(!settings.codex_auto_warmup);
+        assert_eq!(settings.codex_auto_warmup_interval_minutes, 30);
+        assert!(!settings.workbuddy_preserve_sessions);
+        let bytes = serde_json::to_vec_pretty(&settings).unwrap();
+        let back: Settings = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, settings);
+
+        let off = Settings {
+            mask_contacts: false,
+            codex_preserve_sessions: false,
+            codex_auto_warmup: true,
+            codex_auto_warmup_interval_minutes: 15,
+            workbuddy_preserve_sessions: true,
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
+        assert_eq!(back, off);
+        // 旧版只写了脱敏字段的文件仍可读取，新增项取默认值。
+        let legacy: Settings =
+            serde_json::from_slice(br#"{"version":1,"mask_contacts":false}"#).unwrap();
+        assert!(!legacy.mask_contacts);
+        assert!(legacy.codex_preserve_sessions);
+        assert!(!legacy.codex_auto_warmup);
+        assert_eq!(legacy.codex_auto_warmup_interval_minutes, 30);
+        assert!(!legacy.workbuddy_preserve_sessions);
+        // 未知字段仍视为损坏配置。
+        let unknown: Result<Settings, _> =
+            serde_json::from_slice(br#"{"version":1,"mask_contacts":true,"other":true}"#);
+        assert!(unknown.is_err());
+        // 间隔越界时夹回安全范围。
+        let clamped = Settings {
+            codex_auto_warmup_interval_minutes: 0,
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(clamped.codex_auto_warmup_interval_minutes, 5);
+    }
+
+    #[test]
+    fn background_and_reminder_settings_default_off_and_normalize() {
+        let settings = Settings::default();
+        assert!(!settings.autostart);
+        assert!(!settings.reminders);
+        assert_eq!(settings.reminder_minute_of_day(), Some(600));
+        assert_eq!(settings.background_refresh_minutes, 60);
+        // 旧文件没有这些字段：取默认值，不会整体回退（否则会丢掉脱敏等已有设置）。
+        let legacy: Settings = serde_json::from_slice(
+            br#"{"version":1,"mask_contacts":false,"workbuddy_preserve_sessions":true}"#,
+        )
+        .unwrap();
+        assert!(!legacy.mask_contacts);
+        assert!(legacy.workbuddy_preserve_sessions);
+        assert!(!legacy.autostart && !legacy.reminders);
+        assert_eq!(legacy.background_refresh_minutes, 60);
+        let tuned = Settings {
+            background_refresh_minutes: 5,
+            reminder_time: "9:5".to_owned(),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(tuned.background_refresh_minutes, 15);
+        assert_eq!(tuned.reminder_time, "10:00");
+        let evening = Settings {
+            background_refresh_minutes: 0,
+            reminder_time: "23:30".to_owned(),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(
+            evening.background_refresh_minutes, 0,
+            "0 表示关闭，不夹到 15"
+        );
+        assert_eq!(evening.reminder_minute_of_day(), Some(23 * 60 + 30));
+        let padded = Settings {
+            reminder_time: "9:05".to_owned(),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(padded.reminder_time, "09:05");
+    }
+
+    #[test]
+    fn warmup_schedule_and_accounts_default_off_and_normalize() {
+        let settings = Settings::default();
+        assert!(!settings.codex_auto_warmup_schedule);
+        assert_eq!(settings.codex_auto_warmup_start, "06:00");
+        assert_eq!(settings.codex_auto_warmup_end, "22:00");
+        assert_eq!(settings.warmup_window(), (6 * 60, 22 * 60));
+        assert_eq!(
+            settings.codex_auto_warmup_accounts, None,
+            "未配置即全部参与"
+        );
+
+        // 旧文件没有这些字段：取默认值，不会整体回退。
+        let legacy: Settings = serde_json::from_slice(
+            br#"{"version":1,"mask_contacts":true,"codex_auto_warmup":true}"#,
+        )
+        .unwrap();
+        assert!(legacy.codex_auto_warmup);
+        assert!(!legacy.codex_auto_warmup_schedule);
+        assert_eq!(legacy.warmup_window(), (360, 1320));
+        assert_eq!(legacy.codex_auto_warmup_accounts, None);
+
+        // 显式空列表（一个都没勾）与“未配置”必须区分开。
+        let none_selected = Settings {
+            codex_auto_warmup_schedule: true,
+            codex_auto_warmup_accounts: Some(Vec::new()),
+            ..Settings::default()
+        };
+        let back: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&none_selected).unwrap()).unwrap();
+        assert_eq!(back.codex_auto_warmup_accounts, Some(Vec::new()));
+
+        // 时间规整为补零形式；格式不对时回到默认值；账号列表去掉空白项并排序去重。
+        let tuned = Settings {
+            codex_auto_warmup_start: "9:05".to_owned(),
+            codex_auto_warmup_end: "25:00".to_owned(),
+            codex_auto_warmup_accounts: Some(vec![
+                "cxa-b".to_owned(),
+                " cxa-a ".to_owned(),
+                "cxa-b".to_owned(),
+                "   ".to_owned(),
+            ]),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(tuned.codex_auto_warmup_start, "09:05");
+        assert_eq!(tuned.codex_auto_warmup_end, "22:00");
+        assert_eq!(
+            tuned.codex_auto_warmup_accounts,
+            Some(vec!["cxa-a".to_owned(), "cxa-b".to_owned()])
+        );
+    }
+
+    #[test]
+    fn daily_window_is_half_open_and_supports_crossing_midnight() {
+        // 06:00–22:00：[06:00, 22:00)。
+        assert!(!in_daily_window(360, 1320, 359));
+        assert!(in_daily_window(360, 1320, 360));
+        assert!(in_daily_window(360, 1320, 1319));
+        assert!(!in_daily_window(360, 1320, 1320));
+        // 22:00–06:00：跨午夜。
+        assert!(in_daily_window(1320, 360, 1320));
+        assert!(in_daily_window(1320, 360, 23 * 60 + 59));
+        assert!(in_daily_window(1320, 360, 0));
+        assert!(in_daily_window(1320, 360, 359));
+        assert!(!in_daily_window(1320, 360, 360));
+        assert!(!in_daily_window(1320, 360, 600));
+        // 起止相同视为全天。
+        assert!(in_daily_window(0, 0, 0));
+        assert!(in_daily_window(720, 720, 720));
+        assert!(in_daily_window(720, 720, 0));
+    }
+}

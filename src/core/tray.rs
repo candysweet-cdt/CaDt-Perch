@@ -3,15 +3,17 @@
 //! 托盘图标在独立线程的消息循环里维护，不阻塞 egui 渲染帧；托盘线程只通过
 //! 原子标志和窗口消息与主线程交互，不持有 egui 上下文。
 
+use super::tray_badge;
 use std::{
     mem::size_of,
     ptr,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -19,16 +21,16 @@ use windows_sys::Win32::{
     UI::{
         Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-            NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-            TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-            WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-            WS_OVERLAPPED,
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+            DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
+            LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE,
+            WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+            WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -42,8 +44,41 @@ const TRAY_UID: u32 = 1;
 const ICON_RESOURCE_ID: usize = 1;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const NOTIFY_HIDDEN: u32 = WM_APP + 2;
+/// 显示一条通用气泡；正文放在 PENDING_NOTICE 里，由托盘线程取走。
+const NOTIFY_GENERIC: u32 = WM_APP + 3;
+/// 托盘提示文字或角标状态变化。
+const SET_SUMMARY: u32 = WM_APP + 4;
 const CMD_SHOW: usize = 1;
 const CMD_EXIT: usize = 2;
+/// 两次气泡之间的最小间隔，避免后台任务连续触发时刷屏。
+const NOTICE_GAP: Duration = Duration::from_secs(5);
+/// 同一条正文在这段时间内不重复弹出。
+const NOTICE_DEDUP: Duration = Duration::from_secs(600);
+/// 排队的气泡上限，超出时丢掉最早的。
+const NOTICE_QUEUE_LIMIT: usize = 3;
+
+/// 角标配色；由界面令牌在安装托盘时传入，核心层不自带颜色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BadgeColors {
+    pub dot: [u8; 3],
+    pub ring: [u8; 3],
+}
+
+/// 托盘图标的角标状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Badge {
+    #[default]
+    None,
+    /// 有可领取项，或账号需要重新登录。
+    Attention,
+}
+
+/// 托盘提示文字与角标；主线程写、托盘线程读。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Summary {
+    tip: String,
+    badge: Badge,
+}
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -56,6 +91,17 @@ static HIDDEN_NOTICE_SENT: AtomicBool = AtomicBool::new(false);
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// 唤醒主线程 egui 重绘的回调；窗口隐藏时 eframe 仍会为该重绘执行一帧并处理视图命令。
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static BADGE_COLORS: Mutex<Option<BadgeColors>> = Mutex::new(None);
+static SUMMARY: Mutex<Summary> = Mutex::new(Summary {
+    tip: String::new(),
+    badge: Badge::None,
+});
+static NOTICE_QUEUE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static NOTICE_SEEN: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+static LAST_NOTICE: Mutex<Option<Instant>> = Mutex::new(None);
+static PENDING_NOTICE: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// 合成出的角标图标；只由托盘线程创建与销毁。
+static BADGE_ICON: AtomicIsize = AtomicIsize::new(0);
 
 /// 托盘图标句柄；进程退出时由 `Tray::drop` 关闭托盘窗口并等待线程结束。
 pub(crate) struct Tray {
@@ -94,11 +140,16 @@ pub(crate) fn exit_requested() -> bool {
 }
 
 /// 启动托盘线程并为 `main_hwnd` 安装托盘图标；失败返回 None，调用方保留原有关闭行为。
-pub(crate) fn install(main_hwnd: isize, wake: Box<dyn Fn() + Send + Sync>) -> Option<Tray> {
+pub(crate) fn install(
+    main_hwnd: isize,
+    wake: Box<dyn Fn() + Send + Sync>,
+    badge: BadgeColors,
+) -> Option<Tray> {
     if main_hwnd == 0 {
         return None;
     }
     MAIN_HWND.store(main_hwnd, Ordering::SeqCst);
+    *lock(&BADGE_COLORS) = Some(badge);
     let _ = WAKE.set(wake);
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();
     let join = thread::Builder::new()
@@ -155,6 +206,145 @@ fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
         hWnd: hwnd,
         uID: TRAY_UID,
         ..Default::default()
+    }
+}
+
+/// 共享状态可能在中途被持锁线程遗弃；中毒的锁按原值继续使用，不影响托盘其余功能。
+fn lock<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 向托盘窗口投递自定义消息；窗口尚未建好或正在销毁时什么也不做。
+fn post(message: u32) {
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        // SAFETY: hwnd 是托盘线程创建的窗口，只投递自定义消息唤醒它的消息循环。
+        unsafe {
+            PostMessageW(hwnd as HWND, message, 0, 0);
+        }
+    }
+}
+
+/// 排队一条托盘气泡；同一条正文在 NOTICE_DEDUP 内不重复。真正的弹出由 [`flush`] 按间隔放行，
+/// 后台任务连续触发时不会刷屏。
+pub(crate) fn notify(title: &str, body: &str) {
+    if !ACTIVE.load(Ordering::SeqCst) || body.trim().is_empty() {
+        return;
+    }
+    {
+        let mut seen = lock(&NOTICE_SEEN);
+        let now = Instant::now();
+        seen.retain(|(_, at)| now.duration_since(*at) < NOTICE_DEDUP);
+        if seen.iter().any(|(text, _)| text == body) {
+            return;
+        }
+        seen.push((body.to_owned(), now));
+    }
+    let mut queue = lock(&NOTICE_QUEUE);
+    if queue.len() >= NOTICE_QUEUE_LIMIT {
+        queue.remove(0);
+    }
+    queue.push((title.to_owned(), body.to_owned()));
+}
+
+/// 每帧调用：距上一条气泡足够久时放出下一条。
+pub(crate) fn flush() {
+    if !ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let ready = lock(&LAST_NOTICE)
+        .as_ref()
+        .is_none_or(|at| at.elapsed() >= NOTICE_GAP);
+    if !ready {
+        return;
+    }
+    let next = lock(&NOTICE_QUEUE).pop();
+    let Some(next) = next else {
+        return;
+    };
+    *lock(&LAST_NOTICE) = Some(Instant::now());
+    *lock(&PENDING_NOTICE) = Some(next);
+    post(NOTIFY_GENERIC);
+}
+
+/// 更新托盘提示文字与角标；内容没变时不打扰托盘线程。
+pub(crate) fn set_summary(tip: &str, badge: Badge) {
+    let next = Summary {
+        tip: tip.trim().to_owned(),
+        badge,
+    };
+    {
+        let mut current = lock(&SUMMARY);
+        if *current == next {
+            return;
+        }
+        *current = next;
+    }
+    if ACTIVE.load(Ordering::SeqCst) {
+        post(SET_SUMMARY);
+    }
+}
+
+/// 只在托盘线程调用：按当前摘要取图标；角标图标首次用到时合成并缓存。
+fn icon_for_current() -> HICON {
+    let base = TRAY_ICON.load(Ordering::SeqCst) as HICON;
+    if lock(&SUMMARY).badge == Badge::None {
+        return base;
+    }
+    let cached = BADGE_ICON.load(Ordering::SeqCst) as HICON;
+    if !cached.is_null() {
+        return cached;
+    }
+    let Some(colors) = *lock(&BADGE_COLORS) else {
+        return base;
+    };
+    match tray_badge::compose(base, colors.dot, colors.ring) {
+        Some(icon) => {
+            BADGE_ICON.store(icon as isize, Ordering::SeqCst);
+            icon
+        }
+        None => base,
+    }
+}
+
+fn apply_summary(hwnd: HWND) {
+    let summary = lock(&SUMMARY).clone();
+    let mut nid = base_nid(hwnd);
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = icon_for_current();
+    copy_wide(
+        &mut nid.szTip,
+        if summary.tip.is_empty() {
+            TIP
+        } else {
+            &summary.tip
+        },
+    );
+    // SAFETY: 只更新提示文字与图标，不改变回调与窗口。
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn show_notice(hwnd: HWND, title: &str, body: &str) {
+    let mut nid = base_nid(hwnd);
+    nid.uFlags = NIF_INFO;
+    copy_wide(&mut nid.szInfoTitle, title);
+    copy_wide(&mut nid.szInfo, body);
+    nid.dwInfoFlags = NIIF_INFO;
+    // SAFETY: 与 show_hidden_notice 相同，只投递一次气泡。
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn destroy_badge_icon() {
+    let icon = BADGE_ICON.swap(0, Ordering::SeqCst) as HICON;
+    if !icon.is_null() {
+        // SAFETY: 该图标由 tray_badge::compose 创建，只在这里销毁一次。
+        unsafe {
+            DestroyIcon(icon);
+        }
     }
 }
 
@@ -233,8 +423,16 @@ fn add_icon(hwnd: HWND) -> bool {
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_CALLBACK;
-    nid.hIcon = TRAY_ICON.load(Ordering::SeqCst) as HWND;
-    copy_wide(&mut nid.szTip, TIP);
+    nid.hIcon = icon_for_current();
+    let summary = lock(&SUMMARY).clone();
+    copy_wide(
+        &mut nid.szTip,
+        if summary.tip.is_empty() {
+            TIP
+        } else {
+            &summary.tip
+        },
+    );
     // SAFETY: nid 字段已按 NOTIFYICONDATAW 约定初始化，指针字段指向本进程资源。
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
 }
@@ -326,6 +524,8 @@ unsafe extern "system" fn tray_wnd_proc(
             match event {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                // 点击气泡等同点击托盘图标：把主窗口带回来。
+                NIN_BALLOONUSERCLICK => show_main_window(),
                 _ => {}
             }
             0
@@ -342,8 +542,19 @@ unsafe extern "system" fn tray_wnd_proc(
             show_hidden_notice(hwnd);
             0
         }
+        NOTIFY_GENERIC => {
+            if let Some((title, body)) = lock(&PENDING_NOTICE).take() {
+                show_notice(hwnd, &title, &body);
+            }
+            0
+        }
+        SET_SUMMARY => {
+            apply_summary(hwnd);
+            0
+        }
         WM_CLOSE => {
             remove_icon(hwnd);
+            destroy_badge_icon();
             // SAFETY: hwnd 属于本线程；销毁后消息循环经 WM_DESTROY 退出。
             unsafe {
                 DestroyWindow(hwnd);

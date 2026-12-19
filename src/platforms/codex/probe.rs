@@ -5,7 +5,7 @@ use super::{
     terminal,
     transport::{self, Channel, ReadError},
 };
-use crate::core::model::Usage;
+use crate::core::model::{Usage, UsageWindow};
 use std::{
     io::{Read, Write},
     os::windows::{
@@ -210,6 +210,7 @@ pub(super) fn explain(error: ReadError) -> &'static str {
 }
 pub(super) fn view(snapshot: Snapshot, at: SystemTime) -> Usage {
     let mut lines = Vec::new();
+    let mut windows = Vec::new();
     let mut ttl = at.checked_add(Duration::from_secs(300)).unwrap_or(at);
     let mut exhausted = false;
     for b in snapshot.buckets {
@@ -226,10 +227,19 @@ pub(super) fn view(snapshot: Snapshot, at: SystemTime) -> Usage {
                 .unwrap_or_else(|| "剩余未知".into());
             let mut line = format!("{name} · {window}：{percent}");
             exhausted |= w.used_percent == Some(100);
-            if let Some(reset) = w
+            let reset = w
                 .resets_at
-                .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)))
-            {
+                .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+            // “查询时距重置 N 分钟”是写死的快照；结构化窗口让界面按当前时间换算。
+            windows.push(UsageWindow {
+                label: format!("{name} · {window}"),
+                line: lines.len(),
+                remaining_percent: w.used_percent.map(|n| (100 - n) as f64),
+                seconds: w.window_duration_mins.map(u64::from).map(|m| m * 60),
+                resets_at: reset,
+                ..Default::default()
+            });
+            if let Some(reset) = reset {
                 ttl = ttl.min(reset);
                 if let Ok(left) = reset.duration_since(at) {
                     line += &format!("（查询时距重置 {} 分钟）", left.as_secs().div_ceil(60));
@@ -258,6 +268,7 @@ pub(super) fn view(snapshot: Snapshot, at: SystemTime) -> Usage {
     }
     Usage {
         lines,
+        windows,
         observed_at: at,
         valid_until: ttl,
         exhausted,

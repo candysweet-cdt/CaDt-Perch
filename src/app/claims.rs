@@ -840,6 +840,7 @@ mod tests {
             current: id == "a1",
             last_started_at: None,
             source: crate::core::model::AccountSource::Desktop,
+            auth_platform: None,
         }
     }
 
@@ -999,6 +1000,23 @@ mod tests {
             claim_flow: ClaimFlow::default(),
             auto_next_probe: BTreeMap::new(),
             auto_last_attempt: BTreeMap::new(),
+            settings: crate::core::settings::Settings::default(),
+            settings_error: None,
+            codex_auto_warmup_next: BTreeMap::new(),
+            codex_auto_warmup_inflight: None,
+            codex_auto_warmup_status: None,
+            preserve_status: None,
+            history: None,
+            background: crate::app::background::State::default(),
+            proxy_pool: Vec::new(),
+            proxy_pool_at: None,
+            proxy_pool_updated: None,
+            proxy_pool_loading: false,
+            autostart_loading: false,
+            backup: None,
+            bindings: Default::default(),
+            tunnel: Default::default(),
+            update: Default::default(),
         };
         let commands = app.workbench.refresh();
         let request = commands[0].request();

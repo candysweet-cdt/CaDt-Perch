@@ -137,6 +137,14 @@ impl AccountStore {
     pub(crate) fn live_path(&self) -> PathBuf {
         self.home.join(".codex").join("auth.json")
     }
+    /// `~/.codex`：桌面端 auth.json 与会话状态文件所在目录。
+    pub(crate) fn codex_home(&self) -> PathBuf {
+        self.home.join(".codex")
+    }
+    /// 栖木保存的 Codex 状态目录（清单、快照与切号留档）。
+    pub(crate) fn state_root(&self) -> PathBuf {
+        self.root()
+    }
 
     fn load(&self) -> Result<Manifest, PlatformError> {
         let path = self.manifest_path();
@@ -206,12 +214,13 @@ impl AccountStore {
         Account {
             id: meta.id.clone(),
             label: meta.label.clone(),
-            detail: crate::core::model::mask_email(&meta.email),
+            detail: meta.email.trim().to_string(),
             current,
             last_started_at: meta
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
             source: AccountSource::Desktop,
+            auth_platform: None,
         }
     }
 
@@ -624,6 +633,18 @@ impl AccountStore {
         let mut next = auth.clone();
         super::desktop_api::refresh(self, id, &mut next)?;
         Ok(next)
+    }
+
+    /// 只读查询一个账号的额度窗口（令牌临近过期时照常刷新并写回），供反代“按余量”排序；
+    /// 需要重新登录或读不到时返回空，不把它当成 0。
+    pub(crate) fn proxy_quota(
+        &self,
+        id: &str,
+    ) -> Result<Vec<crate::core::model::UsageWindow>, PlatformError> {
+        match super::desktop_api::refresh_credits(self, id)? {
+            crate::core::model::CreditsState::Usage(usage) => Ok(usage.windows),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 

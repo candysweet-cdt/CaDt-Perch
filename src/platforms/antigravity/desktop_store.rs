@@ -5,7 +5,7 @@ use super::{PlatformError, desktop_credentials, desktop_credentials::WindowsVaul
 use crate::core::{
     clock,
     crypto::{self, hex_lower},
-    model::{Account, AccountSource, mask_email},
+    model::{Account, AccountSource},
     secret,
 };
 use serde::{Deserialize, Serialize};
@@ -196,12 +196,13 @@ impl AccountStore {
         Account {
             id: meta.id.clone(),
             label: meta.label.clone(),
-            detail: mask_email(&meta.email),
+            detail: meta.email.trim().to_string(),
             current,
             last_started_at: meta
                 .last_ms
                 .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
             source: AccountSource::Desktop,
+            auth_platform: None,
         }
     }
 
@@ -493,9 +494,9 @@ impl AccountStore {
         Ok(count)
     }
 
-    /// 测试与界面提示：当前登录的邮箱（不暴露令牌）。
+    /// 测试与界面提示：当前登录的邮箱原文（不暴露令牌；展示层按脱敏设置处理）。
     pub(crate) fn live_email_label(&self) -> Option<String> {
-        self.live_email().map(|email| mask_email(&email))
+        self.live_email()
     }
 }
 

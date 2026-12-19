@@ -7,7 +7,7 @@ use super::{
 };
 use crate::core::{
     clock, http,
-    model::{CreditsState, Usage},
+    model::{CreditsState, Usage, UsageWindow},
 };
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
@@ -171,9 +171,17 @@ fn prefer_gemini(entries: Vec<Entry>) -> Vec<Entry> {
     if gemini.is_empty() { entries } else { gemini }
 }
 
-fn render(entries: &[Entry], now: SystemTime) -> (Vec<String>, bool) {
+/// 文本行与结构化窗口；`exhausted` 单独返回，不借文本传递。
+struct Rendered {
+    lines: Vec<String>,
+    windows: Vec<UsageWindow>,
+    exhausted: bool,
+}
+
+fn render_parts(entries: &[Entry], now: SystemTime) -> Rendered {
     let now_secs = clock::unix_secs(now);
     let mut lines = Vec::new();
+    let mut windows = Vec::new();
     let mut exhausted = false;
     let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
@@ -191,10 +199,22 @@ fn render(entries: &[Entry], now: SystemTime) -> (Vec<String>, bool) {
         } else {
             format!("{} · {}", entry.group, entry.window)
         };
-        if let Some(reset) = entry.reset
-            && clock::unix_secs(reset) <= now_secs
-        {
+        let reset_secs = entry.reset.map(clock::unix_secs);
+        // 窗口长度只认已知的两种写法；其它保持未知，不影响展示。
+        let seconds = match entry.window.as_str() {
+            "5h" => Some(18_000),
+            "weekly" => Some(604_800),
+            _ => None,
+        };
+        if reset_secs.is_some_and(|reset| reset <= now_secs) {
             lines.push(format!("{label}：窗口已重置，刷新后更新"));
+            windows.push(UsageWindow {
+                label,
+                line: lines.len() - 1,
+                remaining_percent: Some(entry.percent),
+                seconds,
+                ..Default::default()
+            });
             continue;
         }
         if entry.percent <= 1.0 {
@@ -205,12 +225,30 @@ fn render(entries: &[Entry], now: SystemTime) -> (Vec<String>, bool) {
             .and_then(clock::local_datetime)
             .map(|time| format!(" · {time} 重置"))
             .unwrap_or_default();
+        windows.push(UsageWindow {
+            label: label.clone(),
+            line: lines.len(),
+            remaining_percent: Some(entry.percent),
+            seconds,
+            resets_at: entry.reset,
+            ..Default::default()
+        });
         lines.push(format!("{label}：剩余 {:.0}%{reset_text}", entry.percent));
     }
-    (lines, exhausted)
+    Rendered {
+        lines,
+        windows,
+        exhausted,
+    }
 }
 
-fn query(credentials: &Value) -> Result<(Vec<String>, bool), FetchError> {
+#[cfg(test)]
+fn render(entries: &[Entry], now: SystemTime) -> (Vec<String>, bool) {
+    let rendered = render_parts(entries, now);
+    (rendered.lines, rendered.exhausted)
+}
+
+fn query(credentials: &Value) -> Result<Rendered, FetchError> {
     let assist = call(
         credentials,
         "loadCodeAssist",
@@ -228,7 +266,7 @@ fn query(credentials: &Value) -> Result<(Vec<String>, bool), FetchError> {
     if entries.is_empty() {
         return Err(FetchError::Format);
     }
-    Ok(render(&prefer_gemini(entries), SystemTime::now()))
+    Ok(render_parts(&prefer_gemini(entries), SystemTime::now()))
 }
 
 pub(crate) fn refresh_credits(
@@ -255,13 +293,14 @@ pub(crate) fn refresh_credits(
         }
     }
     Ok(match result {
-        Ok((lines, exhausted)) => {
+        Ok(rendered) => {
             let now = SystemTime::now();
             CreditsState::Usage(Usage {
-                lines,
+                lines: rendered.lines,
+                windows: rendered.windows,
                 observed_at: now,
                 valid_until: now + Duration::from_secs(300),
-                exhausted,
+                exhausted: rendered.exhausted,
             })
         }
         Err(FetchError::Unauthorized) => CreditsState::NeedsLogin,

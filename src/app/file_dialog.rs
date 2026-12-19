@@ -12,6 +12,8 @@ use windows_sys::Win32::UI::{
 };
 
 const JSON_FILTER: &str = "JSON 文件\0*.json\0\0";
+const BACKUP_FILTER: &str = "栖木备份\0*.cadt-backup\0所有文件\0*.*\0\0";
+const PROGRAM_FILTER: &str = "程序\0*.exe\0所有文件\0*.*\0\0";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -45,9 +47,23 @@ fn restore_cwd(original: Option<PathBuf>) {
 }
 
 pub(crate) fn open_json() -> Result<Option<PathBuf>, PlatformError> {
+    open_file("选择账号 JSON 文件", JSON_FILTER)
+}
+
+/// 选择一个 `.cadt-backup` 文件用于恢复。
+pub(crate) fn open_backup() -> Result<Option<PathBuf>, PlatformError> {
+    open_file("选择栖木备份文件", BACKUP_FILTER)
+}
+
+/// 选择一个本机程序（公网隧道用的 cloudflared.exe）。
+pub(crate) fn open_program(dialog_title: &str) -> Result<Option<PathBuf>, PlatformError> {
+    open_file(dialog_title, PROGRAM_FILTER)
+}
+
+fn open_file(dialog_title: &str, pattern: &str) -> Result<Option<PathBuf>, PlatformError> {
     let original = std::env::current_dir().ok();
-    let title = wide("选择账号 JSON 文件");
-    let filter: Vec<u16> = JSON_FILTER.encode_utf16().collect();
+    let title = wide(dialog_title);
+    let filter: Vec<u16> = pattern.encode_utf16().collect();
     let mut buffer = vec![0u16; 32768];
     let error = {
         let mut spec = OPENFILENAMEW {
@@ -75,10 +91,24 @@ pub(crate) fn open_json() -> Result<Option<PathBuf>, PlatformError> {
 }
 
 pub(crate) fn save_json(default_name: &str) -> Result<Option<PathBuf>, PlatformError> {
+    save_file("导出账号文件", JSON_FILTER, default_name, "json")
+}
+
+/// 整库备份的保存位置；默认扩展名 `.cadt-backup`，覆盖前由系统对话框再确认一次。
+pub(crate) fn save_backup(default_name: &str) -> Result<Option<PathBuf>, PlatformError> {
+    save_file("导出整库备份", BACKUP_FILTER, default_name, "cadt-backup")
+}
+
+fn save_file(
+    dialog_title: &str,
+    pattern: &str,
+    default_name: &str,
+    ext: &str,
+) -> Result<Option<PathBuf>, PlatformError> {
     let original = std::env::current_dir().ok();
-    let title = wide("导出账号文件");
-    let filter: Vec<u16> = JSON_FILTER.encode_utf16().collect();
-    let default_ext = wide("json");
+    let title = wide(dialog_title);
+    let filter: Vec<u16> = pattern.encode_utf16().collect();
+    let default_ext = wide(ext);
     let mut buffer = vec![0u16; 32768];
     let name: Vec<u16> = default_name.encode_utf16().collect();
     if name.len() + 1 < buffer.len() {

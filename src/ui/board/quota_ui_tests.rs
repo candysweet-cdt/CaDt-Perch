@@ -30,6 +30,7 @@ fn codex_quota_button_on_compact_and_regular_only_checks_selected_profile() {
                 current: false,
                 last_started_at: None,
                 source: crate::core::model::AccountSource::Desktop,
+                auth_platform: None,
             })
             .collect();
         let followups = wb.apply(

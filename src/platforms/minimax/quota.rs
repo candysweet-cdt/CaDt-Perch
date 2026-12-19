@@ -10,7 +10,7 @@ use super::{
 };
 use crate::core::{
     crypto,
-    model::{CheckinState, ClaimOutcome, CreditsState, Usage},
+    model::{CheckinState, ClaimOutcome, CreditsState, Usage, UsageWindow},
 };
 use serde_json::Value;
 use std::{
@@ -38,7 +38,14 @@ fn parse_percent(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-fn window_text(body: &Value) -> Option<(String, bool)> {
+/// 一个套餐窗口的文本与结构化读数；两者按同一口径产出，避免展示与历史曲线对不上。
+struct WindowPart {
+    text: String,
+    window: UsageWindow,
+}
+
+/// 该接口不返回重置时间，所以 `resets_at` 恒为 None；两个窗口共用 `lines` 的第一行。
+fn window_parts(body: &Value) -> Option<(Vec<WindowPart>, bool)> {
     let rows = body.get("model_remains")?.as_array()?;
     let general = rows
         .iter()
@@ -57,6 +64,7 @@ fn window_text(body: &Value) -> Option<(String, bool)> {
             "current_interval"
         };
         let label = if weekly { "本周" } else { "5小时" };
+        let seconds = if weekly { 604_800 } else { 18_000 };
         let field = |suffix: &str| parse_percent(general.get(format!("{prefix}_{suffix}")));
         let status = general
             .get(format!("{prefix}_status"))
@@ -65,7 +73,15 @@ fn window_text(body: &Value) -> Option<(String, bool)> {
         let total = field("total_percent");
         let remaining = field("remaining_percent");
         if status == Some(3) {
-            parts.push(format!("{label}不限"));
+            parts.push(WindowPart {
+                text: format!("{label}不限"),
+                window: UsageWindow {
+                    label: label.into(),
+                    unlimited: true,
+                    seconds: Some(seconds),
+                    ..Default::default()
+                },
+            });
             continue;
         }
         if used.is_none() && remaining.is_none() && status != Some(2) {
@@ -79,18 +95,32 @@ fn window_text(body: &Value) -> Option<(String, bool)> {
         } else {
             remaining.unwrap_or(0.0).max(0.0)
         };
-        if shown <= 0.0 {
-            parts.push(format!("{label}已用尽"));
-            exhausted = true;
-        } else {
-            parts.push(format!("{label}剩 {shown:.0}%"));
-        }
+        exhausted |= shown <= 0.0;
+        parts.push(WindowPart {
+            text: if shown <= 0.0 {
+                format!("{label}已用尽")
+            } else {
+                format!("{label}剩 {shown:.0}%")
+            },
+            window: UsageWindow {
+                label: label.into(),
+                remaining_percent: Some(shown),
+                seconds: Some(seconds),
+                ..Default::default()
+            },
+        });
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some((parts.join(" · "), exhausted))
-    }
+    (!parts.is_empty()).then_some((parts, exhausted))
+}
+
+fn window_text(body: &Value) -> Option<(String, bool)> {
+    let (parts, exhausted) = window_parts(body)?;
+    let text = parts
+        .into_iter()
+        .map(|part| part.text)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some((text, exhausted))
 }
 
 fn format_number(value: f64) -> String {
@@ -106,8 +136,15 @@ fn format_number(value: f64) -> String {
     }
 }
 
+/// 套餐窗口读数：展示文本与结构化窗口一起返回。
+struct WindowReadout {
+    text: String,
+    exhausted: bool,
+    windows: Vec<UsageWindow>,
+}
+
 /// 只读查询套餐窗口百分比（认 OAuth 访问令牌）。
-fn fetch_windows(edition: Edition, token: &str) -> Result<Option<(String, bool)>, u16> {
+fn fetch_windows(edition: Edition, token: &str) -> Result<Option<WindowReadout>, u16> {
     let url = format!(
         "{}/backend/account/token_plan/remains_percent",
         auth::quota_origin(edition)
@@ -142,7 +179,21 @@ fn fetch_windows(edition: Edition, token: &str) -> Result<Option<(String, bool)>
     {
         return Ok(None);
     }
-    Ok(window_text(&body))
+    Ok(window_parts(&body).map(|(parts, exhausted)| {
+        let windows = parts
+            .iter()
+            .map(|part| part.window.clone())
+            .collect::<Vec<_>>();
+        WindowReadout {
+            text: parts
+                .into_iter()
+                .map(|part| part.text)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            exhausted,
+            windows,
+        }
+    }))
 }
 
 fn signed_headers(token: &str, body: &str) -> Result<Vec<(String, String)>, PlatformError> {
@@ -213,7 +264,11 @@ fn fetch_credit_detail(edition: Edition, token: &str) -> Option<String> {
     Some(format!("积分剩 {}", format_number(total)))
 }
 
-fn usage_from_results(windows: Option<(String, bool)>, credits: Option<String>) -> CreditsState {
+fn usage_with_windows(
+    windows: Option<(String, bool)>,
+    structured: Vec<UsageWindow>,
+    credits: Option<String>,
+) -> CreditsState {
     let observed = SystemTime::now();
     let mut lines = Vec::new();
     let mut exhausted = false;
@@ -229,10 +284,15 @@ fn usage_from_results(windows: Option<(String, bool)>, credits: Option<String>) 
     }
     CreditsState::Usage(Usage {
         lines,
+        windows: structured,
         observed_at: observed,
         valid_until: observed + USAGE_VALID,
         exhausted,
     })
+}
+
+fn usage_from_results(windows: Option<(String, bool)>, credits: Option<String>) -> CreditsState {
+    usage_with_windows(windows, Vec::new(), credits)
 }
 
 /// 按互斥规则取得可用访问令牌，必要时立即写回刷新后的令牌链。
@@ -314,7 +374,7 @@ pub(super) fn refresh_credits(
         TokenOutcome::NeedsLogin => return Ok(CreditsState::NeedsLogin),
         TokenOutcome::Unavailable(reason) => return Ok(CreditsState::Unavailable(reason)),
     };
-    let windows = match fetch_windows(store.edition, &token) {
+    let readout = match fetch_windows(store.edition, &token) {
         Ok(windows) => windows,
         Err(401) | Err(403) => return Ok(CreditsState::NeedsLogin),
         // 连不上额度服务时不再叠加第二次网络等待，交给用户稍后重试。
@@ -325,7 +385,13 @@ pub(super) fn refresh_credits(
         }
     };
     let credits = fetch_credit_detail(store.edition, &token);
-    Ok(usage_from_results(windows, credits))
+    Ok(usage_with_windows(
+        readout
+            .as_ref()
+            .map(|readout| (readout.text.clone(), readout.exhausted)),
+        readout.map(|readout| readout.windows).unwrap_or_default(),
+        credits,
+    ))
 }
 
 /// 账户网关签名请求：完整桌面端查询参数 + `yy`（URL 与时间摘要）+ `x-timestamp` / `x-signature`。
@@ -614,6 +680,17 @@ mod tests {
             window_text(&exhausted),
             Some(("5小时已用尽 · 本周剩 90%".into(), true))
         );
+        // 结构化窗口与文本同一口径：两个窗口共用第一行，接口不返回重置时间。
+        let (parts, _) = window_parts(&body).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].window.label, "5小时");
+        assert_eq!(parts[0].window.line, 0);
+        assert_eq!(parts[0].window.remaining_percent, Some(55.0));
+        assert_eq!(parts[0].window.seconds, Some(18_000));
+        assert_eq!(parts[0].window.resets_at, None);
+        assert_eq!(parts[1].window.label, "本周");
+        assert_eq!(parts[1].window.remaining_percent, Some(44.0));
+        assert_eq!(parts[1].window.seconds, Some(604_800));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use super::{
     ProxyStats, catalog, convert,
     convert::{Downstream, SseParser, Translator},
+    discovery,
     pool::{self, PoolState},
     upstream::{self, StreamingResponse},
 };
@@ -18,9 +19,10 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const UPSTREAM_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -28,6 +30,10 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 4;
 const MAX_ATTEMPTS: usize = 4;
+/// 额度刷新线程重读全部候选账号的间隔。
+const QUOTA_EVERY: Duration = Duration::from_secs(600);
+/// 读取限流响应提示时最多读出的响应体字节数。
+const RATE_LIMIT_BODY_BYTES: usize = 4096;
 
 #[derive(Clone)]
 pub(super) struct Config {
@@ -35,12 +41,22 @@ pub(super) struct Config {
     pub(super) api_key: String,
     pub(super) strategy: String,
     pub(super) home: PathBuf,
+    /// 不参与反代的账号（栖木内部标识）。
+    pub(super) excluded: Vec<String>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) stats: Arc<ProxyStats>,
     pub(super) pool: Arc<Mutex<PoolState>>,
+    /// 请求线程通知额度刷新线程尽快重读某个账号。
+    pub(super) refresh_tx: mpsc::Sender<String>,
+    /// 是否在后台同步官方 Codex 模型目录；测试中关闭，避免访问外网。
+    pub(super) sync_models: bool,
 }
 
-pub(super) fn spawn(config: Config) -> Result<JoinHandle<()>, String> {
+/// 启动监听与额度刷新线程；监听停止时刷新线程随之退出。
+pub(super) fn spawn(
+    config: Config,
+    refresh_rx: mpsc::Receiver<String>,
+) -> Result<JoinHandle<()>, String> {
     let listener = TcpListener::bind(("127.0.0.1", config.port)).map_err(|_| {
         format!(
             "无法监听 127.0.0.1:{}，端口可能被其他程序占用或权限不足。",
@@ -50,6 +66,17 @@ pub(super) fn spawn(config: Config) -> Result<JoinHandle<()>, String> {
     listener
         .set_nonblocking(true)
         .map_err(|_| "无法配置本地监听端口。".to_string())?;
+    let quota = config.clone();
+    if thread::Builder::new()
+        .name("perch-proxy-quota".into())
+        .spawn(move || quota_loop(quota, refresh_rx))
+        .is_err()
+    {
+        // 刷新线程起不来不影响转发，只是暂时没有余量数据可用于排序。
+    }
+    if config.sync_models {
+        discovery::start_refresh(config.home.clone(), Arc::clone(&config.stop));
+    }
     Ok(thread::spawn(move || {
         loop {
             if config.stop.load(Ordering::Acquire) {
@@ -259,8 +286,8 @@ fn authorized(request: &Request, cfg: &Config) -> bool {
 }
 
 fn models_json() -> String {
-    let data: Vec<Value> = catalog::MODELS
-        .iter()
+    let data: Vec<Value> = discovery::names()
+        .into_iter()
         .map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "openai"}))
         .collect();
     json!({"object": "list", "data": data}).to_string()
@@ -337,6 +364,117 @@ fn handle_connection(mut stream: TcpStream, cfg: &Config) -> std::io::Result<()>
     }
 }
 
+/// 更新账号池状态并返回闭包的结果；中毒的锁按原值继续使用，不让一次限流处理卡住请求线程。
+fn pool_update<T>(cfg: &Config, update: impl FnOnce(&mut PoolState) -> T) -> T {
+    let mut state = match cfg.pool.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    update(&mut state)
+}
+
+/// 把秒 / 毫秒时间戳或“多少秒后”换算成时刻；已经过去的时间不采纳。
+fn parse_reset(raw: &str) -> Option<Instant> {
+    let number: f64 = raw.trim().parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    // 毫秒时间戳、秒时间戳与“多少秒后”相差好几个数量级，按数量级区分。
+    if number < 1e9 {
+        let seconds = number.clamp(1.0, 3_600.0);
+        return Some(Instant::now() + Duration::from_secs_f64(seconds));
+    }
+    let seconds = if number > 1e12 {
+        number / 1000.0
+    } else {
+        number
+    };
+    let target = UNIX_EPOCH + Duration::from_secs_f64(seconds);
+    target
+        .duration_since(SystemTime::now())
+        .ok()
+        .map(|left| Instant::now() + left)
+}
+
+/// 上游限流时尽量读出“什么时候恢复”：先看已知的响应头，再看响应体里的常见字段。
+/// 这些字段没有公开文档，读不到就返回 None，由账号池按连续命中次数决定冷却时长。
+fn rate_limit_reset(mut response: StreamingResponse) -> Option<Instant> {
+    const HEADERS: [&str; 6] = [
+        "x-codex-primary-reset-at-epoch-ms",
+        "x-codex-primary-reset-at",
+        "x-codex-secondary-reset-at-epoch-ms",
+        "x-codex-secondary-reset-at",
+        "x-ratelimit-reset",
+        "retry-after",
+    ];
+    for name in HEADERS {
+        if let Some(raw) = response.header(name)
+            && let Some(at) = parse_reset(&raw)
+        {
+            return Some(at);
+        }
+    }
+    let body = response.drain(RATE_LIMIT_BODY_BYTES);
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return None;
+    };
+    for key in ["resets_at", "reset_at", "reset_time", "retry_after"] {
+        let number = match value.get(key) {
+            Some(Value::Number(number)) => number.as_f64(),
+            Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        if let Some(at) = number.and_then(|number| parse_reset(&number.to_string())) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// 反代运行期间定时读取各候选账号的额度，供“按余量”排序与界面展示。
+/// 复用账号页同一个只读查询；刚被限流的账号会被请求线程点名，立即重读一次。
+fn quota_loop(cfg: Config, refresh_rx: mpsc::Receiver<String>) {
+    let mut next = Instant::now();
+    loop {
+        if cfg.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let forced = match refresh_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(id) => Some(id),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let now = Instant::now();
+        let due = now >= next;
+        if forced.is_none() && !due {
+            continue;
+        }
+        if due {
+            next = now + QUOTA_EVERY;
+        }
+        let store = AccountStore::new(&cfg.home);
+        let ids: Vec<String> = match forced {
+            Some(id) => vec![id],
+            None => store
+                .proxy_candidates()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect(),
+        };
+        for id in ids {
+            if cfg.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(windows) = store.proxy_quota(&id)
+                && !windows.is_empty()
+            {
+                pool_update(&cfg, |state| pool::note_quota(state, &id, &windows));
+            }
+        }
+    }
+}
+
 fn handle_proxy(
     stream: &mut TcpStream,
     cfg: &Config,
@@ -361,8 +499,14 @@ fn handle_proxy(
         .as_str()
         .unwrap_or(catalog::DEFAULT_MODEL)
         .to_owned();
+    let uses_lite = discovery::is_lite_model(&model);
     let store = AccountStore::new(&cfg.home);
-    let candidates = store.proxy_candidates().unwrap_or_default();
+    let candidates: Vec<ProxyAccount> = store
+        .proxy_candidates()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|candidate| !cfg.excluded.contains(&candidate.id))
+        .collect();
     if candidates.is_empty() {
         return respond_error(
             stream,
@@ -373,13 +517,15 @@ fn handle_proxy(
         );
     }
     let session = pool::session_key(&request.headers, &body);
-    let order = {
-        let mut state = match cfg.pool.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        pool::ordered(&candidates, &cfg.strategy, session.as_deref(), &mut state)
-    };
+    let order = pool_update(cfg, |state| {
+        pool::ordered(
+            &candidates,
+            &cfg.strategy,
+            session.as_deref(),
+            state,
+            Instant::now(),
+        )
+    });
     let payload_text = payload.to_string();
     let session_id = uuid_like();
     let attempts = order.len().min(MAX_ATTEMPTS);
@@ -392,8 +538,9 @@ fn handle_proxy(
         let mut auth = candidate.auth.clone();
         let mut refreshed = false;
         loop {
-            let headers = upstream_headers(&auth, candidate, &session_id);
-            let started = upstream::start(
+            let headers = upstream_headers(&auth, candidate, &session_id, uses_lite);
+            let started = Instant::now();
+            let response = upstream::start(
                 "POST",
                 UPSTREAM_URL,
                 &headers,
@@ -401,10 +548,11 @@ fn handle_proxy(
                 10_000,
                 120_000,
             );
-            let upstream = match started {
+            let upstream = match response {
                 Ok(response) => response,
                 Err(upstream::SendError::Transport) => {
                     last_status = 502;
+                    pool_update(cfg, |state| pool::sidestep(state, &candidate.id));
                     break;
                 }
                 Err(_) => {
@@ -424,18 +572,32 @@ fn handle_proxy(
                 break;
             }
             if (200..300).contains(&status) {
-                {
-                    let mut state = match cfg.pool.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    pool::bind(&cfg.strategy, session.as_deref(), &candidate.id, &mut state);
-                }
+                pool_update(cfg, |state| {
+                    pool::recover(state, &candidate.id);
+                    pool::bind(&cfg.strategy, session.as_deref(), &candidate.id, state);
+                });
                 cfg.stats.requests.fetch_add(1, Ordering::AcqRel);
-                return deliver(stream, cfg, kind, &model, stream_wanted, upstream);
+                return deliver(
+                    stream,
+                    cfg,
+                    kind,
+                    &model,
+                    stream_wanted,
+                    upstream,
+                    &candidate.id,
+                    started,
+                );
             }
             last_status = status;
-            if status == 429 || status >= 500 || status == 408 {
+            if status == 429 {
+                // 冷却到上游给出的重置时间；没有提示就按连续命中次数拉长。
+                let until = rate_limit_reset(upstream);
+                pool_update(cfg, |state| pool::penalize(state, &candidate.id, until));
+                let _ = cfg.refresh_tx.send(candidate.id.clone());
+                break;
+            }
+            if status >= 500 || status == 408 {
+                pool_update(cfg, |state| pool::sidestep(state, &candidate.id));
                 break; // 交给下一个账号
             }
             return respond_error(
@@ -476,6 +638,7 @@ fn upstream_headers(
     auth: &Value,
     candidate: &ProxyAccount,
     session_id: &str,
+    uses_lite: bool,
 ) -> Vec<(String, String)> {
     let access = auth
         .pointer("/tokens/access_token")
@@ -498,17 +661,22 @@ fn upstream_headers(
         ("Originator".to_owned(), "codex_cli_rs".to_owned()),
         ("Version".to_owned(), version.to_owned()),
         ("session-id".to_owned(), session_id.to_owned()),
-        (
+    ];
+    if uses_lite {
+        // Responses Lite 必须与 convert::normalize_lite 改写后的请求体成对出现；
+        // 只带其中一半会被上游以 HTTP 400 拒绝。
+        headers.push((
             "x-openai-internal-codex-responses-lite".to_owned(),
             "true".to_owned(),
-        ),
-    ];
+        ));
+    }
     if !account_id.is_empty() {
         headers.insert(1, ("ChatGPT-Account-Id".to_owned(), account_id));
     }
     headers
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     stream: &mut TcpStream,
     cfg: &Config,
@@ -516,6 +684,8 @@ fn deliver(
     model: &str,
     stream_wanted: bool,
     mut upstream: StreamingResponse,
+    account: &str,
+    started: Instant,
 ) -> std::io::Result<()> {
     let mut translator = Translator::new(kind, model, stream_wanted);
     if stream_wanted {
@@ -613,17 +783,43 @@ fn deliver(
         }
     }
     if let Some(completed) = &translator.completed {
+        // 缓存命中数藏在完整的 response 对象里；没有就按 0 记。
+        let cached = completed
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.pointer("/usage/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         append_usage(
             &cfg.home,
             model,
             completed.input_tokens,
             completed.output_tokens,
+            cached,
+            account,
+            match kind {
+                Downstream::Chat => "chat",
+                Downstream::Anthropic => "anthropic",
+                Downstream::Responses => "responses",
+            },
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
     }
     Ok(())
 }
 
-fn append_usage(home: &Path, model: &str, input: u64, output: u64) {
+/// 追加一条用量记录。`account` 是栖木内部标识，不含凭据；对话内容与请求头从不落盘。
+#[allow(clippy::too_many_arguments)]
+fn append_usage(
+    home: &Path,
+    model: &str,
+    input: u64,
+    output: u64,
+    cached: u64,
+    account: &str,
+    kind: &str,
+    ms: u64,
+) {
     let path = home.join(".cadt-perch").join("proxy").join("usage.jsonl");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -637,6 +833,11 @@ fn append_usage(home: &Path, model: &str, input: u64, output: u64) {
         "model": model,
         "input_tokens": input,
         "output_tokens": output,
+        // 供「分析」按账号与接口拆分；account 是栖木内部标识，不含凭据。
+        "cached_tokens": cached,
+        "account": account,
+        "kind": kind,
+        "ms": ms,
     })
     .to_string();
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -647,6 +848,41 @@ fn append_usage(home: &Path, model: &str, input: u64, output: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_hints_resolve_to_future_instants_only() {
+        let now = Instant::now();
+        // 秒时间戳与毫秒时间戳都换算成对应的时刻。
+        let expected = (UNIX_EPOCH + Duration::from_secs(4_102_444_800))
+            .duration_since(SystemTime::now())
+            .unwrap()
+            .as_secs();
+        for raw in ["4102444800", "4102444800000", " 4102444800 "] {
+            let left = parse_reset(raw)
+                .unwrap()
+                .saturating_duration_since(now)
+                .as_secs();
+            assert!(left.abs_diff(expected) <= 2, "{raw}");
+        }
+        // “多少秒后”按相对时间处理，并夹在 1 秒到 1 小时之间。
+        let left = parse_reset("30")
+            .unwrap()
+            .saturating_duration_since(now)
+            .as_secs();
+        assert!((25..=31).contains(&left));
+        assert_eq!(
+            parse_reset("0")
+                .unwrap()
+                .saturating_duration_since(now)
+                .as_secs(),
+            1
+        );
+        // 已过去的时间戳、负数与垃圾值都不采纳。
+        assert!(parse_reset("1700000000").is_none());
+        assert!(parse_reset("-5").is_none());
+        assert!(parse_reset("abc").is_none());
+        assert!(parse_reset("").is_none());
+    }
 
     #[test]
     fn parses_requests_and_validates_keys() {
@@ -668,9 +904,12 @@ mod tests {
             api_key: "sk-test".into(),
             strategy: "balanced".into(),
             home: PathBuf::new(),
+            excluded: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(ProxyStats::default()),
             pool: Arc::new(Mutex::new(PoolState::default())),
+            refresh_tx: mpsc::channel().0,
+            sync_models: false,
         };
         assert!(authorized(&request, &cfg));
         let mut bad = request;
@@ -680,6 +919,8 @@ mod tests {
         assert!(constant_eq("abc", "abc"));
         assert!(!constant_eq("abc", "abd"));
         assert!(models_json().contains("gpt-5.6-sol"));
+        assert!(models_json().contains("gpt-6.3-astra"));
+        assert!(models_json().contains("gpt-6.2-sol"));
     }
 
     fn roundtrip(port: u16, request: &str) -> String {
@@ -707,16 +948,20 @@ mod tests {
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(ProxyStats::default());
+        let (refresh_tx, refresh_rx) = mpsc::channel();
         let config = Config {
             port,
             api_key: "sk-fixture-local-key".into(),
             strategy: "balanced".into(),
             home,
+            excluded: Vec::new(),
             stop: Arc::clone(&stop),
             stats: Arc::clone(&stats),
             pool: Arc::new(Mutex::new(PoolState::default())),
+            refresh_tx,
+            sync_models: false,
         };
-        let handle = spawn(config).unwrap();
+        let handle = spawn(config, refresh_rx).unwrap();
         let health = roundtrip(port, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(health.starts_with("HTTP/1.1 200"));
         assert!(health.ends_with("{\"ok\":true}"));
@@ -728,6 +973,8 @@ mod tests {
         );
         assert!(models.starts_with("HTTP/1.1 200"));
         assert!(models.contains("gpt-5.6-sol"));
+        assert!(models.contains("gpt-6.3-astra"));
+        assert!(models.contains("gpt-6.2-sol"));
         let version_missing = roundtrip(
             port,
             "POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sk-fixture-local-key\r\nContent-Length: 2\r\n\r\n{}",
@@ -761,6 +1008,7 @@ mod tests {
             &json!({"tokens": {"access_token": "tok"}}),
             &candidate,
             "sess",
+            true,
         );
         let map: HashMap<_, _> = headers.into_iter().collect();
         assert_eq!(
@@ -773,5 +1021,22 @@ mod tests {
         );
         assert!(map.get("User-Agent").unwrap().starts_with("codex_cli_rs/"));
         assert_eq!(map.get("session-id").map(String::as_str), Some("sess"));
+        assert_eq!(
+            map.get("x-openai-internal-codex-responses-lite")
+                .map(String::as_str),
+            Some("true"),
+            "Lite 模型的改写请求体必须带对应的 Lite 头"
+        );
+        let classic = upstream_headers(
+            &json!({"tokens": {"access_token": "tok"}}),
+            &candidate,
+            "sess",
+            false,
+        );
+        let classic: HashMap<_, _> = classic.into_iter().collect();
+        assert!(
+            !classic.contains_key("x-openai-internal-codex-responses-lite"),
+            "标准 Responses 模型不能带 Responses-Lite 内部头"
+        );
     }
 }
