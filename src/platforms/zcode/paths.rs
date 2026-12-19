@@ -133,8 +133,14 @@ impl Locations {
         self.data_root.join(".zcode").join("v2")
     }
 
+    /// 某个数据根目录下的凭据文件位置。系统密钥按这个路径字符串绑定，
+    /// 换过数据根目录的旧快照要按它当初的路径取密钥。
+    pub(super) fn credentials_under(root: &Path) -> PathBuf {
+        root.join(".zcode").join("v2").join("credentials.json")
+    }
+
     pub fn credentials(&self) -> PathBuf {
-        self.data_dir().join("credentials.json")
+        Self::credentials_under(&self.data_root)
     }
 
     /// 旧版 provider 配置；新版（存在 `provider_config.json`）不随账号切换。

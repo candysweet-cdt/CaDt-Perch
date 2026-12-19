@@ -20,6 +20,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+use std::collections::BTreeMap;
+
+mod roots;
 mod transfer;
 
 const KEEP_BACKUPS: usize = 3;
@@ -184,11 +188,18 @@ fn new_arms_uid() -> Result<String, PlatformError> {
 #[derive(Clone, Debug)]
 pub struct AccountStore {
     locations: Locations,
+    /// 测试夹具注入的系统密钥表（键为凭据文件路径），代替读写 Windows 凭据管理器。
+    #[cfg(test)]
+    os_keys: Option<BTreeMap<String, Option<[u8; 32]>>>,
 }
 
 impl AccountStore {
     pub fn new(locations: Locations) -> Self {
-        Self { locations }
+        Self {
+            locations,
+            #[cfg(test)]
+            os_keys: None,
+        }
     }
 
     pub fn locations(&self) -> &Locations {
@@ -196,7 +207,27 @@ impl AccountStore {
     }
 
     pub(super) fn cipher(&self) -> CredCipher {
-        CredCipher::new(self.locations.credentials(), self.locations.home.clone())
+        self.cred_cipher(self.locations.credentials())
+    }
+
+    /// 按凭据文件路径取解密器：系统密钥与路径绑定，换过数据根目录的旧快照要按它
+    /// 当初的路径取密钥。测试夹具注入的密钥表代替读取 Windows 凭据管理器。
+    fn cred_cipher(&self, credentials_path: PathBuf) -> CredCipher {
+        #[cfg(test)]
+        if self.os_keys.is_some() {
+            let key = self.os_key(&credentials_path);
+            return CredCipher::for_test(credentials_path, self.locations.home.clone(), key, None);
+        }
+        CredCipher::new(credentials_path, self.locations.home.clone())
+    }
+
+    fn os_key(&self, credentials_path: &Path) -> Option<[u8; 32]> {
+        #[cfg(test)]
+        if let Some(keys) = &self.os_keys {
+            let text = credentials_path.to_string_lossy();
+            return keys.get(&*text).copied().flatten();
+        }
+        cipher::read_os_key(credentials_path)
     }
 
     /// 只读取得该账号已知设备号；未知时回落当前 live 设备号。不写文件。
@@ -234,6 +265,8 @@ impl AccountStore {
         handle
             .lock()
             .map_err(|_| PlatformError::Message("无法锁定 ZCode 操作目录，请稍后重试。".into()))?;
+        // 持锁期间记下当前数据根目录：日后客户端换目录时，靠它找回旧快照的密钥。
+        self.note_data_root();
         Ok(handle)
     }
 
@@ -662,26 +695,9 @@ impl AccountStore {
         if !snapshot.credentials.is_object() {
             return Err(PlatformError::Message("账号快照损坏，请重新导入。".into()));
         }
-        // 旧版忽略环境指定的目录，旧快照可能仍由默认目录的系统密钥保护。
-        // 只在内存中转换，避免切换前改动原快照或当前登录。
-        if self.locations.data_root != self.locations.home {
-            let active = self.cipher();
-            if transfer::has_foreign_envelope(&snapshot.credentials, &active) {
-                let old_path = self
-                    .locations
-                    .home
-                    .join(".zcode")
-                    .join("v2")
-                    .join("credentials.json");
-                let old = CredCipher::new(old_path, self.locations.home.clone());
-                snapshot.credentials = transfer::rebind_snapshot(
-                    key,
-                    &snapshot.credentials,
-                    &old,
-                    cipher::read_os_key(active.credentials_path()),
-                )?;
-            }
-        }
+        // 快照里的信封与保存时的数据目录绑定。客户端把数据目录迁走或迁回之后，旧快照在
+        // 当前目录的密钥下解不开：只在内存里转换，避免切换前改动原快照或当前登录。
+        self.rebind_from_previous_root(key, &mut snapshot)?;
         Ok(snapshot)
     }
 
