@@ -740,8 +740,9 @@ impl UiState {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
+                // 版本号只在 Cargo.toml 维护，避免发版时与界面显示脱节。
                 ui.label(widgets::rich(
-                    "栖木 0.1.0",
+                    concat!("栖木 ", env!("CARGO_PKG_VERSION")),
                     fonts.regular(t::CAPTION.size),
                     p.secondary.color32(),
                 ));
