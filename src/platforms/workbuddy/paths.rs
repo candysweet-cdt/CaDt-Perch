@@ -150,20 +150,29 @@ impl Locations {
     }
 }
 
-/// 用户可能把平台数据根目录迁到本机固定盘。仅解析这一层联接，
-/// 后续操作使用核实后的实际路径，其他重解析点仍由逐级检查拒绝。
+/// 目录联接（Junction）与符号链接的重解析标签：只有这两种会指向另一个本机目录。
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
+
+/// 用户可能把平台数据根目录迁到本机固定盘：目录联接，或指向本机固定盘的目录符号链接。
+/// 仅解析这一层，后续操作使用核实后的实际路径，其他重解析点仍由逐级检查拒绝。
 fn data_directory(home: &Path, edition: Edition) -> PathBuf {
     let root = home.join(data_dir_name(edition));
-    junction_target(home, &root).unwrap_or(root)
+    redirected_target(home, &root).unwrap_or(root)
 }
 
-fn junction_target(home: &Path, root: &Path) -> Option<PathBuf> {
+/// 是否跟随这个重解析点。应用执行链接、DFS 等其余名称代理类重解析点
+/// 没有可核实的本机目标，一律不跟随。
+fn follows_reparse_tag(tag: u32) -> bool {
+    matches!(tag, IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK)
+}
+
+fn redirected_target(home: &Path, root: &Path) -> Option<PathBuf> {
     use super::transaction::checked_directory;
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
     };
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa0000003;
     if !fs::symlink_metadata(root).ok()?.is_symlink() || !checked_directory(home) {
         return None;
     }
@@ -178,9 +187,11 @@ fn junction_target(home: &Path, root: &Path) -> Option<PathBuf> {
         FindClose(handle);
         info.assume_init()
     };
-    if info.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT {
+    if !follows_reparse_tag(info.dwReserved0) {
         return None;
     }
+    // 符号链接的目标还可能是相对路径或网络路径：它们没有可核实的本机固定盘盘符，
+    // 会被 checked_directory 拒绝，按原路径回到逐级检查。
     let target = fs::read_link(root).ok()?;
     (target.file_name().is_some() && checked_directory(&target)).then_some(target)
 }

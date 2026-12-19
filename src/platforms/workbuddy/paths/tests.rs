@@ -278,3 +278,39 @@ fn migrated_data_junction_uses_physical_files_only() {
     junction(&tmp.0.join("data/nested"), &home);
     assert!(checked_entry(&tmp.0.join("data/nested/file")).is_err());
 }
+
+#[test]
+fn only_directory_junctions_and_symlinks_are_followed() {
+    use super::super::transaction::checked_directory;
+
+    assert!(follows_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+    assert!(follows_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+    // 应用执行链接、云文件、Linux 子系统套接字等其余重解析点一律不跟随。
+    for tag in [0x8000_001b, 0x9000_001f, 0x8000_0023, 0, u32::MAX] {
+        assert!(!follows_reparse_tag(tag), "{tag:#010x}");
+    }
+    // 符号链接的相对目标与网络目标没有可核实的本机固定盘盘符，过不了目标校验。
+    assert!(!checked_directory(Path::new(r"..\moved")));
+    assert!(!checked_directory(Path::new(r"\\server\share\moved")));
+}
+
+#[test]
+fn migrated_data_symlink_uses_physical_files_only() {
+    use super::super::transaction::checked_entry;
+    let tmp = TempDir::new("symlink");
+    let home = tmp.0.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let file = tmp.touch("data/auth/workbuddy-desktop.info");
+    let root = home.join(".workbuddy");
+    // 创建符号链接需要开发者模式或提权。没有权限时这条原生行为在本机测不了，
+    // 只跳过这一项；标签判定与目标校验由上一个用例覆盖。
+    if let Err(error) = std::os::windows::fs::symlink_dir(tmp.0.join("data"), &root) {
+        assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+        eprintln!("未实测：本机没有创建符号链接的权限（需要开发者模式或提权）。");
+        return;
+    }
+    let path = auth_path_from(&home, &tmp.0, Edition::China);
+    assert_eq!(path, file);
+    assert!(checked_entry(&path).unwrap());
+    assert!(checked_entry(&root.join("auth/workbuddy-desktop.info")).is_err());
+}
