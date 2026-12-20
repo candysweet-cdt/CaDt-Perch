@@ -510,6 +510,17 @@ pub fn detail_text(raw: &str, masked: bool) -> String {
     raw.to_string()
 }
 
+/// 账号展示名：与账号列表标题口径一致——名称（别名，或作为名称保存的邮箱/手机号）原样显示，
+/// 只有名称为空时才回退到副标题并由 [`detail_text`] 决定是否脱敏。
+/// 避免同一账号在列表里显完整邮箱、在选项胶囊里却被当成副标题打码。
+pub fn account_title(label: &str, detail: &str, masked: bool) -> String {
+    let label = label.trim();
+    if !label.is_empty() {
+        return label.to_owned();
+    }
+    detail_text(detail, masked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +639,29 @@ mod tests {
         assert_eq!(detail_text("API Key · gpt-5", true), "API Key · gpt-5");
         assert_eq!(detail_text("131****8063", true), "131****8063");
         assert_eq!(detail_text("", true), "");
+    }
+
+    #[test]
+    fn account_title_keeps_list_name_verbatim_and_only_masks_detail_fallback() {
+        // 名称本身是邮箱/别名时与账号列表标题一致，不做脱敏。
+        assert_eq!(
+            account_title("oraskyc@hotmail.com", "oraskyc@hotmail.com", true),
+            "oraskyc@hotmail.com"
+        );
+        assert_eq!(
+            account_title(" 公司账号 ", "a@example.com", true),
+            "公司账号"
+        );
+        // 名称为空时回退到副标题，按脱敏设置处理。
+        assert_eq!(
+            account_title("", "alice@example.com", true),
+            "a***e@example.com"
+        );
+        assert_eq!(
+            account_title("  ", "alice@example.com", false),
+            "alice@example.com"
+        );
+        assert_eq!(account_title("", "", true), "");
     }
 
     #[test]

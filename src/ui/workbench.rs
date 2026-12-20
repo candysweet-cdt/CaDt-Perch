@@ -2,8 +2,8 @@
 
 use super::{
     actions::{self, Actions, Confirmation, Target},
-    analysis_page, board, capability, codex_config_page, dialogs, menu, proxy_page, settings_page,
-    system, theme,
+    analysis_page, auto_claim_page, board, capability, codex_config_page, dialogs, menu,
+    proxy_page, schedule_dialog, settings_page, system, theme,
     theme::Fonts,
     tokens::{self as t, Palette},
     view::{self, Mode},
@@ -30,6 +30,7 @@ pub(crate) enum MenuKind {
 /// 与具体平台无关的顶层工具页面。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolPage {
+    AutoClaim,
     Analysis,
     Proxy,
     Settings,
@@ -135,6 +136,15 @@ pub(crate) enum UiEvent {
     TunnelStop,
     CheckUpdate,
     OpenUpdatePage,
+    ScheduleAdd,
+    ScheduleEdit(String),
+    ScheduleSave,
+    ScheduleToggle(String, bool),
+    ScheduleRunNow(String),
+    ScheduleDeleteAsk(String, String),
+    ScheduleDeleteConfirm(String),
+    ScheduleClearHistory,
+    ScheduleModalClose,
 }
 
 pub(crate) struct UiState {
@@ -151,6 +161,9 @@ pub(crate) struct UiState {
     pub(crate) analysis_metric_cost: bool,
     proxy_port_text: String,
     proxy_port_synced: bool,
+    schedule_modal: Option<schedule_dialog::ModalState>,
+    schedule_notice: Option<String>,
+    schedule_history_expanded: bool,
     last_dark: Option<bool>,
     last_contrast: Option<bool>,
     last_poll: std::time::Instant,
@@ -183,6 +196,9 @@ impl UiState {
             analysis_metric_cost: true,
             proxy_port_text: String::new(),
             proxy_port_synced: false,
+            schedule_modal: None,
+            schedule_notice: None,
+            schedule_history_expanded: false,
             last_dark: None,
             last_contrast: None,
             last_poll: std::time::Instant::now(),
@@ -219,7 +235,11 @@ impl UiState {
         let oauth_active = app.workbench().active_state().is_some_and(|state| {
             state.minimax.oauth().is_some() || state.oauth.is_some() || state.reset_cards.open
         });
-        if self.modal.is_none() && self.menu.is_none() && !oauth_active {
+        if self.modal.is_none()
+            && self.schedule_modal.is_none()
+            && self.menu.is_none()
+            && !oauth_active
+        {
             handle_resize(&ctx);
         }
         let mut events: Vec<UiEvent> = Vec::new();
@@ -264,12 +284,15 @@ impl UiState {
                 .show_separator_line(false)
                 .frame(Frame::new().fill(p.surface.color32()))
                 .show(ui, |ui| self.titlebar(ui, &p, wide));
+            let schedule_enabled = app.scheduler_enabled_count();
             if wide {
                 egui::Panel::left("perch-rail")
                     .exact_size(t::RAIL_WIDTH)
                     .resizable(false)
                     .frame(Frame::new().fill(p.canvas.color32()))
-                    .show(ui, |ui| self.rail(ui, &p, wb, tool_page, &mut events));
+                    .show(ui, |ui| {
+                        self.rail(ui, &p, wb, tool_page, schedule_enabled, &mut events)
+                    });
             }
             egui::CentralPanel::no_frame()
                 .frame(Frame::new().fill(p.surface.color32()).inner_margin(Margin {
@@ -301,6 +324,18 @@ impl UiState {
                             ui.add_space(t::SPACE[2]);
                         }
                         match page {
+                            ToolPage::AutoClaim => {
+                                let view = app.scheduler_page_view();
+                                auto_claim_page::show(
+                                    ui,
+                                    &p,
+                                    self.fonts,
+                                    &view,
+                                    self.schedule_notice.as_deref(),
+                                    &mut self.schedule_history_expanded,
+                                    &mut events,
+                                );
+                            }
                             ToolPage::Analysis => analysis_page::show(
                                 ui,
                                 &p,
@@ -403,6 +438,19 @@ impl UiState {
                     history.as_ref(),
                     backup,
                     &mut self.oauth_input,
+                    &mut events,
+                );
+            }
+            if self.modal.is_none()
+                && let Some(schedule_state) = self.schedule_modal.as_mut()
+            {
+                let view = app.scheduler_page_view();
+                schedule_dialog::show(
+                    &ctx,
+                    &p,
+                    self.fonts,
+                    &view.platforms,
+                    schedule_state,
                     &mut events,
                 );
             }
@@ -511,13 +559,13 @@ impl UiState {
         p: &Palette,
         wb: &Workbench,
         tool_page: Option<ToolPage>,
+        schedule_enabled: usize,
         events: &mut Vec<UiEvent>,
     ) {
         let fonts = self.fonts;
         let codex_expanded = self.codex_nav_expanded;
-        // 底部版本/设置区固定高度，平台导航放进自己的纵向滚动区：Codex 展开多个子页后
-        // 任何窗口高度下都不会顶到「设置」行（最小宽窗高度也容得下滚动而不是重叠）。
-        let footer_h = if fonts.has_cjk { 96.0 } else { 120.0 };
+        // 底部只包住版本号与齿轮按钮这一行（无中文字体时多一行提示），尽量把高度让给平台导航。
+        let footer_h = if fonts.has_cjk { 52.0 } else { 72.0 };
         let outer = ui.max_rect();
         let nav_rect = Rect::from_min_max(
             outer.min,
@@ -534,6 +582,84 @@ impl UiState {
             .auto_shrink([false, false])
             .show(&mut nav_ui, |ui| {
                 ui.add_space(10.0);
+                // 侧栏上方置顶「自动领取」入口，点进定时任务列表页。
+                let auto_active = tool_page == Some(ToolPage::AutoClaim);
+                let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
+                let row_id = ui.make_persistent_id("rail-auto-claim");
+                let resp = ui.interact(rect, row_id, Sense::click());
+                let mut accessible = String::from("自动领取");
+                if schedule_enabled > 0 {
+                    accessible.push_str(&format!("，已启用 {schedule_enabled} 项"));
+                }
+                if auto_active {
+                    accessible.push_str("，当前页面");
+                }
+                resp.widget_info(move || {
+                    WidgetInfo::selected(Role::ListItem, true, auto_active, &accessible)
+                });
+                let body = rect.shrink2(vec2(8.0, 2.0));
+                if auto_active {
+                    ui.painter()
+                        .rect_filled(body, t::RADIUS, p.selected.color32());
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+                }
+                if auto_active {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            pos2(body.left() + 2.0, rect.center().y - 9.0),
+                            vec2(3.0, 18.0),
+                        ),
+                        2.0,
+                        p.accent.color32(),
+                    );
+                }
+                let ink = if auto_active {
+                    p.accent.color32()
+                } else {
+                    p.text.color32()
+                };
+                widgets::label_at(
+                    ui,
+                    pos2(rect.left() + 24.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "自动领取",
+                    if auto_active {
+                        fonts.strong(t::BODY.size)
+                    } else {
+                        fonts.regular(t::BODY.size)
+                    },
+                    ink,
+                );
+                if schedule_enabled > 0 {
+                    let count_text = format!("{schedule_enabled}");
+                    widgets::label_at(
+                        ui,
+                        pos2(rect.right() - 22.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        &count_text,
+                        fonts.regular(t::CAPTION.size),
+                        p.accent.color32(),
+                    );
+                }
+                if widgets::activated(ui, &resp) {
+                    resp.request_focus();
+                    if !auto_active {
+                        events.push(UiEvent::SelectTool(ToolPage::AutoClaim));
+                    }
+                }
+                ui.add_space(t::SPACE[2]);
+                let (line_rect, _) = ui.allocate_exact_size(vec2(216.0, 1.0), Sense::hover());
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        pos2(line_rect.left() + 16.0, line_rect.top()),
+                        pos2(line_rect.right() - 16.0, line_rect.bottom()),
+                    ),
+                    0.0,
+                    p.divider.color32(),
+                );
+                ui.add_space(t::SPACE[2]);
+
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
                     ui.label(widgets::rich(
@@ -730,84 +856,42 @@ impl UiState {
                     }
                 }
             });
-        let mut footer_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(footer_rect)
-                .layout(Layout::bottom_up(Align::LEFT)),
+        // 侧栏底部左侧版本号，右下角齿轮设置入口（与版本号同一行）；窄窗仍可从平台选择菜单进入设置。
+        let settings_rect = settings_button_rect(footer_rect);
+        let row_y = settings_rect.center().y;
+        widgets::label_at(
+            ui,
+            pos2(footer_rect.left() + 24.0, row_y),
+            Align2::LEFT_CENTER,
+            // 版本号只在 Cargo.toml 维护，避免发版时与界面显示脱节。
+            concat!("栖木 ", env!("CARGO_PKG_VERSION")),
+            fonts.regular(t::CAPTION.size),
+            p.secondary.color32(),
         );
-        {
-            let ui = &mut footer_ui;
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                // 版本号只在 Cargo.toml 维护，避免发版时与界面显示脱节。
-                ui.label(widgets::rich(
-                    concat!("栖木 ", env!("CARGO_PKG_VERSION")),
-                    fonts.regular(t::CAPTION.size),
-                    p.secondary.color32(),
-                ));
-            });
-            if !fonts.has_cjk {
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(widgets::rich(
-                        "未找到系统中文字体",
-                        fonts.regular(t::CAPTION.size),
-                        p.warning.color32(),
-                    ));
-                });
-            }
-            ui.add_space(t::SPACE[1]);
-            // 设置入口固定在侧栏底部、版本号上方；选中样式与平台行一致。
-            let is_active = tool_page == Some(ToolPage::Settings);
-            let (rect, _) = ui.allocate_exact_size(vec2(216.0, 36.0), Sense::hover());
-            let row_id = ui.make_persistent_id("rail-settings");
-            let resp = ui.interact(rect, row_id, Sense::click());
-            let label = if is_active {
-                "设置，当前页面"
-            } else {
-                "设置"
-            };
-            resp.widget_info(move || WidgetInfo::selected(Role::ListItem, true, is_active, label));
-            let body = rect.shrink2(vec2(8.0, 2.0));
-            if is_active {
-                ui.painter()
-                    .rect_filled(body, t::RADIUS, p.selected.color32());
-            } else if resp.hovered() {
-                ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
-            }
-            if is_active {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(
-                        pos2(body.left() + 2.0, rect.center().y - 8.0),
-                        vec2(3.0, 16.0),
-                    ),
-                    2.0,
-                    p.accent.color32(),
-                );
-            }
-            let ink = if is_active {
-                p.accent.color32()
-            } else {
-                p.text.color32()
-            };
+        if !fonts.has_cjk {
             widgets::label_at(
                 ui,
-                pos2(rect.left() + 24.0, rect.center().y),
+                pos2(footer_rect.left() + 24.0, row_y - 24.0),
                 Align2::LEFT_CENTER,
-                "设置",
-                if is_active {
-                    fonts.strong(t::BODY.size)
-                } else {
-                    fonts.regular(t::BODY.size)
-                },
-                ink,
+                "未找到系统中文字体",
+                fonts.regular(t::CAPTION.size),
+                p.warning.color32(),
             );
-            if widgets::activated(ui, &resp) {
-                resp.request_focus();
-                if !is_active {
-                    events.push(UiEvent::SelectTool(ToolPage::Settings));
-                }
+        }
+        let active = self.tool == Some(ToolPage::Settings);
+        let resp = widgets::icon_button(
+            ui,
+            p,
+            settings_rect,
+            active,
+            "设置",
+            widgets::settings_glyph,
+        )
+        .on_hover_text("设置");
+        if widgets::activated(ui, &resp) {
+            resp.request_focus();
+            if !active {
+                events.push(UiEvent::SelectTool(ToolPage::Settings));
             }
         }
     }
@@ -838,7 +922,9 @@ impl UiState {
             menu::Outcome::Choose(id) => {
                 self.menu = None;
                 if kind == MenuKind::Picker {
-                    if id == actions::ID_TOOL_ANALYSIS {
+                    if id == actions::ID_TOOL_AUTO_CLAIM {
+                        events.push(UiEvent::SelectTool(ToolPage::AutoClaim));
+                    } else if id == actions::ID_TOOL_ANALYSIS {
                         events.push(UiEvent::SelectTool(ToolPage::Analysis));
                     } else if id == actions::ID_TOOL_PROXY {
                         events.push(UiEvent::SelectTool(ToolPage::Proxy));
@@ -872,6 +958,7 @@ impl UiState {
                 self.drag = None;
                 self.menu = None;
                 self.tool = Some(page);
+                self.schedule_notice = None;
                 if page == ToolPage::Analysis
                     && app.analysis_snapshot().is_none()
                     && !app.analysis_loading()
@@ -1035,6 +1122,67 @@ impl UiState {
                 if valid && let Some(account) = &target.account {
                     app.rename_account(&account.id, &text);
                 }
+            }
+            UiEvent::ScheduleAdd => {
+                let view = app.scheduler_page_view();
+                let now_secs = crate::core::clock::unix_secs(std::time::SystemTime::now());
+                self.schedule_notice = None;
+                self.schedule_modal = Some(schedule_dialog::ModalState::Edit(Box::new(
+                    schedule_dialog::FormState::new_for_add(&view.platforms, now_secs),
+                )));
+            }
+            UiEvent::ScheduleEdit(task_id) => {
+                let view = app.scheduler_page_view();
+                if let Some(row) = view.tasks.iter().find(|t| t.id == task_id) {
+                    self.schedule_notice = None;
+                    self.schedule_modal = Some(schedule_dialog::ModalState::Edit(Box::new(
+                        schedule_dialog::FormState::from_task(row),
+                    )));
+                }
+            }
+            UiEvent::ScheduleSave => {
+                let Some(schedule_dialog::ModalState::Edit(form)) = self.schedule_modal.as_ref()
+                else {
+                    return;
+                };
+                let now_secs = crate::core::clock::unix_secs(std::time::SystemTime::now());
+                match form.build_draft(now_secs) {
+                    Ok(draft) => {
+                        self.schedule_modal = None;
+                        self.schedule_notice = app.save_schedule_task(draft).err();
+                    }
+                    Err(err) => {
+                        if let Some(schedule_dialog::ModalState::Edit(form)) =
+                            self.schedule_modal.as_mut()
+                        {
+                            form.error = Some(err);
+                        }
+                    }
+                }
+            }
+            UiEvent::ScheduleToggle(task_id, enabled) => {
+                self.schedule_notice = app.toggle_schedule_task(&task_id, enabled).err();
+            }
+            UiEvent::ScheduleRunNow(task_id) => {
+                self.schedule_notice = app.run_schedule_task_now(&task_id).err();
+            }
+            UiEvent::ScheduleDeleteAsk(task_id, task_name) => {
+                self.schedule_notice = None;
+                self.schedule_modal = Some(schedule_dialog::ModalState::Delete {
+                    task_id,
+                    task_name,
+                    focus: true,
+                });
+            }
+            UiEvent::ScheduleDeleteConfirm(task_id) => {
+                self.schedule_modal = None;
+                self.schedule_notice = app.delete_schedule_task(&task_id).err();
+            }
+            UiEvent::ScheduleClearHistory => {
+                self.schedule_notice = app.clear_schedule_history().err();
+            }
+            UiEvent::ScheduleModalClose => {
+                self.schedule_modal = None;
             }
         }
     }
@@ -1270,10 +1418,13 @@ fn navigation_picker_restores_the_same_edition_as_the_rail() {
     let intl = wb.active_editions().unwrap()[1];
     wb.select_platform(intl);
     let items = menu_items(MenuKind::Picker, &wb);
-    assert_eq!(items.len(), wb.navigation_ids().len() + 3);
+    assert_eq!(items.len(), wb.navigation_ids().len() + 4);
+    assert_eq!(items[0].label, "自动领取");
+    assert_eq!(items[0].id, actions::ID_TOOL_AUTO_CLAIM);
     assert_eq!(items.iter().filter(|item| item.selected).count(), 1);
     for (item, platform) in items
         .iter()
+        .skip(1)
         .take(wb.navigation_ids().len())
         .zip(wb.navigation_ids())
     {
@@ -1284,22 +1435,46 @@ fn navigation_picker_restores_the_same_edition_as_the_rail() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn settings_icon_sits_in_the_rail_footer_right_side() {
+    for height in [600.0, 340.0] {
+        let footer = Rect::from_min_max(pos2(0.0, height - 52.0), pos2(t::RAIL_WIDTH, height));
+        let r = settings_button_rect(footer);
+        assert!(
+            (r.right() - (footer.right() - t::SPACE[3])).abs() < 0.01,
+            "应贴侧栏右下留白：{r:?}"
+        );
+        assert!(
+            (r.bottom() - (footer.bottom() - t::SPACE[2])).abs() < 0.01,
+            "应位于侧栏底部：{r:?}"
+        );
+        assert!(r.top() >= footer.top() && r.left() >= footer.left());
+        assert!(
+            (r.center().y - footer.center().y).abs() < 0.01,
+            "应与底部版本号行垂直居中：{r:?}"
+        );
+    }
+}
+
 fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
     let id = wb.active();
     match kind {
         MenuKind::Picker => {
-            let mut items: Vec<menu::Item> = wb
-                .navigation_ids()
-                .enumerate()
-                .map(|(i, p)| {
-                    menu::Item::new(
-                        actions::ID_PLATFORM_BASE + i as u32,
-                        p.label(),
-                        true,
-                        p == id,
-                    )
-                })
-                .collect();
+            let mut items: Vec<menu::Item> = vec![menu::Item::new(
+                actions::ID_TOOL_AUTO_CLAIM,
+                "自动领取",
+                true,
+                false,
+            )];
+            items.extend(wb.navigation_ids().enumerate().map(|(i, p)| {
+                menu::Item::new(
+                    actions::ID_PLATFORM_BASE + i as u32,
+                    p.label(),
+                    true,
+                    p == id,
+                )
+            }));
             items.push(menu::Item::new(
                 actions::ID_TOOL_ANALYSIS,
                 "账号分析",
@@ -1529,6 +1704,18 @@ fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
             items
         }
     }
+}
+
+/// 侧栏底部右下角的设置图标命中区：36×36，距右侧 12 DIP、距底边 8 DIP，与版本号同一行。
+fn settings_button_rect(footer: Rect) -> Rect {
+    let side = 36.0;
+    Rect::from_min_size(
+        pos2(
+            footer.right() - t::SPACE[3] - side,
+            footer.bottom() - t::SPACE[2] - side,
+        ),
+        vec2(side, side),
+    )
 }
 
 fn handle_resize(ctx: &egui::Context) {

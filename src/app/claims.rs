@@ -1017,6 +1017,7 @@ mod tests {
             bindings: Default::default(),
             tunnel: Default::default(),
             update: Default::default(),
+            scheduler: crate::app::scheduler::Scheduler::new(None),
         };
         let commands = app.workbench.refresh();
         let request = commands[0].request();

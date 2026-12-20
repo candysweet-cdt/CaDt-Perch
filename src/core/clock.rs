@@ -4,9 +4,189 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
-    Storage::FileSystem::FileTimeToLocalFileTime,
-    System::Time::FileTimeToSystemTime,
+    Storage::FileSystem::{FileTimeToLocalFileTime, LocalFileTimeToFileTime},
+    System::Time::{FileTimeToSystemTime, SystemTimeToFileTime},
 };
+
+/// 本机日历时间拆解（本地时区）。`weekday`：周一=0 … 周日=6。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LocalDateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+pub(crate) fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+pub(crate) fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// 纯算法求公历星期几（周一=0 … 周日=6）；不合法日期返回 None。
+pub(crate) fn weekday_from_ymd(year: u16, month: u8, day: u8) -> Option<u8> {
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let mut y = i32::from(year);
+    let m = i32::from(month);
+    if m < 3 {
+        y -= 1;
+    }
+    // Sakamoto 算法：返回 0=周日 .. 6=周六，再转成 0=周一 .. 6=周日。
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let dow_sun0 = (y + y / 4 - y / 100 + y / 400 + t[(m - 1) as usize] + i32::from(day)) % 7;
+    Some(((dow_sun0 + 6) % 7) as u8)
+}
+
+fn system_time_from_unix(secs: u64) -> Option<SYSTEMTIME> {
+    let ticks = secs
+        .checked_mul(10_000_000)?
+        .checked_add(116_444_736_000_000_000)?;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut st = SYSTEMTIME::default();
+    // SAFETY: 输入输出都是栈上有效结构，不保留指针。
+    let ok = unsafe { FileTimeToSystemTime(&ft, &mut st) };
+    (ok != 0).then_some(st)
+}
+
+fn unix_secs_from_system_time(st: &SYSTEMTIME) -> Option<u64> {
+    let mut ft = FILETIME::default();
+    // SAFETY: 输入输出都是栈上有效结构，不保留指针。
+    let ok = unsafe { SystemTimeToFileTime(st, &mut ft) };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    ticks
+        .checked_sub(116_444_736_000_000_000)
+        .map(|diff| diff / 10_000_000)
+}
+
+fn from_local_st(st: SYSTEMTIME) -> LocalDateTime {
+    LocalDateTime {
+        year: st.wYear,
+        month: st.wMonth as u8,
+        day: st.wDay as u8,
+        // SYSTEMTIME.wDayOfWeek：0=周日。
+        weekday: ((st.wDayOfWeek + 6) % 7) as u8,
+        hour: st.wHour as u8,
+        minute: st.wMinute as u8,
+        second: st.wSecond as u8,
+    }
+}
+
+fn to_local_st(dt: LocalDateTime) -> Option<SYSTEMTIME> {
+    if !(1..=12).contains(&dt.month)
+        || dt.day < 1
+        || dt.day > days_in_month(dt.year, dt.month)
+        || dt.hour > 23
+        || dt.minute > 59
+        || dt.second > 59
+    {
+        return None;
+    }
+    let weekday = weekday_from_ymd(dt.year, dt.month, dt.day)?;
+    Some(SYSTEMTIME {
+        wYear: dt.year,
+        wMonth: u16::from(dt.month),
+        wDayOfWeek: u16::from((weekday + 1) % 7),
+        wDay: u16::from(dt.day),
+        wHour: u16::from(dt.hour),
+        wMinute: u16::from(dt.minute),
+        wSecond: u16::from(dt.second),
+        wMilliseconds: 0,
+    })
+}
+
+/// 将 `SystemTime` 拆解为本机完整日历时间。
+pub(crate) fn local_parts(at: SystemTime) -> Option<LocalDateTime> {
+    local(at).map(from_local_st)
+}
+
+/// 将 Unix 秒拆解为本机完整日历时间。
+pub(crate) fn unix_to_local_parts(secs: u64) -> Option<LocalDateTime> {
+    from_unix_secs(secs).and_then(local_parts)
+}
+
+/// 将本机日历时间（精确到秒）换算为 UTC Unix 秒；使用系统本地时区规则（含夏令时）。
+pub(crate) fn local_to_unix_secs(dt: LocalDateTime) -> Option<u64> {
+    let local_st = to_local_st(dt)?;
+    let mut local_ft = FILETIME::default();
+    let mut utc_ft = FILETIME::default();
+    let mut utc_st = SYSTEMTIME::default();
+    // SAFETY: 所有结构均在栈上有效，Win32 按当前系统时区做本地→UTC 转换。
+    let ok = unsafe {
+        SystemTimeToFileTime(&local_st, &mut local_ft) != 0
+            && LocalFileTimeToFileTime(&local_ft, &mut utc_ft) != 0
+            && FileTimeToSystemTime(&utc_ft, &mut utc_st) != 0
+    };
+    if !ok {
+        return None;
+    }
+    unix_secs_from_system_time(&utc_st)
+}
+
+/// 在本地日历上加减分钟（纯日历步进，不跨时区重新查表），返回规整后的 `LocalDateTime`。
+pub(crate) fn add_local_minutes(dt: LocalDateTime, delta_minutes: i64) -> Option<LocalDateTime> {
+    let days = days_from_civil(i64::from(dt.year), dt.month, dt.day)?;
+    let total_minutes = i64::from(dt.hour) * 60 + i64::from(dt.minute) + delta_minutes;
+    let extra_days = total_minutes.div_euclid(1440);
+    let minute_of_day = total_minutes.rem_euclid(1440);
+    let (year, month, day) = civil_from_days(days + extra_days);
+    let year = u16::try_from(year).ok()?;
+    let weekday = weekday_from_ymd(year, month, day)?;
+    Some(LocalDateTime {
+        year,
+        month,
+        day,
+        weekday,
+        hour: (minute_of_day / 60) as u8,
+        minute: (minute_of_day % 60) as u8,
+        second: dt.second,
+    })
+}
+
+fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
+    if !(1..=12).contains(&month) || day < 1 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (i64::from(month) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn civil_from_days(days: i64) -> (i64, u8, u8) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(month <= 2);
+    (year, month as u8, day as u8)
+}
 
 fn local(at: SystemTime) -> Option<SYSTEMTIME> {
     let ticks = at
@@ -44,6 +224,33 @@ pub(crate) fn local_date(at: SystemTime) -> Option<(u16, u16, u16)> {
 pub(crate) fn local_hm(at: SystemTime) -> Option<String> {
     let st = local(at)?;
     Some(format!("{:02}:{:02}", st.wHour, st.wMinute))
+}
+
+/// `HH:MM:SS` 本地时间；越界时间返回 `None`。
+pub(crate) fn local_hms(at: SystemTime) -> Option<String> {
+    let st = local(at)?;
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        st.wHour, st.wMinute, st.wSecond
+    ))
+}
+
+/// `YYYY-MM-DD HH:MM` 本地时间；越界时间返回 `None`。
+pub(crate) fn local_ymd_hm(at: SystemTime) -> Option<String> {
+    let st = local(at)?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    ))
+}
+
+/// `MM/DD HH:MM:SS` 本地时间；用于展示错峰触发等精确到秒的排期。
+pub(crate) fn local_md_hms(at: SystemTime) -> Option<String> {
+    let st = local(at)?;
+    Some(format!(
+        "{:02}/{:02} {:02}:{:02}:{:02}",
+        st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    ))
 }
 
 /// `MM/DD HH:MM` 本地时间；越界时间返回 `None`。
@@ -157,5 +364,45 @@ mod tests {
             format_rfc3339_utc(at).as_deref(),
             Some("2026-12-18T06:30:00Z")
         );
+    }
+
+    #[test]
+    fn calendar_math_and_local_round_trip_work_across_leap_year() {
+        assert!(is_leap_year(2024));
+        assert!(!is_leap_year(2025));
+        assert!(!is_leap_year(1900));
+        assert!(is_leap_year(2000));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2025, 2), 28);
+        // 2026-12-20 是周日（6），2026-12-25 是周五（4）。
+        assert_eq!(weekday_from_ymd(2026, 12, 20), Some(6));
+        assert_eq!(weekday_from_ymd(2026, 12, 25), Some(4));
+        assert_eq!(weekday_from_ymd(2026, 2, 29), None);
+
+        let fri = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 25,
+            weekday: 4,
+            hour: 21,
+            minute: 0,
+            second: 0,
+        };
+        let next_day = add_local_minutes(fri, 180).unwrap();
+        assert_eq!(
+            (
+                next_day.year,
+                next_day.month,
+                next_day.day,
+                next_day.weekday
+            ),
+            (2026, 12, 26, 5)
+        );
+        let secs = local_to_unix_secs(fri).unwrap();
+        let back = unix_to_local_parts(secs).unwrap();
+        assert_eq!(back, fri);
+        assert!(local_ymd_hm(from_unix_secs(secs).unwrap()).is_some());
+        assert!(local_md_hms(from_unix_secs(secs).unwrap()).is_some());
+        assert!(local_hms(from_unix_secs(secs).unwrap()).is_some());
     }
 }

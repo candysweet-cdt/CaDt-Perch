@@ -44,6 +44,7 @@ pub(crate) const ID_TOOL_ANALYSIS: u32 = 300;
 pub(crate) const ID_TOOL_PROXY: u32 = 301;
 pub(crate) const ID_TOOL_SETTINGS: u32 = 302;
 pub(crate) const ID_TOOL_CODEX_CONFIG: u32 = 303;
+pub(crate) const ID_TOOL_AUTO_CLAIM: u32 = 304;
 
 #[derive(Debug)]
 pub(crate) struct Actions {

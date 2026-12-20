@@ -26,11 +26,11 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
             DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
-            LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE,
-            WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-            WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+            IsIconic, IsWindowVisible, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
+            TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP,
+            WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+            WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -127,6 +127,18 @@ impl Drop for Tray {
 /// 托盘是否已成功创建；未创建时关闭按钮不能把窗口藏到无法恢复的地方。
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
+}
+
+/// 主窗口当前是否在桌面上可见且未最小化（未收进托盘）。
+/// 用于决定后台 ZCode 定时领取遇到交互验证码时是否直接弹出验证窗。
+pub(crate) fn main_window_visible() -> bool {
+    let raw = MAIN_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return true;
+    }
+    let hwnd = raw as HWND;
+    // SAFETY: hwnd 是主窗口句柄，仅做只读状态查询。
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
 /// 读取并清除「托盘请求显示窗口」标记。

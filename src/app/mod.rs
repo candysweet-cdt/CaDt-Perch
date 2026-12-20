@@ -20,6 +20,7 @@ pub(crate) mod minimax;
 mod minimax_picker_tests;
 pub(crate) mod official;
 mod proxy_pool;
+pub(crate) mod scheduler;
 pub(crate) mod settings_more;
 pub(crate) mod tunnel;
 pub(crate) mod update;
@@ -125,6 +126,39 @@ enum AppEvent {
     },
     /// 手动检查更新的结果（版本号或可读失败原因）。
     UpdateChecked(Result<crate::core::update::Outcome, String>),
+    /// 定时自动领取：兜底读取桌面账号列表完成。
+    ScheduleAccountsLoaded {
+        request: u64,
+        result: Result<Vec<String>, String>,
+    },
+    /// 定时自动领取：单个账号每日签到结果。
+    ScheduleDailyStep {
+        request: u64,
+        account_id: String,
+        outcome: scheduler::runner::AccountOutcome,
+    },
+    /// 定时自动领取：ZCode 活动套餐查询可领项结果。
+    ScheduleZCodeOffers {
+        request: u64,
+        account_id: String,
+        outcome: scheduler::runner::ZCodeOffersOutcome,
+    },
+    /// 定时自动领取：ZCode 活动套餐准备结果。
+    ScheduleZCodePrepared {
+        request: u64,
+        account_id: String,
+        plan_id: String,
+        outcome: Box<scheduler::runner::ZCodePrepareOutcome>,
+    },
+    /// 定时自动领取：ZCode 活动套餐提交结果。
+    ScheduleZCodeSubmitted {
+        request: u64,
+        account_id: String,
+        plan_id: String,
+        outcome: scheduler::runner::ZCodeSubmitOutcome,
+    },
+    /// 定时自动领取：ZCode 独立验证码辅助窗口结果。
+    ScheduleCaptcha(u64, crate::captcha::Outcome),
 }
 
 /// 应用控制器：持有状态机、平台实例与后台任务队列；只在主线程调用。
@@ -168,6 +202,8 @@ pub struct App {
     tunnel: tunnel::Ui,
     /// 手动检查更新的进行状态与最近一次结果。
     update: update::State,
+    /// 定时自动领取调度器（任务列表、随机错峰、失败重试与执行记录）。
+    scheduler: scheduler::Scheduler,
 }
 
 impl App {
@@ -224,6 +260,7 @@ impl App {
             bindings: bindings::Store::default(),
             tunnel: tunnel::Ui::default(),
             update: update::State::default(),
+            scheduler: scheduler::Scheduler::new(secret::state_dir().ok()),
         })
     }
 
@@ -344,12 +381,11 @@ impl App {
                     .iter()
                     .filter(|account| account.id.starts_with("cxa-"))
                     .map(|account| {
-                        let raw = if account.label.trim().is_empty() {
-                            account.detail.trim()
-                        } else {
-                            account.label.trim()
-                        };
-                        let label = crate::core::model::detail_text(raw, masked);
+                        let label = crate::core::model::account_title(
+                            &account.label,
+                            &account.detail,
+                            masked,
+                        );
                         let checked = selected.is_none_or(|ids| ids.contains(&account.id));
                         (account.id.clone(), label, checked)
                     })
@@ -610,6 +646,7 @@ impl App {
     /// 界面销毁前调用：之后后台结果只入队，不再请求重绘；同时关闭本地反代监听与验证码窗口。
     pub fn detach(&mut self) {
         self.claim_flow.cancel_all();
+        self.cancel_schedules();
         self.queue.detach();
         self.proxy.stop();
     }
@@ -714,10 +751,53 @@ impl App {
                     self.preserve_status = (!text.is_empty()).then_some(text);
                 }
                 AppEvent::UpdateChecked(result) => self.update_checked(result),
+                AppEvent::ScheduleAccountsLoaded { request, result } => {
+                    self.scheduler_accounts_loaded(request, result)
+                }
+                AppEvent::ScheduleDailyStep {
+                    request,
+                    account_id,
+                    outcome,
+                } => self.scheduler_daily_step(request, account_id, outcome),
+                AppEvent::ScheduleZCodeOffers {
+                    request,
+                    account_id,
+                    outcome,
+                } => self.scheduler_zcode_event(scheduler::zcode::ZCodeEvent::Offers {
+                    request,
+                    account_id,
+                    outcome,
+                }),
+                AppEvent::ScheduleZCodePrepared {
+                    request,
+                    account_id,
+                    plan_id,
+                    outcome,
+                } => self.scheduler_zcode_event(scheduler::zcode::ZCodeEvent::Prepared {
+                    request,
+                    account_id,
+                    plan_id,
+                    outcome,
+                }),
+                AppEvent::ScheduleZCodeSubmitted {
+                    request,
+                    account_id,
+                    plan_id,
+                    outcome,
+                } => self.scheduler_zcode_event(scheduler::zcode::ZCodeEvent::Submitted {
+                    request,
+                    account_id,
+                    plan_id,
+                    outcome,
+                }),
+                AppEvent::ScheduleCaptcha(request, outcome) => {
+                    self.scheduler_captcha(request, outcome)
+                }
             }
         }
         self.tick_auto_claim();
         self.tick_codex_auto_warmup();
+        self.tick_schedules();
         self.tick_background();
         had_events
     }

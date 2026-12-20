@@ -83,6 +83,24 @@ pub fn random_hex(byte_len: usize) -> Result<String, SecretError> {
     Ok(hex)
 }
 
+/// 生成一个系统级随机无符号 32 位整数，用于定时任务的错峰波动与退避抖动。
+pub fn random_u32() -> Result<u32, SecretError> {
+    let mut bytes = [0u8; 4];
+    // SAFETY: 固定 4 字节栈缓冲区，使用系统首选 RNG。
+    let status = unsafe {
+        BCryptGenRandom(
+            ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(SecretError::Random);
+    }
+    Ok(u32::from_le_bytes(bytes))
+}
+
 /// 用当前 Windows 用户的 DPAPI 加密；只有同一用户在本机才能解开。
 pub fn protect(plain: &[u8]) -> Result<Vec<u8>, SecretError> {
     dpapi(plain, false)

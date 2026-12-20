@@ -2,6 +2,7 @@
 
 mod actions;
 mod analysis_page;
+mod auto_claim_page;
 mod backup_dialog;
 mod board;
 mod capability;
@@ -15,6 +16,7 @@ mod proxy_bind_section;
 mod proxy_page;
 mod proxy_pool_section;
 mod proxy_tunnel_section;
+mod schedule_dialog;
 mod segmented;
 mod settings_more;
 mod settings_page;
