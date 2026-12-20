@@ -2,10 +2,26 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.2.5] - 2026-12-20
+
+### 变更
+
+- **设置图标移到侧栏右下角**：宽窗的设置齿轮从标题栏右上角（品牌同一行）改到左侧栏底部右下角，与左下角版本号同一行；悬停、按下、当前设置页与焦点环行为不变，窄窗仍可从平台选择菜单进入设置。底部区域收紧到只包住这一行（52 DIP，无中文字体提示时 72 DIP），不再留出整块空白，给平台导航让出更多滚动空间。
+- **账号选项不再重复脱敏名称**：Codex 配置「自动预热账号」与定时任务「指定账号」胶囊的展示名改为与账号列表标题同口径（新增 `core::model::account_title`）：名称是邮箱/别名时原样显示，只有名称为空时才回退到副标题并按「账号联系方式脱敏」处理，修正列表显示完整邮箱而选项胶囊却显示 `o***c@hotmail.com` 的不一致。
+- **反代兼容性补齐（对照 codex-tools）**：三条入口不再转发 `temperature`、`top_p`、`stream_options`、`presence_penalty` 等上游不接受的字段，工具定义保留 `strict`；按模型目录 `supported_reasoning_levels` 降级不支持的推理强度（`none`/`minimal`→`low`、`gpt-5.5` 的 `max`→`xhigh`、`disabled`/`persistent` 兼容），内置目录补 `gpt-5.4`；Chat/Anthropic 支持图片、文件、未知块/角色降级与缺名工具跳过，`response_format`→`text.format`，Anthropic `system` 改为 `instructions` 并剥离 `x-anthropic-billing-header`；补齐 Chat / Anthropic 的流式与非流式工具调用、`incomplete`/`failed` 终态（此前只转文本，Chat 失败流仅发 `[DONE]`）；上游 4xx 现在带上 JSON 里的简短原因（单行、最多 160 字符）并同步到「最近错误」；本机监听支持 chunked 请求体、绝对 URI 请求行、非 UTF-8 头值、合法标点头名与 `Expect: 100-continue`；上游沿用下游 `session-id` 并白名单透传 Codex 上下文头。
+- **自动预热改在 5 小时窗口重置后触发**：Codex 自动预热不再固定等满一个间隔，5 小时窗口仍在使用中且未重置时把下一轮排期提前到重置后 15 秒，避免重置后看起来「只有手动刷新才预热」。
+
+### 修复
+
+- **WorkBuddy / ZCode 目录迁移后的导入、添加异常**：WorkBuddy 的栖木自有状态目录允许用户主目录等中间父目录存在目录联接（如把 `C:\Users` 迁到 D 盘）或 OneDrive 重定向，仍拒绝叶子重解析点、保留名与数据流；ZCode 的 Windows 凭据管理器条目按盘符/用户名大小写与斜杠变体依次只读探测，避免路径大小写差异导致解密失败。两者列表刷新遇短时锁竞争都会重试。
+- **ZCode 导出不再静默写入密文**：本机解不开的 `enc:` 信封（含 `config`）现在直接报错并提示先在客户端重新登录，不再把密文写进导出文件、导致换机后无法导入。
+- **导入文件支持 UTF-8 BOM**：各平台导入先剥离 BOM，记事本保存过的导出文件也能正常导入。
+
 ## [0.2.0] - 2026-12-20
 
 ### 新增
 
+- **定时自动领取**：左侧栏置顶「自动领取」页（窄窗收进平台选择菜单），可对 WorkBuddy 国内/国际、Qoder 国内/国际、MiniMax 国内、ZCode 添加定时任务：单次 / 每天 / 每周 / 间隔 / Cron 五种规则，可限定指定桌面账号；默认开启 0–5 分钟随机错峰（可调 10 秒–120 分钟），可选失败自动重试（1–5 次、1/3/5/10 分钟指数退避）。列表显示启停开关、下次触发时间、实时错峰/重试/验证码等待状态与上次结果，支持立即执行、编辑与二次确认删除，并保留最近执行记录。任务保存在 `%USERPROFILE%\.cadt-perch\schedules.json`（不含凭据，写前留备份）；ZCode 遇到交互验证码时复用独立 WebView2 辅助窗口，主窗口在托盘时不抢占焦点。
 - **手动检查更新**：设置页「关于与更新」显示当前版本与「检查更新」按钮，经 `core::http` 访问 Gitee 的 `releases/latest` 网页入口，读取其 302 重定向 `Location` 里的最新发行标签并按数字段比较（忽略 `v` 前缀与 `-`/`+` 后缀）；新增 `core::http::request_without_redirect`（WinHTTP 重定向策略设为 never）并在 3xx 响应上读取 `Location` 头，WinHTTP User-Agent 改为跟随包版本。不走会被匿名限流的 Gitee API（匿名请求常直接返回 403 限流），有新版本时提示版本号并提供「打开发布页」按钮（在系统浏览器打开 Gitee Releases 固定地址）。只查询版本号，不在程序内下载、替换或重启；网络失败、被限流（403/429）或仓库暂无发行版（404）时只显示对应提示，不弹窗、不影响账号切换与领取。
 - **整库备份 / 换机迁移**：设置页「备份与迁移」把全部平台的账号（含登录凭据）与账号排列加密成一个 `.cadt-backup` 文件：口令经 PBKDF2-HMAC-SHA-256（60 万次，Windows CNG）派生，AES-256-GCM 认证加密；口令只由用户保管，栖木不保存。导出前输入两遍口令并确认风险，恢复时先解密预览各平台账号数、再确认导入；逐平台独立、只新增或合并不删除，覆盖前保留原排列。WorkBuddy、Qoder、ZCode、MiniMax 桌面账号补齐导入导出（WorkBuddy 5.13+ 的客户端加密信封、MiniMax 的刷新令牌在换机后可能需要重新登录；ZCode 凭据在本机有系统密钥时重新封装，否则写明文）。反代 Key、用量记录与设置不在备份范围内。
 - **Codex 配置一键绑定本机反代**：反代页「客户端绑定」可把全局 `~/.codex/config.toml` 或任意一个独立 CLI 配置指向本机反代——写入顶层 `model_provider` 与带标记的 `[model_providers.cadt_perch]`（`base_url`、`wire_api = "responses"`、`http_headers` 带本地 Key），其余内容逐字节保留、CRLF 不变，覆盖前留 `config.toml.1.bak`；原提供方记在段落里，解除绑定时逐字节还原，用户事后手改的取值不被覆盖。本地 Key 以明文写入配置，操作前有写明风险的二次确认（默认焦点在取消）；反代端口或 Key 变化后提示「重新绑定」。
@@ -32,15 +48,12 @@
 
 ### 变更
 
-- **设置图标移到侧栏右下角**：宽窗的设置齿轮从标题栏右上角（品牌同一行）改到左侧栏底部右下角，与左下角版本号同一行；悬停、按下、当前设置页与焦点环行为不变，窄窗仍可从平台选择菜单进入设置。底部区域收紧到只包住这一行（52 DIP，无中文字体提示时 72 DIP），不再留出整块空白，给平台导航让出更多滚动空间。
 - **侧栏版本号随构建更新**：左下角「栖木 x.y.z」改为读取 `Cargo.toml` 包版本（编译期写入），修正此前写死为 `0.1.0`、发版后与实际版本不一致的问题。
-- **账号选项不再重复脱敏名称**：Codex 配置「自动预热账号」与定时任务「指定账号」胶囊的展示名改为与账号列表标题同口径（新增 `core::model::account_title`）：名称是邮箱/别名时原样显示，只有名称为空时才回退到副标题并按「账号联系方式脱敏」处理，修正列表显示完整邮箱而选项胶囊却显示 `o***c@hotmail.com` 的不一致。
 - **关闭收进系统托盘**：标题栏关闭按钮、Alt+F4 与任务栏关闭不再留在任务栏，而是隐藏到右下角通知区域（首次隐藏弹一次托盘提示）；左键图标恢复窗口，右键菜单提供「显示主窗口 / 退出栖木」。托盘图标在独立线程维护并处理 Explorer 重启后的重新注册；托盘创建失败时退回最小化。
 - **界面迁移到 egui / eframe**：主工作台、融合标题栏、平台栏、账号/配置表、空态与手动指引、确认框、重命名框与弹出菜单改用 egui 0.38 + eframe（winit/glow/AccessKit）实现；沿用原色板、字级、120 ms 动效与系统外观/高对比调色板。后台任务改为回调唤醒重绘。保留账号切换、积分签到、官方指引、独立配置与本地排序等行为；移除旧 Win32 自绘界面与 HWND 截图夹具，release 体积约增至 5 MB。
 - **融合标题栏**：主窗口去掉系统标题栏，品牌与最小化 / 最大化 / 关闭按钮融入内容顶部并与页面同底色；保留拖动、双击最大化/还原、贴边 Snap、四边缩放与系统菜单。默认客户区与最小客户区相应各增加 40 DIP 的标题栏高度。
 - **账号行额度窗口改用进度条**：Codex / Claude / Antigravity 桌面账号的额度读数改为「名称 · 进度条 · 剩余百分比 · 重置倒计时」对齐显示；宽窗放右侧额度列，行宽 < 640 时叠在名称下方；≥50% 松针绿、20–49% 琥珀、<20% 或耗尽玫红，耗尽显示「已用尽」；计划类型与更新时间合成一行副信息，名称是邮箱时不再重复脱敏邮箱；表头改为「剩余额度」，窄窗隐藏。
 - Qoder 与 ZCode 从只读指引 / 浏览器资料别名改为客户端登录快照切换；只有接入每账号积分查询的平台才显示可用的「领取积分」按钮。
-- **反代兼容性补齐（对照 codex-tools）**：三条入口不再转发 `temperature`、`top_p`、`stream_options`、`presence_penalty` 等上游不接受的字段，工具定义保留 `strict`；按模型目录 `supported_reasoning_levels` 降级不支持的推理强度（`none`/`minimal`→`low`、`gpt-5.5` 的 `max`→`xhigh`、`disabled`/`persistent` 兼容），内置目录补 `gpt-5.4`；Chat/Anthropic 支持图片、文件、未知块/角色降级与缺名工具跳过，`response_format`→`text.format`，Anthropic `system` 改为 `instructions` 并剥离 `x-anthropic-billing-header`；补齐 Chat / Anthropic 的流式与非流式工具调用、`incomplete`/`failed` 终态（此前只转文本，Chat 失败流仅发 `[DONE]`）；上游 4xx 现在带上 JSON 里的简短原因（单行、最多 160 字符）并同步到「最近错误」；本机监听支持 chunked 请求体、绝对 URI 请求行、非 UTF-8 头值、合法标点头名与 `Expect: 100-continue`；上游沿用下游 `session-id` 并白名单透传 Codex 上下文头。
 - **对话框与菜单自绘**：二次确认（原系统 MessageBox）、重命名与绑定 Edge 资料对话框、平台与「更多」弹出菜单统一换成应用色板与字级的融合样式；对话框默认焦点在取消，菜单保留键盘操作与禁用项跳过。
 - **项目范围调整**：`AGENTS.md` 允许仅限本机的个人账号 API 反代与用量分析，继续禁止对外匿名网关、批量注册与向非授权地址转发凭据。
 
@@ -70,6 +83,7 @@
 - 仅 Windows；切换、领取、添加、解绑的写流程只在合成夹具上测试，尚未在真实客户端验证。
 - 真实屏幕上的键鼠、读屏、输入法与跨屏 DPI 行为未测。
 
-[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.2.0...main
+[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.2.5...main
+[0.2.5]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.5
 [0.2.0]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0
 [0.1.0]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.1.0

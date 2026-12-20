@@ -213,14 +213,17 @@ mod tests {
         assert_eq!(classify_status(500), Err(CheckError::Failed));
         assert_eq!(classify_status(200), Err(CheckError::Failed));
 
-        let location = "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0";
+        // 当前版本取自 Cargo.toml，断言里不能写死，否则每次升版本都会失败。
+        let location =
+            format!("https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v{CURRENT_VERSION}");
         assert_eq!(
-            resolve(302, Some(location)),
+            resolve(302, Some(&location)),
             Ok(Outcome::UpToDate {
-                current: "0.2.0".to_owned(),
-                latest: "0.2.0".to_owned(),
+                current: CURRENT_VERSION.to_owned(),
+                latest: CURRENT_VERSION.to_owned(),
             })
         );
+        let location = "https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0";
         assert_eq!(resolve(302, None), Err(CheckError::Invalid));
         assert_eq!(resolve(302, Some(RELEASES_URL)), Err(CheckError::Invalid));
         assert_eq!(resolve(404, None), Err(CheckError::NoRelease));
