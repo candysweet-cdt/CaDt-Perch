@@ -172,6 +172,24 @@ pub(crate) fn terminal_glyph(ui: &Ui, mid: Pos2, ink: Color32) {
     p.line_segment([mid + vec2(0.5, 3.5), mid + vec2(6.0, 3.5)], s);
 }
 
+/// 设置入口的齿轮轮廓：8 齿外轮廓 + 中心孔，与其它矢量图形共用线宽。
+pub(crate) fn settings_glyph(ui: &Ui, mid: Pos2, ink: Color32) {
+    let s = Stroke::new(t::GLYPH_STROKE, ink);
+    let p = ui.painter();
+    let pts: Vec<Pos2> = (0..16)
+        .map(|i| {
+            let angle = i as f32 * std::f32::consts::TAU / 16.0;
+            let radius = if i % 2 == 0 { 7.6 } else { 5.6 };
+            mid + vec2(angle.cos() * radius, angle.sin() * radius)
+        })
+        .collect();
+    for pair in pts.windows(2) {
+        p.line_segment([pair[0], pair[1]], s);
+    }
+    p.line_segment([pts[pts.len() - 1], pts[0]], s);
+    p.circle_stroke(mid, 2.3, s);
+}
+
 /// 外部链接的小箭头（指向右上角）。
 pub(crate) fn external_glyph(ui: &Ui, mid: Pos2, ink: Color32) {
     let s = Stroke::new(t::GLYPH_STROKE, ink);
@@ -414,6 +432,60 @@ pub(crate) fn link_button(
             .galley(pos2(x, cy - galley.size().y / 2.0), galley.clone(), ink);
         external_glyph(ui, pos2(x + galley.size().x + 3.0 + 6.0, cy), ink);
         if enabled && focus_ring(&resp) {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                t::RADIUS,
+                Stroke::new(t::FOCUS_WIDTH, p.focus.color32()),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    resp
+}
+
+/// 仅含矢量图标的方形按钮（如侧栏头部的设置入口）。悬停、按下与当前页用底色区分，
+/// 键盘聚焦时绘制焦点环；可访问角色为 Button，`label` 同时作为可访问名称。
+pub(crate) fn icon_button(
+    ui: &mut Ui,
+    p: &Palette,
+    rect: Rect,
+    active: bool,
+    label: &str,
+    draw: impl FnOnce(&Ui, Pos2, Color32),
+) -> Response {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("icon-button", label)),
+        Sense::click(),
+    );
+    let accessible = if active {
+        format!("{label}，当前页面")
+    } else {
+        label.to_owned()
+    };
+    resp.widget_info(move || WidgetInfo::selected(Role::Button, true, active, &accessible));
+    if ui.is_rect_visible(rect) {
+        let body = rect.shrink(2.0);
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(body, t::RADIUS, p.selected.color32());
+        } else if resp.hovered() || active {
+            let fill = if resp.hovered() {
+                p.hover.color32()
+            } else {
+                p.selected.color32()
+            };
+            ui.painter().rect_filled(body, t::RADIUS, fill);
+        }
+        let ink = if active {
+            p.accent.color32()
+        } else if resp.hovered() {
+            p.text.color32()
+        } else {
+            p.secondary.color32()
+        };
+        draw(ui, rect.center(), ink);
+        if focus_ring(&resp) {
             ui.painter().rect_stroke(
                 rect.shrink(1.0),
                 t::RADIUS,
@@ -715,7 +787,7 @@ pub(crate) fn check_chip(
 mod tests {
     use super::*;
     use crate::ui::tokens::LIGHT;
-    use eframe::egui::{Context, RawInput, Shape};
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Shape};
 
     #[test]
     fn checkbox_bounds_cover_box_and_label() {
@@ -792,6 +864,38 @@ mod tests {
             rect.right()
         );
         assert!(pos.y >= rect.top() && pos.y + size.y <= rect.bottom());
+    }
+
+    #[test]
+    fn icon_button_click_activates() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(36.0, 36.0));
+        let pos = rect.center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let run = |events: Vec<Event>| -> bool {
+            let mut clicked = false;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120.0, 80.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = icon_button(ui, &LIGHT, rect, false, "设置", settings_glyph);
+                    clicked = activated(ui, &resp);
+                },
+            );
+            out.textures_delta.clear();
+            clicked
+        };
+        assert!(!run(vec![]));
+        assert!(!run(vec![Event::PointerMoved(pos), click(true)]));
+        assert!(run(vec![click(false)]));
     }
 
     #[test]
