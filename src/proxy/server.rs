@@ -84,6 +84,9 @@ pub(super) fn spawn(
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // 监听 socket 是非阻塞的；Windows 上 accept 出来的连接会继承这个状态，
+                    // 读请求时一旦数据还没到齐就返回 WouldBlock，被当成「无法解析请求」。
+                    let _ = stream.set_nonblocking(false);
                     if config.stats.active.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
                         let _ = write_response(
                             &mut stream,
@@ -130,12 +133,20 @@ fn parse_head(head: &str) -> Result<HeadParts, ()> {
     let mut parts = first.split_whitespace();
     let method = parts.next().ok_or(())?;
     let target = parts.next().ok_or(())?;
-    if method.is_empty()
-        || !method.bytes().all(|b| b.is_ascii_uppercase())
-        || !target.starts_with('/')
-    {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(());
     }
+    // 兼容以本机反代作为 HTTP 代理时发来的绝对 URI 形式（http://host:port/path）。
+    let target = if target.starts_with('/') {
+        target
+    } else if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        rest.find('/').map_or("/", |index| &rest[index..])
+    } else {
+        return Err(());
+    };
     let path = target.split('?').next().unwrap_or("/").to_owned();
     let mut headers = HashMap::new();
     for line in lines {
@@ -144,10 +155,11 @@ fn parse_head(head: &str) -> Result<HeadParts, ()> {
         }
         let (name, value) = line.split_once(':').ok_or(())?;
         let name = name.trim().to_ascii_lowercase();
+        // RFC 9110 token：允许部分客户端携带带点号等合法字符的自定义头名。
         if name.is_empty()
-            || name
+            || !name
                 .bytes()
-                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&b))
         {
             return Err(());
         }
@@ -176,37 +188,118 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
             return Err(431);
         }
     };
-    let text = std::str::from_utf8(&head[..head_end]).map_err(|_| 400u16)?;
-    let (method, path, headers, length) = parse_head(text).map_err(|_| 400u16)?;
-    if headers
+    // 只按 ASCII 语法解析请求行与头名，头值中的非 UTF-8 字节（部分客户端会带 GBK 文案）
+    // 用替换字符容忍，不因一个自定义头把整个请求判成无法解析。
+    let text = String::from_utf8_lossy(&head[..head_end]);
+    let (method, path, headers, length) = parse_head(&text).map_err(|_| 400u16)?;
+    let chunked = headers
         .get("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    if headers
+        .get("expect")
+        .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+        && stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(|_| 400u16)
+            .is_err()
     {
-        return Err(501);
+        return Err(400);
     }
-    let length = length.unwrap_or(0);
-    if length > MAX_BODY_BYTES {
-        return Err(413);
-    }
-    let mut body: Vec<u8> = head[head_end + 4..].to_vec();
-    if body.len() > length {
-        body.truncate(length);
-    }
-    while body.len() < length {
-        let remaining = length - body.len();
-        let chunk = remaining.min(buffer.len());
-        let read = stream.read(&mut buffer[..chunk]).map_err(|_| 400u16)?;
-        if read == 0 {
-            return Err(400);
+    let body = if chunked {
+        read_chunked_body(stream, &head[head_end + 4..])?
+    } else {
+        let length = length.unwrap_or(0);
+        if length > MAX_BODY_BYTES {
+            return Err(413);
         }
-        body.extend_from_slice(&buffer[..read]);
-    }
+        let mut body: Vec<u8> = head[head_end + 4..].to_vec();
+        if body.len() > length {
+            body.truncate(length);
+        }
+        while body.len() < length {
+            let remaining = length - body.len();
+            let chunk = remaining.min(buffer.len());
+            let read = stream.read(&mut buffer[..chunk]).map_err(|_| 400u16)?;
+            if read == 0 {
+                return Err(400);
+            }
+            body.extend_from_slice(&buffer[..read]);
+        }
+        body
+    };
     Ok(Request {
         method,
         path,
         headers,
         body,
     })
+}
+
+/// 逐块解码 `Transfer-Encoding: chunked` 请求体（部分 HTTP 客户端发 POST 时使用）。
+/// 返回 Ok(true) 表示读到终止块，Ok(false) 表示还需更多字节。
+fn decode_chunked(raw: &[u8], cursor: &mut usize, out: &mut Vec<u8>) -> Result<bool, u16> {
+    loop {
+        let line_end = match raw[*cursor..].windows(2).position(|w| w == b"\r\n") {
+            Some(position) => *cursor + position,
+            None => return Ok(false),
+        };
+        let line = std::str::from_utf8(&raw[*cursor..line_end]).map_err(|_| 400u16)?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() {
+            return Err(400);
+        }
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| 400u16)?;
+        if size == 0 {
+            let after = line_end + 2;
+            if raw.len() >= after + 2 && &raw[after..after + 2] == b"\r\n" {
+                *cursor = after + 2;
+                return Ok(true);
+            }
+            // 终止块后允许带 trailer，以空行结束。
+            if let Some(end) = raw[after..].windows(4).position(|w| w == b"\r\n\r\n") {
+                *cursor = after + end + 4;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if size > MAX_BODY_BYTES.saturating_sub(out.len()) {
+            return Err(413);
+        }
+        let data_start = line_end + 2;
+        let data_end = data_start.checked_add(size).ok_or(400u16)?;
+        if raw.len() < data_end + 2 {
+            return Ok(false);
+        }
+        if &raw[data_end..data_end + 2] != b"\r\n" {
+            return Err(400);
+        }
+        out.extend_from_slice(&raw[data_start..data_end]);
+        *cursor = data_end + 2;
+    }
+}
+
+fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, u16> {
+    let mut raw = initial.to_vec();
+    let mut body = Vec::new();
+    let mut cursor = 0usize;
+    let mut buffer = [0u8; 4096];
+    loop {
+        if decode_chunked(&raw, &mut cursor, &mut body)? {
+            return Ok(body);
+        }
+        if raw.len() > MAX_BODY_BYTES + 1024 * 1024 {
+            return Err(413);
+        }
+        if cursor > 64 * 1024 {
+            raw.drain(..cursor);
+            cursor = 0;
+        }
+        let read = stream.read(&mut buffer).map_err(|_| 400u16)?;
+        if read == 0 {
+            return Err(400);
+        }
+        raw.extend_from_slice(&buffer[..read]);
+    }
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -374,6 +467,33 @@ fn pool_update<T>(cfg: &Config, update: impl FnOnce(&mut PoolState) -> T) -> T {
 }
 
 /// 把秒 / 毫秒时间戳或“多少秒后”换算成时刻；已经过去的时间不采纳。
+/// 从上游错误响应中提取简短原因（只读 JSON 的 message/detail 一类文本字段，限长压成单行）。
+/// 读不到就返回 None，不回显原始 HTML、整段正文或凭据；供用户判断是哪个参数被拒。
+fn upstream_error_detail(mut response: StreamingResponse) -> Option<String> {
+    error_detail_from_body(&response.drain(RATE_LIMIT_BODY_BYTES))
+}
+
+fn error_detail_from_body(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let raw = value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("detail").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(Value::as_str))
+        .or_else(|| value.pointer("/error/detail").and_then(Value::as_str))
+        .or_else(|| value.get("msg").and_then(Value::as_str))?;
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut text: String = cleaned.chars().take(160).collect();
+    if cleaned.chars().count() > 160 {
+        text.push('…');
+    }
+    Some(text)
+}
+
 fn parse_reset(raw: &str) -> Option<Instant> {
     let number: f64 = raw.trim().parse().ok()?;
     if !number.is_finite() || number < 0.0 {
@@ -527,7 +647,21 @@ fn handle_proxy(
         )
     });
     let payload_text = payload.to_string();
-    let session_id = uuid_like();
+    // 优先沿用下游客户端自带的会话标识（Codex CLI 等会发），让上游缓存与账号绑定跨轮一致；
+    // 仅接受可安全放进请求头的 ASCII 值，否则生成新的。
+    let session_id = request
+        .headers
+        .get("session-id")
+        .or_else(|| request.headers.get("session_id"))
+        .map(|value| value.trim())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .map(str::to_owned)
+        .or_else(|| stable_session_id(&body, &model))
+        .unwrap_or_else(uuid_like);
     let attempts = order.len().min(MAX_ATTEMPTS);
     let mut last_status = 502u16;
     for index in &order[..attempts] {
@@ -538,7 +672,8 @@ fn handle_proxy(
         let mut auth = candidate.auth.clone();
         let mut refreshed = false;
         loop {
-            let headers = upstream_headers(&auth, candidate, &session_id, uses_lite);
+            let headers =
+                upstream_headers(&auth, candidate, &session_id, uses_lite, &request.headers);
             let started = Instant::now();
             let response = upstream::start(
                 "POST",
@@ -600,13 +735,11 @@ fn handle_proxy(
                 pool_update(cfg, |state| pool::sidestep(state, &candidate.id));
                 break; // 交给下一个账号
             }
-            return respond_error(
-                stream,
-                cfg,
-                kind,
-                status,
-                &format!("上游拒绝了请求（HTTP {status}）。"),
-            );
+            let message = match upstream_error_detail(upstream) {
+                Some(detail) => format!("上游拒绝了请求（HTTP {status}）：{detail}"),
+                None => format!("上游拒绝了请求（HTTP {status}）。"),
+            };
+            return respond_error(stream, cfg, kind, status, &message);
         }
     }
     let out_status = if last_status == 429 { 429 } else { 502 };
@@ -634,11 +767,90 @@ fn uuid_like() -> String {
     }
 }
 
+/// 同一段对话每一轮都相同的会话指纹：取「模型 + 首条 user 消息」的 SHA-256 前 16 字节，
+/// 拼成 UUID 样式。下游（如只发 Chat Completions 的客户端）不带 session-id 时，
+/// 用随机 UUID 会让上游把每轮都当成新会话，整段历史每轮重新计费、提示词缓存永不命中。
+fn stable_session_id(body: &Value, model: &str) -> Option<String> {
+    let seed = first_user_text(body)?;
+    let mut input = Vec::with_capacity(model.len() + seed.len() + 1);
+    input.extend_from_slice(model.as_bytes());
+    input.push(0);
+    input.extend_from_slice(seed.as_bytes());
+    let digest = crate::core::crypto::sha256(&input).ok()?;
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// 从三种入口的请求体里取首条 user 消息的文本；找不到就返回 None（退回随机会话 ID）。
+fn first_user_text(body: &Value) -> Option<String> {
+    fn content_text(content: &Value) -> String {
+        match content {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    }
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if message.get("role").and_then(Value::as_str) == Some("user") {
+                let text = message.get("content").map(content_text).unwrap_or_default();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    match body.get("input") {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(Value::Array(items)) => items.iter().find_map(|item| {
+            if item.get("role").and_then(Value::as_str) != Some("user") {
+                return None;
+            }
+            let text = item.get("content").map(content_text).unwrap_or_default();
+            (!text.is_empty()).then_some(text)
+        }),
+        _ => None,
+    }
+}
+
+/// 可从下游透传给上游的 Codex 上下文头白名单（不含任何鉴权或 hop-by-hop 头）。
+const CODEX_CONTEXT_HEADERS: [&str; 14] = [
+    "x-codex-turn-state",
+    "x-codex-turn-metadata",
+    "x-codex-beta-features",
+    "x-codex-window-id",
+    "x-codex-installation-id",
+    "x-codex-parent-thread-id",
+    "thread-id",
+    "x-openai-subagent",
+    "x-openai-memgen-request",
+    "x-responsesapi-include-timing-metrics",
+    "x-client-request-id",
+    "traceparent",
+    "tracestate",
+    "baggage",
+];
+
 fn upstream_headers(
     auth: &Value,
     candidate: &ProxyAccount,
     session_id: &str,
     uses_lite: bool,
+    downstream: &HashMap<String, String>,
 ) -> Vec<(String, String)> {
     let access = auth
         .pointer("/tokens/access_token")
@@ -672,6 +884,18 @@ fn upstream_headers(
     }
     if !account_id.is_empty() {
         headers.insert(1, ("ChatGPT-Account-Id".to_owned(), account_id));
+    }
+    for name in CODEX_CONTEXT_HEADERS {
+        if let Some(value) = downstream.get(name) {
+            let value = value.trim();
+            if !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            {
+                headers.push((name.to_owned(), value.to_owned()));
+            }
+        }
     }
     headers
 }
@@ -885,6 +1109,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_absolute_form_targets_and_extracts_upstream_error_detail() {
+        let (method, path, _, _) =
+            parse_head("GET http://127.0.0.1:8787/v1/models?x=1 HTTP/1.1\r\nHost: x").unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/models");
+        let (_, path, _, _) =
+            parse_head("POST https://chatgpt.com/backend-api/codex/responses HTTP/1.1").unwrap();
+        assert_eq!(path, "/backend-api/codex/responses");
+        assert!(parse_head("GET ftp://example.com/x HTTP/1.1").is_err());
+        assert_eq!(
+            error_detail_from_body(
+                br#"{"error":{"message":"Unsupported parameter: temperature\n","type":"invalid_request_error"}}"#
+            )
+            .as_deref(),
+            Some("Unsupported parameter: temperature")
+        );
+        let (method, path, headers, _) = parse_head(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nX-Client.Name: v\r\nContent-Length: 0",
+        )
+        .unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(headers.get("x-client.name").map(String::as_str), Some("v"));
+
+        let chunked = b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert!(decode_chunked(chunked, &mut cursor, &mut out).unwrap());
+        assert_eq!(out, b"Wikipedia");
+        assert_eq!(cursor, chunked.len());
+        // 分块尚未到齐时不报错，补齐后继续解析。
+        let split = b"4\r\nWi";
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert!(!decode_chunked(split, &mut cursor, &mut out).unwrap());
+        let rest = b"4\r\nWiki\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert!(decode_chunked(rest, &mut cursor, &mut out).unwrap());
+        assert_eq!(out, b"Wiki");
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert_eq!(decode_chunked(b"zz\r\n", &mut cursor, &mut out), Err(400));
+        assert_eq!(
+            decode_chunked(b"4\r\nWikiXX", &mut cursor, &mut out),
+            Err(400)
+        );
+
+        assert_eq!(
+            error_detail_from_body(br#"{"detail":"bad input"}"#).as_deref(),
+            Some("bad input")
+        );
+        assert_eq!(error_detail_from_body(b"<html>502</html>"), None);
+        assert_eq!(error_detail_from_body(br#"{"error":{"message":""}}"#), None);
+        let long = format!("{{\"message\":\"{}\"}}", "x".repeat(200));
+        let detail = error_detail_from_body(long.as_bytes()).unwrap();
+        assert_eq!(detail.chars().count(), 161, "超长原因截断并加省略号");
+        assert!(detail.ends_with('…'));
+    }
+
+    #[test]
     fn parses_requests_and_validates_keys() {
         let head = "POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nAuthorization: Bearer sk-test\r\n\r\n{}";
         let end = find_head_end(head.as_bytes()).unwrap();
@@ -921,6 +1206,7 @@ mod tests {
         assert!(models_json().contains("gpt-5.6-sol"));
         assert!(models_json().contains("gpt-6.3-astra"));
         assert!(models_json().contains("gpt-6.2-sol"));
+        assert!(models_json().contains("gpt-5.4"));
     }
 
     fn roundtrip(port: u16, request: &str) -> String {
@@ -985,6 +1271,12 @@ mod tests {
             "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nX-API-Key: sk-fixture-local-key\r\nContent-Length: 1\r\n\r\n{",
         );
         assert!(bad_json.starts_with("HTTP/1.1 400"));
+        let chunked = roundtrip(
+            port,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nX-API-Key: sk-fixture-local-key\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n0\r\n\r\n",
+        );
+        assert!(chunked.starts_with("HTTP/1.1 400"), "{chunked}");
+        assert!(chunked.contains("请求体不是有效的 JSON"), "{chunked}");
         let not_found = roundtrip(
             port,
             "GET /unknown HTTP/1.1\r\nHost: x\r\nX-API-Key: sk-fixture-local-key\r\n\r\n",
@@ -996,6 +1288,96 @@ mod tests {
     }
 
     #[test]
+    fn stable_session_id_is_stable_across_turns_and_differs_between_conversations() {
+        let first = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [
+                {"role": "system", "content": "规则"},
+                {"role": "user", "content": "第一句话"}
+            ]
+        });
+        let later = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [
+                {"role": "system", "content": "规则"},
+                {"role": "user", "content": "第一句话"},
+                {"role": "assistant", "content": "回复"},
+                {"role": "user", "content": "第二句话"}
+            ]
+        });
+        let other = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [{"role": "user", "content": "另一个会话"}]
+        });
+        let a = stable_session_id(&first, "gpt-6.3-astra").unwrap();
+        assert_eq!(a, stable_session_id(&later, "gpt-6.3-astra").unwrap());
+        assert_ne!(a, stable_session_id(&other, "gpt-6.3-astra").unwrap());
+        assert_eq!(a.len(), 36, "UUID 样式");
+        assert_eq!(a.chars().filter(|c| *c == '-').count(), 4);
+        // 内容部件数组与 Responses 的 input 同样能取到首条用户消息。
+        let parts = json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "第一句话"}]}]
+        });
+        assert_eq!(a, stable_session_id(&parts, "gpt-6.3-astra").unwrap());
+        let responses = json!({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "第一句话"}]}]
+        });
+        assert_eq!(a, stable_session_id(&responses, "gpt-6.3-astra").unwrap());
+        // 找不到用户消息时不伪造会话 ID（由调用方退回随机 UUID）。
+        assert!(stable_session_id(&json!({"messages": []}), "m").is_none());
+        assert!(stable_session_id(&json!({}), "m").is_none());
+    }
+
+    #[test]
+    fn accepts_request_split_across_writes() {
+        // 复现「老出错」：监听 socket 非阻塞时，头与体分两次到达会被判成 400。
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let home = std::env::temp_dir().join(format!(
+            "cadt-proxy-split-{}",
+            crate::core::secret::random_hex(6).unwrap()
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(ProxyStats::default());
+        let (refresh_tx, refresh_rx) = mpsc::channel();
+        let config = Config {
+            port,
+            api_key: "sk-fixture-local-key".into(),
+            strategy: "balanced".into(),
+            home,
+            excluded: Vec::new(),
+            stop: Arc::clone(&stop),
+            stats: Arc::clone(&stats),
+            pool: Arc::new(Mutex::new(PoolState::default())),
+            refresh_tx,
+            sync_models: false,
+        };
+        let handle = spawn(config, refresh_rx).unwrap();
+        use std::io::Read as _;
+        use std::net::TcpStream;
+        let body = r#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}"#;
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sk-fixture-local-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(head.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        stream.write_all(body.as_bytes()).unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        // 账号库为空 → 503；关键是不能再被读成「无法解析请求」的 400。
+        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+        assert!(!out.contains("无法解析请求"), "{out}");
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn upstream_headers_include_account_and_version() {
         let candidate = ProxyAccount {
             id: "cxa-000000000000000000000000".into(),
@@ -1004,13 +1386,32 @@ mod tests {
             account_id: "acct-1".into(),
             auth: json!({"tokens": {"access_token": "tok"}}),
         };
+        let downstream = HashMap::from([
+            ("x-codex-turn-metadata".to_owned(), "turn".to_owned()),
+            ("x-client-request-id".to_owned(), "req-1".to_owned()),
+            ("authorization".to_owned(), "Bearer sk-local".to_owned()),
+        ]);
         let headers = upstream_headers(
             &json!({"tokens": {"access_token": "tok"}}),
             &candidate,
             "sess",
             true,
+            &downstream,
         );
         let map: HashMap<_, _> = headers.into_iter().collect();
+        assert_eq!(
+            map.get("x-codex-turn-metadata").map(String::as_str),
+            Some("turn")
+        );
+        assert_eq!(
+            map.get("x-client-request-id").map(String::as_str),
+            Some("req-1")
+        );
+        assert_eq!(
+            map.get("Authorization").map(String::as_str),
+            Some("Bearer tok"),
+            "下游 Authorization 不能透传覆盖账号令牌"
+        );
         assert_eq!(
             map.get("Authorization").map(String::as_str),
             Some("Bearer tok")
@@ -1032,6 +1433,7 @@ mod tests {
             &candidate,
             "sess",
             false,
+            &HashMap::new(),
         );
         let classic: HashMap<_, _> = classic.into_iter().collect();
         assert!(

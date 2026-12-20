@@ -29,6 +29,8 @@ const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 struct ModelEntry {
     name: String,
     lite: bool,
+    /// 官方目录的 `supported_reasoning_levels[].effort`；空表示未知、不限制。
+    levels: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +48,8 @@ struct CacheModel {
     slug: String,
     #[serde(default)]
     lite: bool,
+    #[serde(default)]
+    levels: Vec<String>,
 }
 
 fn bundled_models() -> Vec<ModelEntry> {
@@ -54,6 +58,7 @@ fn bundled_models() -> Vec<ModelEntry> {
         .map(|name| ModelEntry {
             name: (*name).to_owned(),
             lite: catalog::bundled_uses_lite(name),
+            levels: catalog::bundled_levels(name),
         })
         .collect()
 }
@@ -101,6 +106,30 @@ pub(crate) fn is_lite_model(model: &str) -> bool {
     found.unwrap_or_else(|| catalog::bundled_uses_lite(family))
 }
 
+/// 该模型支持的推理强度列表（含 `ultra`/`persistent` 等原始级别名）；未知模型返回 None。
+/// 带日期快照按家族名查找；缓存缺级别时回退内置知识。
+pub(crate) fn supported_efforts(model: &str) -> Option<Vec<String>> {
+    let family = snapshot_family(model);
+    let lookup = |guard: &CatalogState| {
+        guard
+            .models
+            .iter()
+            .find(|entry| entry.name == family)
+            .map(|entry| {
+                if entry.levels.is_empty() {
+                    catalog::bundled_levels(family)
+                } else {
+                    entry.levels.clone()
+                }
+            })
+    };
+    let found = match active().read() {
+        Ok(guard) => lookup(&guard),
+        Err(poisoned) => lookup(&poisoned.into_inner()),
+    };
+    found.filter(|levels| !levels.is_empty())
+}
+
 fn snapshot_family(model: &str) -> &str {
     model
         .get(model.len().saturating_sub(11)..)
@@ -134,11 +163,37 @@ fn cache_path(home: &Path) -> PathBuf {
 
 fn merge_bundled(mut models: Vec<ModelEntry>) -> Vec<ModelEntry> {
     for bundled in bundled_models() {
-        if !models.iter().any(|entry| entry.name == bundled.name) {
-            models.push(bundled);
+        match models.iter_mut().find(|entry| entry.name == bundled.name) {
+            Some(existing) if existing.levels.is_empty() => existing.levels = bundled.levels,
+            Some(_) => {}
+            None => models.push(bundled),
         }
     }
     models
+}
+
+fn levels_from_entry(entry: &Value) -> Vec<String> {
+    let mut levels: Vec<String> = Vec::new();
+    for item in entry
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let raw = item
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(level) = raw
+            && !levels
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(level))
+        {
+            levels.push(level.to_ascii_lowercase());
+        }
+    }
+    levels
 }
 
 /// 从官方模型目录 JSON 提取 `visibility=list` 且 `supported_in_api=true` 的文本模型及其
@@ -169,6 +224,7 @@ fn parse_upstream(bytes: &[u8]) -> Result<Vec<ModelEntry>, ()> {
         models.push(ModelEntry {
             name: slug.to_owned(),
             lite,
+            levels: levels_from_entry(entry),
         });
     }
     if models.is_empty() {
@@ -190,9 +246,15 @@ fn parse_cache(bytes: &[u8]) -> Result<Vec<ModelEntry>, ()> {
             if models.iter().any(|entry| entry.name == item.slug) {
                 continue;
             }
+            let family_levels = catalog::bundled_levels(&item.slug);
             models.push(ModelEntry {
                 name: item.slug,
                 lite: item.lite,
+                levels: if item.levels.is_empty() {
+                    family_levels
+                } else {
+                    item.levels
+                },
             });
         }
         return Ok(merge_bundled(models));
@@ -212,7 +274,8 @@ fn parse_cache(bytes: &[u8]) -> Result<Vec<ModelEntry>, ()> {
             continue;
         }
         let lite = catalog::bundled_uses_lite(&name);
-        models.push(ModelEntry { name, lite });
+        let levels = catalog::bundled_levels(&name);
+        models.push(ModelEntry { name, lite, levels });
     }
     Ok(merge_bundled(models))
 }
@@ -259,6 +322,7 @@ fn fetch_and_cache(home: &Path) -> Result<Vec<ModelEntry>, ()> {
             .map(|entry| CacheModel {
                 slug: entry.name.clone(),
                 lite: entry.lite,
+                levels: entry.levels.clone(),
             })
             .collect(),
     };
