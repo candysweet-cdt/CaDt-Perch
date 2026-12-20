@@ -57,19 +57,38 @@ fn row_error(number: usize, reason: &str) -> PlatformError {
     message(&format!("第 {number} 项{reason}，未导入任何账号。"))
 }
 
-/// 递归解出对象里每个字符串字段。
-fn reveal(value: &Value, cipher: &CredCipher) -> Value {
+/// 递归解出对象里每个字符串字段；遇到本机解不开的 `enc:` 信封直接报错，
+/// 避免静默把密文写进导出文件导致在另一台电脑上无法导入。
+fn reveal_strict(value: &Value, cipher: &CredCipher) -> Result<Value, PlatformError> {
     match value {
-        Value::String(text) => Value::String(cipher.decrypt(text).unwrap_or_else(|| text.clone())),
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|item| reveal(item, cipher)).collect())
+        Value::String(text) => {
+            if text.starts_with("enc:") {
+                cipher
+                    .decrypt(text)
+                    .map(Value::String)
+                    .ok_or_else(|| {
+                        message(
+                            "有账号的登录凭据无法在本机解密，未导出。请先在客户端重新登录该账号后再试。",
+                        )
+                    })
+            } else {
+                Ok(Value::String(text.clone()))
+            }
         }
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| (key.clone(), reveal(value, cipher)))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .iter()
+                .map(|item| reveal_strict(item, cipher))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, value) in map {
+                out.insert(key.clone(), reveal_strict(value, cipher)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
     }
 }
 
@@ -125,7 +144,7 @@ pub(super) fn rebind_snapshot(
     {
         return Err(unavailable());
     }
-    conceal(&reveal(credentials, previous), &Wrap::Os(target))
+    conceal(&reveal_strict(credentials, previous)?, &Wrap::Os(target))
 }
 
 /// 解不出身份的账号沿用 `cred-` 前缀的键。哈希取导入文件里的内容，而不是重新封装后的信封：
@@ -138,8 +157,8 @@ fn anonymous_key(credentials: &Value) -> Result<String, PlatformError> {
 /// 导入文件 → 账号行：接受整库文档、行数组或单个账号对象。
 /// 声明了版本、平台或区服但与本库不符的文件直接拒绝，不去猜它的含义。
 fn payload_rows(payload: &str, edition: Edition) -> Result<Vec<Value>, PlatformError> {
-    let value: Value =
-        serde_json::from_str(payload).map_err(|_| message("导入文件不是有效的 JSON。"))?;
+    let value: Value = serde_json::from_str(payload.trim_start_matches('\u{feff}'))
+        .map_err(|_| message("导入文件不是有效的 JSON。"))?;
     if let Some(map) = value.as_object() {
         let version = map.get("version").filter(|value| !value.is_null());
         if version.is_some_and(|value| value.as_u64() != Some(DOC_VERSION)) {
@@ -305,7 +324,12 @@ impl AccountStore {
         let mut rows = Vec::new();
         for meta in self.list_metas()? {
             let snapshot = self.saved_snapshot(&meta.key).map_err(|_| unreadable())?;
-            if has_foreign_envelope(&snapshot.credentials, &cipher) {
+            if has_foreign_envelope(&snapshot.credentials, &cipher)
+                || snapshot
+                    .config
+                    .as_ref()
+                    .is_some_and(|cfg| has_foreign_envelope(cfg, &cipher))
+            {
                 return Err(message(
                     "有账号的登录凭据无法在本机解密，未导出。请先在客户端重新登录该账号后再试。",
                 ));
@@ -320,11 +344,10 @@ impl AccountStore {
                 "uid": uid,
                 "device_mid": meta.device_mid,
                 "virtual_arms_uid": meta.virtual_arms_uid,
-                "credentials": reveal(&snapshot.credentials, &cipher),
+                "credentials": reveal_strict(&snapshot.credentials, &cipher)?,
             });
-            // 旧版 config 只在新代际之前的布局里随账号切换；里面的信封尽力解开，解不开的保持原样。
             if let Some(config) = &snapshot.config {
-                row["config"] = reveal(config, &cipher);
+                row["config"] = reveal_strict(config, &cipher)?;
             }
             rows.push(row);
         }
@@ -503,7 +526,7 @@ mod tests {
         let original = conceal(&plain, &Wrap::Os([1; 32])).unwrap();
         let key = cipher::identify(&original, &old).unwrap().key;
         let moved = rebind_snapshot(&key, &original, &old, Some([2; 32])).unwrap();
-        assert_eq!(reveal(&moved, &new), plain);
+        assert_eq!(reveal_strict(&moved, &new).unwrap(), plain);
         assert!(has_foreign_envelope(&moved, &old));
         assert!(rebind_snapshot("other", &original, &old, Some([2; 32])).is_err());
         assert!(rebind_snapshot(&key, &original, &new, Some([2; 32])).is_err());
@@ -798,5 +821,12 @@ mod tests {
             error.contains("解密") && !error.contains("fixture"),
             "{error}"
         );
+
+        // 记事本保存的 UTF-8 BOM 导出文件应可正常导入。
+        let bom_payload = format!("\u{feff}{exported}");
+        let bom_dir = TempDir::new("dst-bom");
+        let bom_store = store(&bom_dir, Edition::China);
+        assert_eq!(bom_store.import_wrapped(&bom_payload, None).unwrap(), 2);
+        assert_eq!(labels(&bom_store).len(), 2);
     }
 }

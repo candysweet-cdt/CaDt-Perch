@@ -650,7 +650,7 @@ impl AccountStore {
     }
 
     pub(crate) fn import_accounts(&self, payload: &str) -> Result<usize, PlatformError> {
-        let value: Value = serde_json::from_str(payload)
+        let value: Value = serde_json::from_str(payload.trim_start_matches('\u{feff}'))
             .map_err(|_| PlatformError::Message("导入文件不是有效的 JSON。".into()))?;
         let items: Vec<Value> = match &value {
             Value::Array(list) => list.clone(),

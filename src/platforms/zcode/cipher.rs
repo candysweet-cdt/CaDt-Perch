@@ -205,13 +205,66 @@ pub(super) fn encrypt_v2(
     ))
 }
 
+/// 派生 Windows 凭据管理器可能的路径哈希变体：客户端可能以不同盘符/用户名大小写、
+/// 正反斜杠或未规范化的路径生成 TargetName，依次只读探测即可避免路径大小写差异导致解密失败。
+pub(super) fn os_key_path_variants(credentials_path: &Path) -> Vec<String> {
+    let mut bases = Vec::new();
+    let push_base = |list: &mut Vec<String>, text: String| {
+        let trimmed = text.trim().to_string();
+        if !trimmed.is_empty() && !list.contains(&trimmed) {
+            list.push(trimmed);
+        }
+    };
+    push_base(&mut bases, credentials_path.to_string_lossy().into_owned());
+    if let Ok(canon) = fs::canonicalize(credentials_path) {
+        let canon_text = canon.to_string_lossy();
+        let stripped = canon_text.strip_prefix(r"\\?\").unwrap_or(&canon_text);
+        push_base(&mut bases, stripped.to_string());
+    }
+    let mut variants = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |s: String| {
+        if seen.insert(s.clone()) {
+            variants.push(s);
+        }
+    };
+    for base in bases {
+        let norm = base
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&base)
+            .replace('/', "\\");
+        add(norm.clone());
+        let mut chars = norm.chars();
+        if let Some(first) = chars.next() {
+            let rest = chars.as_str();
+            add(format!("{}{rest}", first.to_ascii_lowercase()));
+            add(format!("{}{rest}", first.to_ascii_uppercase()));
+        }
+        add(norm.to_ascii_lowercase());
+        let slashed = norm.replace('\\', "/");
+        add(slashed.clone());
+        add(slashed.to_ascii_lowercase());
+    }
+    variants
+}
+
 /// Windows 凭据管理器：目标名 `<sha256(credentials 路径)>.<服务名>`，口令为 Base64URL 的 32 字节密钥。
-/// 供导入账号时判断本机是否有自己的 `os` 密钥；只读，不创建或改写凭据条目。
+/// 供本机解密与导入账号时读取 `os` 密钥；只读，不创建或改写凭据条目。
 pub(super) fn read_os_key(credentials_path: &Path) -> Option<[u8; 32]> {
-    let path_text = credentials_path.to_string_lossy();
-    let digest = crypto::sha256(path_text.as_bytes()).ok()?;
-    let target = format!("{}.{SERVICE}", crypto::hex_lower(&digest));
-    let target = wide_str(&target)?;
+    for path_text in os_key_path_variants(credentials_path) {
+        let Ok(digest) = crypto::sha256(path_text.as_bytes()) else {
+            continue;
+        };
+        let target = format!("{}.{SERVICE}", crypto::hex_lower(&digest));
+        if let Some(key) = read_os_key_by_target(&target) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+fn read_os_key_by_target(target: &str) -> Option<[u8; 32]> {
+    let target = wide_str(target)?;
     let mut raw: *mut CREDENTIALW = ptr::null_mut();
     // SAFETY: 目标名以 NUL 结尾且在调用期间存活；输出指针由 CredFree 释放。
     if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 || raw.is_null() {
@@ -375,5 +428,45 @@ mod tests {
         let none = CredCipher::for_test(temp.join("elsewhere.json"), temp.clone(), None, None);
         assert!(none.decrypt(&sealed).is_none());
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn os_key_variants_cover_windows_drive_and_username_casing() {
+        let path = Path::new(r"C:\Users\Alice\.zcode\v2\credentials.json");
+        let variants = os_key_path_variants(path);
+        assert!(
+            variants
+                .iter()
+                .any(|v| v == r"C:\Users\Alice\.zcode\v2\credentials.json")
+        );
+        assert!(
+            variants
+                .iter()
+                .any(|v| v == r"c:\Users\Alice\.zcode\v2\credentials.json")
+        );
+        assert!(
+            variants
+                .iter()
+                .any(|v| v == r"c:\users\alice\.zcode\v2\credentials.json")
+        );
+        assert!(
+            variants
+                .iter()
+                .any(|v| v == "C:/Users/Alice/.zcode/v2/credentials.json")
+        );
+        // 扩展前缀 `\\?\` 被剥离，不作为错误目标名哈希。
+        let extended = Path::new(r"\\?\D:\Data\.zcode\v2\credentials.json");
+        let ext_variants = os_key_path_variants(extended);
+        assert!(ext_variants.iter().all(|v| !v.starts_with(r"\\?\")));
+        assert!(
+            ext_variants
+                .iter()
+                .any(|v| v == r"D:\Data\.zcode\v2\credentials.json")
+        );
+        assert!(
+            ext_variants
+                .iter()
+                .any(|v| v == r"d:\data\.zcode\v2\credentials.json")
+        );
     }
 }

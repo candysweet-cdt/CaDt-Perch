@@ -130,12 +130,25 @@ impl AccountStore {
         let _ = write_managed(&path, &nonce);
     }
 
+    fn read_managed(&self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>, PlatformError> {
+        if !transaction::checked_managed_entry(path)? {
+            return Ok(None);
+        }
+        let bytes = fs::read(path).map_err(|_| PlatformError::System)?;
+        if bytes.len() as u64 > limit {
+            return Err(PlatformError::Message("本机状态文件过大；未写入。".into()));
+        }
+        Ok(Some(bytes))
+    }
+
     /// 读取该账号保存的设备 nonce；没有保存过时返回 None（切号保持当前 nonce 不变）。
     pub(super) fn saved_nonce(&self, key: &str) -> Result<Option<Vec<u8>>, PlatformError> {
         if !valid_key(key) {
             return Ok(None);
         }
-        Ok(transaction::read(&self.nonce_path(key), NONCE_MAX)?.filter(|nonce| !nonce.is_empty()))
+        Ok(self
+            .read_managed(&self.nonce_path(key), NONCE_MAX)?
+            .filter(|nonce| !nonce.is_empty()))
     }
 
     /// 当前登录是否有效对应的账号键；有登出标记或凭据不完整时为 None。
@@ -157,7 +170,8 @@ impl AccountStore {
     /// Read only a bound snapshot and confirm it matches the index.
     pub fn saved_raw(&self, key: &str) -> Result<Vec<u8>, PlatformError> {
         self.read_bound_meta(key, &self.meta_path(key))?;
-        let sealed = transaction::read(&self.secret_path(key), SEALED_MAX)?
+        let sealed = self
+            .read_managed(&self.secret_path(key), SEALED_MAX)?
             .ok_or(PlatformError::AccountNotFound)?;
         let raw = secret::unprotect(&sealed)?;
         if identify(&raw, self.edition)?.key != key {
@@ -182,7 +196,9 @@ impl AccountStore {
     }
 
     fn read_meta(&self, path: &Path) -> Result<AccountMeta, PlatformError> {
-        let bytes = transaction::read(path, META_MAX)?.ok_or(PlatformError::AccountNotFound)?;
+        let bytes = self
+            .read_managed(path, META_MAX)?
+            .ok_or(PlatformError::AccountNotFound)?;
         serde_json::from_slice(&bytes).map_err(|_| PlatformError::Message("账号索引损坏。".into()))
     }
 
@@ -329,7 +345,7 @@ impl AccountStore {
             }
             if !meta.unbound
                 && let Some(sealed) =
-                    transaction::read(&self.secret_path(&identity.key), SEALED_MAX)?
+                    self.read_managed(&self.secret_path(&identity.key), SEALED_MAX)?
                 && secret::unprotect(&sealed).is_ok_and(|stored| stored == raw)
             {
                 self.remember_nonce(&identity.key);
@@ -410,7 +426,7 @@ impl AccountStore {
             Nonce::Live => self.remember_nonce(&identity.key),
             Nonce::Saved(Some(bytes)) => {
                 let path = self.nonce_path(&identity.key);
-                if transaction::read(&path, NONCE_MAX)?.as_deref() != Some(bytes) {
+                if self.read_managed(&path, NONCE_MAX)?.as_deref() != Some(bytes) {
                     write_managed(&path, bytes)?;
                 }
             }
@@ -450,7 +466,7 @@ impl AccountStore {
         }
         owned.extend([old_nonce, old_archive, primary]);
         for candidate in &owned {
-            transaction::checked_entry(candidate)?;
+            transaction::checked_managed_entry(candidate)?;
         }
         // Do not create another backup while deleting. Saving the tombstone last keeps a
         // partial failure retryable; no claim of erasure until all known paths are gone.
@@ -481,9 +497,9 @@ fn backup_slot(path: &Path, slot: usize) -> PathBuf {
 }
 
 fn write_managed(path: &Path, data: &[u8]) -> Result<(), PlatformError> {
-    transaction::checked_entry(path)?;
+    transaction::checked_managed_entry(path)?;
     for slot in 1..=KEEP_BACKUPS {
-        transaction::checked_entry(&backup_slot(path, slot))?;
+        transaction::checked_managed_entry(&backup_slot(path, slot))?;
     }
     secret::write_with_backup(path, data, KEEP_BACKUPS)?;
     Ok(())

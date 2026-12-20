@@ -35,8 +35,8 @@ fn unreadable() -> PlatformError {
 /// 导入文件 → 账号行：接受整库文档、行数组或单个账号对象。
 /// 声明了版本、平台或区服但与本库不符的文件直接拒绝，不去猜它的含义。
 fn payload_rows(payload: &str, edition: Edition) -> Result<Vec<Value>, PlatformError> {
-    let value: Value =
-        serde_json::from_str(payload).map_err(|_| message("导入文件不是有效的 JSON。"))?;
+    let value: Value = serde_json::from_str(payload.trim_start_matches('\u{feff}'))
+        .map_err(|_| message("导入文件不是有效的 JSON。"))?;
     if let Some(map) = value.as_object() {
         let version = map.get("version").filter(|value| !value.is_null());
         if version.is_some_and(|value| value.as_u64() != Some(DOC_VERSION)) {
@@ -432,5 +432,12 @@ mod tests {
         assert!(target.import_accounts("{\"accounts\": []}").is_err());
         assert!(target.import_accounts("not json").is_err());
         assert_eq!(labels(&target).len(), 4);
+
+        // 记事本保存带 UTF-8 BOM 的导出文件也能正常导入。
+        let bom_dir = TempDir::new("bom");
+        let bom_store = store(&bom_dir, Edition::China);
+        let with_bom = format!("\u{feff}{exported}");
+        assert_eq!(bom_store.import_accounts(&with_bom).unwrap(), 3);
+        assert_eq!(labels(&bom_store).len(), 3);
     }
 }

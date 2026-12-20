@@ -36,14 +36,25 @@ fn pending() -> PlatformError {
 
 /// Never follow a link, junction, mapped drive or alternate data stream into a directory.
 pub(super) fn checked_entry(path: &Path) -> Result<bool, PlatformError> {
-    checked_path(path, false)
+    checked_path(path, false, false)
 }
 
 pub(super) fn checked_directory(path: &Path) -> bool {
-    matches!(checked_path(path, true), Ok(true))
+    matches!(checked_path(path, true, false), Ok(true))
 }
 
-fn checked_path(path: &Path, directory: bool) -> Result<bool, PlatformError> {
+/// 栖木自有状态目录（`.cadt-perch`）检查：仍要求本地固定盘、无非法组件且目标文件本身
+/// 不是符号链接/重解析点，但允许用户主目录等中间父目录存在常见目录联接（如把 `C:\Users`
+/// 迁移到 D 盘）或 OneDrive 文件夹重定向，避免在合法迁移的电脑上误拦导入与切号。
+pub(super) fn checked_managed_entry(path: &Path) -> Result<bool, PlatformError> {
+    checked_path(path, false, true)
+}
+
+fn checked_path(
+    path: &Path,
+    directory: bool,
+    allow_reparse_ancestors: bool,
+) -> Result<bool, PlatformError> {
     let bad = || message("无法核实操作目标是本机普通文件，已停止。");
     let mut iter = path.components();
     let Some(Component::Prefix(prefix)) = iter.next() else {
@@ -95,10 +106,12 @@ fn checked_path(path: &Path, directory: bool) -> Result<bool, PlatformError> {
         if missing {
             continue;
         }
+        let is_leaf = parts.peek().is_none();
         match fs::symlink_metadata(&cursor) {
             Ok(meta)
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                    && if directory || parts.peek().is_some() {
+                if (allow_reparse_ancestors && !is_leaf
+                    || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                    && if !is_leaf || directory {
                         meta.is_dir()
                     } else {
                         meta.is_file()
@@ -135,10 +148,10 @@ pub(super) fn remove_owned(path: &Path) -> Result<(), PlatformError> {
 /// Per-edition lock shared by all Perch processes. File existence is not the semaphore.
 pub(super) fn acquire(loc: &Locations) -> Result<fs::File, PlatformError> {
     let lock = loc.state.join(LOCK_FILE);
-    checked_entry(&lock)?;
+    checked_managed_entry(&lock)?;
     let dir = lock.parent().ok_or(PlatformError::System)?;
     fs::create_dir_all(dir).map_err(|_| PlatformError::System)?;
-    checked_entry(&lock)?;
+    checked_managed_entry(&lock)?;
     let handle = fs::OpenOptions::new()
         .share_mode(0)
         .write(true)
@@ -146,7 +159,7 @@ pub(super) fn acquire(loc: &Locations) -> Result<fs::File, PlatformError> {
         .truncate(false)
         .open(lock)
         .map_err(|_| message("另一栖木实例正在操作，或无法锁定本机目录。请稍后重试。"))?;
-    if checked_entry(&loc.state.join(RECOVERY_FILE))? {
+    if checked_managed_entry(&loc.state.join(RECOVERY_FILE))? {
         return Err(pending());
     }
     Ok(handle)
@@ -388,7 +401,7 @@ pub(super) fn run(
     if before == after {
         return launch();
     }
-    if checked_entry(&recovery)? {
+    if checked_managed_entry(&recovery)? {
         return Err(pending());
     }
     let bytes = serde_json::to_vec(&Recovery {
@@ -469,5 +482,30 @@ pub(super) fn run(
             }
             Err(original)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_entry_still_rejects_reserved_names_and_wrong_leaf_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadt-perch-wb-checked-{}",
+            crate::core::crypto::hex_lower(&crate::core::crypto::random_bytes(4).unwrap())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        fs::write(&file, b"{}").unwrap();
+
+        assert!(checked_managed_entry(&file).unwrap());
+        // 叶子本身是目录却当文件检查应拒绝。
+        assert!(checked_managed_entry(&dir).is_err());
+        // 非法保留名与 ADS 冒号始终拒绝。
+        assert!(checked_managed_entry(&dir.join("CON.json")).is_err());
+        assert!(checked_managed_entry(&dir.join("state.json:ads")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -356,8 +356,16 @@ impl Platform for WorkBuddy {
 
     fn accounts(&self) -> Result<Vec<Account>, PlatformError> {
         // 刷新列表时默认自动导入客户端当前登录（只读客户端凭据、写入栖木自己的状态目录）：
-        // 客户端仍登录着的账号即使之前解绑也会重新绑定；凭据未写完/无权限等失败静默降级，不影响已保存账号的列表。
-        let _ = self.store.sync_current(true);
+        // 遇到短时锁竞争重试几次；其余读取失败静默降级，不影响已保存账号列表。
+        for attempt in 0..3 {
+            match self.store.sync_current(true) {
+                Ok(_) => break,
+                Err(PlatformError::Message(ref text)) if attempt < 2 && text.contains("锁定") => {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                Err(_) => break,
+            }
+        }
         let mut entries = self.store.entries()?;
         // 加密的手机号/昵称字段需要客户端运行时解密；无安装或失败时保持空值，不阻断列表。
         let mut phones = Map::new();

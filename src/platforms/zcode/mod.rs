@@ -385,8 +385,16 @@ impl Platform for ZCode {
 
     fn accounts(&self) -> Result<Vec<Account>, PlatformError> {
         // 刷新列表时默认自动导入当前登录（含重新绑定之前解绑但仍在登录的账号）；
-        // 凭据文件缺失/损坏时静默降级，不影响已保存账号。
-        let _ = self.store.sync_current(true);
+        // 遇到短时锁竞争重试几次，其余读取失败静默降级，不影响已保存账号。
+        for attempt in 0..3 {
+            match self.store.sync_current(true) {
+                Ok(_) => break,
+                Err(PlatformError::Message(ref text)) if attempt < 2 && text.contains("锁定") => {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                Err(_) => break,
+            }
+        }
         self.store.accounts()
     }
 
