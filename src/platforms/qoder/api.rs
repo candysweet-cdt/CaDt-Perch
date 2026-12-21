@@ -1,7 +1,8 @@
 //! Qoder 账号通道（OpenAPI）：额度查询与积分活动查询/领取。
 //! 只在后台线程调用；任何失败都只返回分类结果，不回显响应正文或令牌。
-//! 协议来自公开逆向实现（CreditDaddy / NextAgentX）；国内版无需设备风控身份，国际版活动可能受设备限制。
-
+//! 协议与官方客户端活动请求核对（见 `identity`）：国际版只对带设备风控身份的请求下发每日积分活动；
+//! 国内版实测无需，仍只发基础请求头。
+use super::identity::Identity;
 use crate::core::{
     http::{self, Response},
     model::{CheckinState, ClaimOutcome, Edition},
@@ -22,10 +23,32 @@ fn base(edition: Edition) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FetchError {
     NeedsLogin,
     Unavailable,
+    /// 国际版缺少设备风控身份，服务端不会下发活动；附带给用户看的原因。
+    NeedsIdentity(String),
+}
+
+/// 基础请求头之后追加身份头；同名头（`Cosy-Version`、`Cosy-MachineOS`）以身份头的值为准。
+fn headers(token: &str, identity: Option<&Identity>, json_body: bool) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = vec![
+        ("Authorization".into(), format!("Bearer {token}")),
+        ("Cosy-ClientType".into(), "10".into()),
+        ("Cosy-Version".into(), DESKTOP_VERSION.into()),
+        ("Cosy-MachineOS".into(), "windows".into()),
+        ("User-Agent".into(), "Qoder".into()),
+        ("Accept".into(), "application/json".into()),
+    ];
+    if json_body {
+        headers.push(("Content-Type".into(), "application/json".into()));
+    }
+    for (name, value) in identity.into_iter().flat_map(Identity::headers) {
+        headers.retain(|(existing, _)| existing != &name);
+        headers.push((name, value));
+    }
+    headers
 }
 
 fn request(
@@ -34,20 +57,14 @@ fn request(
     method: &str,
     path: &str,
     json_body: bool,
+    identity: Option<&Identity>,
 ) -> Result<Response, FetchError> {
     let url = format!("{}{}", base(edition), path);
-    let authorization = format!("Bearer {token}");
-    let mut headers = vec![
-        ("Authorization", authorization.as_str()),
-        ("Cosy-ClientType", "10"),
-        ("Cosy-Version", DESKTOP_VERSION),
-        ("Cosy-MachineOS", "windows"),
-        ("User-Agent", "Qoder"),
-        ("Accept", "application/json"),
-    ];
-    if json_body {
-        headers.push(("Content-Type", "application/json"));
-    }
+    let headers = headers(token, identity, json_body);
+    let headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
     let body = json_body.then_some(&b"{}"[..]);
     http::request(method, &url, &headers, body, TIMEOUT).map_err(|_| FetchError::Unavailable)
 }
@@ -100,8 +117,9 @@ pub(super) fn quota_total(value: &Value) -> Option<f64> {
     found.then_some(sum)
 }
 
+/// 额度接口只认登录令牌，不需要设备身份。
 pub(super) fn fetch_credits(edition: Edition, token: &str) -> Result<f64, FetchError> {
-    let response = request(edition, token, "GET", "/api/v2/quota/usage", false)?;
+    let response = request(edition, token, "GET", "/api/v2/quota/usage", false, None)?;
     let value = parse_ok(response.status, &response.body)?;
     quota_total(&value).ok_or(FetchError::Unavailable)
 }
@@ -162,20 +180,41 @@ pub(super) fn parse_campaigns(value: &Value) -> Campaigns {
     campaigns
 }
 
-fn fetch_campaigns(edition: Edition, token: &str) -> Result<Campaigns, FetchError> {
+pub(super) fn fetch_campaigns(
+    edition: Edition,
+    token: &str,
+    identity: Option<&Identity>,
+) -> Result<Campaigns, FetchError> {
     let response = request(
         edition,
         token,
         "GET",
         "/sash/api/v1/me/campaigns?clientType=10",
         false,
+        identity,
     )?;
     let value = parse_ok(response.status, &response.body)?;
     Ok(parse_campaigns(&value))
 }
 
-pub(super) fn fetch_checkin(edition: Edition, token: &str) -> Result<CheckinState, FetchError> {
-    let campaigns = fetch_campaigns(edition, token)?;
+/// 国际版没有设备风控身份时服务端不下发活动；这时说明原因，而不是报「暂不可用」。
+fn missing_identity(edition: Edition, identity: Option<&Identity>) -> Option<String> {
+    (edition == Edition::International)
+        .then(|| identity?.unavailable())
+        .flatten()
+}
+
+pub(super) fn fetch_checkin(
+    edition: Edition,
+    token: &str,
+    identity: Option<&Identity>,
+) -> Result<CheckinState, FetchError> {
+    let campaigns = fetch_campaigns(edition, token, identity)?;
+    if !campaigns.has_credit_campaign
+        && let Some(reason) = missing_identity(edition, identity)
+    {
+        return Err(FetchError::NeedsIdentity(reason));
+    }
     if !campaigns.claimable_ids.is_empty() {
         Ok(CheckinState::Available)
     } else if campaigns.has_credit_campaign {
@@ -282,24 +321,39 @@ fn encode_segment(id: &str) -> String {
     out
 }
 
-fn claim_one(edition: Edition, token: &str, campaign_id: &str) -> Result<ClaimReply, FetchError> {
+fn claim_one(
+    edition: Edition,
+    token: &str,
+    campaign_id: &str,
+    identity: Option<&Identity>,
+) -> Result<ClaimReply, FetchError> {
     let path = format!(
         "/sash/api/v1/me/campaigns/{}/claim",
         encode_segment(campaign_id)
     );
-    let response = request(edition, token, "POST", &path, true)?;
+    let response = request(edition, token, "POST", &path, true, identity)?;
     if matches!(response.status, 401 | 403) {
         return Err(FetchError::NeedsLogin);
     }
     Ok(interpret_claim(response.status, &response.body))
 }
 
-pub(super) fn claim_all(edition: Edition, token: &str) -> Result<ClaimOutcome, PlatformError> {
-    let campaigns = fetch_campaigns(edition, token).map_err(|error| match error {
+pub(super) fn claim_all(
+    edition: Edition,
+    token: &str,
+    identity: Option<&Identity>,
+) -> Result<ClaimOutcome, PlatformError> {
+    let campaigns = fetch_campaigns(edition, token, identity).map_err(|error| match error {
         FetchError::NeedsLogin => PlatformError::NotLoggedIn,
         FetchError::Unavailable => PlatformError::Unavailable,
+        FetchError::NeedsIdentity(reason) => PlatformError::Message(reason),
     })?;
     if campaigns.claimable_ids.is_empty() {
+        if !campaigns.has_credit_campaign
+            && let Some(reason) = missing_identity(edition, identity)
+        {
+            return Err(PlatformError::Message(reason));
+        }
         return Ok(if campaigns.has_credit_campaign {
             ClaimOutcome::AlreadyClaimed
         } else {
@@ -308,9 +362,10 @@ pub(super) fn claim_all(edition: Edition, token: &str) -> Result<ClaimOutcome, P
     }
     let mut claimed = false;
     for id in &campaigns.claimable_ids {
-        match claim_one(edition, token, id).map_err(|error| match error {
+        match claim_one(edition, token, id, identity).map_err(|error| match error {
             FetchError::NeedsLogin => PlatformError::NotLoggedIn,
             FetchError::Unavailable => PlatformError::Unavailable,
+            FetchError::NeedsIdentity(reason) => PlatformError::Message(reason),
         })? {
             ClaimReply::Claimed => claimed = true,
             ClaimReply::AlreadyClaimed => {}
@@ -336,6 +391,10 @@ pub(super) fn claim_all(edition: Edition, token: &str) -> Result<ClaimOutcome, P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platforms::qoder::{
+        identity::{Risk, sample_identity},
+        umid::Failure,
+    };
     use serde_json::json;
 
     #[test]
@@ -411,5 +470,67 @@ mod tests {
     fn campaign_segment_encoding_is_path_safe() {
         assert_eq!(encode_segment("a-b_c.d~1"), "a-b_c.d~1");
         assert_eq!(encode_segment("a/b c"), "a%2Fb%20c");
+    }
+
+    fn named<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(existing, _)| existing == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn identity_headers_replace_base_values_and_keep_the_rest() {
+        let base = headers("tok", None, true);
+        let names: Vec<&str> = base.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Authorization",
+                "Cosy-ClientType",
+                "Cosy-Version",
+                "Cosy-MachineOS",
+                "User-Agent",
+                "Accept",
+                "Content-Type"
+            ]
+        );
+        assert_eq!(named(&base, "Authorization"), Some("Bearer tok"));
+        assert_eq!(named(&base, "Cosy-Version"), Some(DESKTOP_VERSION));
+
+        let risk =
+            Risk::parse(r#"{"machineToken":"t","machineCode":"c","machineType":"m"}"#).unwrap();
+        let identity = sample_identity("0.6.6", Ok(risk));
+        let full = headers("tok", Some(&identity), false);
+        // 同名头只出现一次，且以身份头的值为准。
+        assert_eq!(
+            full.iter()
+                .filter(|(name, _)| name == "Cosy-Version")
+                .count(),
+            1
+        );
+        assert_eq!(named(&full, "Cosy-Version"), Some("0.6.6"));
+        assert!(named(&full, "Cosy-MachineOS").is_some_and(|value| value.ends_with("_win32")));
+        assert_eq!(named(&full, "Cosy-MachineHostname"), Some("HOST"));
+        assert_eq!(named(&full, "Cosy-MachineToken"), Some("t"));
+        assert_eq!(named(&full, "Cosy-MachineCode"), Some("c"));
+        assert_eq!(named(&full, "Cosy-MachineType"), Some("m"));
+        assert_eq!(named(&full, "Authorization"), Some("Bearer tok"));
+        assert_eq!(named(&full, "Cosy-ClientType"), Some("10"));
+        assert!(named(&full, "Content-Type").is_none());
+    }
+
+    #[test]
+    fn only_the_international_edition_explains_a_missing_identity() {
+        let missing = sample_identity("0.6.6", Err(Failure::Missing));
+        let reason = missing_identity(Edition::International, Some(&missing));
+        assert!(reason.is_some_and(|text| text.contains("未找到") && !text.contains("超时")));
+        // 国内版不依赖设备身份；身份可用或根本没有身份对象时不附加说明。
+        assert!(missing_identity(Edition::China, Some(&missing)).is_none());
+        assert!(missing_identity(Edition::International, None).is_none());
+        let risk =
+            Risk::parse(r#"{"machineToken":"t","machineCode":"c","machineType":"m"}"#).unwrap();
+        let ready = sample_identity("0.6.6", Ok(risk));
+        assert!(missing_identity(Edition::International, Some(&ready)).is_none());
     }
 }

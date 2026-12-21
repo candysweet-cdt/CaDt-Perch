@@ -1,15 +1,18 @@
 //! Qoder 国内版与国际版：桌面客户端登录快照切换。
 //! 登录文件是 Electron safeStorage（`v10` + AES-256-GCM）；切换只读当前明文 → 合并目标账号字段 →
 //! 用当前密钥重新封装 → 备份、原子写、读回校验（失败还原）→ 启动客户端。
-//! 积分与活动仍只在官方客户端查看，不在此领取。
+//! 积分与每日积分活动在后台查询和领取；国际版请求需带客户端的设备身份（见 `identity`）。
+//! 查询或领取失败只影响对应结果，不影响账号切换。
 
 mod api;
 pub(crate) mod campaign;
 mod detect;
 mod guide;
+mod identity;
 mod paths;
 mod secure;
 mod store;
+mod umid;
 mod version;
 pub(crate) use guide::account_handoff;
 
@@ -273,6 +276,32 @@ impl Qoder {
             .ok_or(PlatformError::NotLoggedIn)
     }
 
+    /// 活动请求用的令牌与设备身份。国际版必须带设备风控身份，服务端才会下发每日积分活动；
+    /// 国内版实测无需，继续只发基础请求头。找不到安装时身份记为「未找到组件」，不阻断请求。
+    fn campaign_access(
+        &self,
+        account_id: &str,
+    ) -> Result<(String, Option<identity::Identity>), PlatformError> {
+        let value = self.store.saved_value(account_id)?;
+        let token = token_of(&value)
+            .map(str::to_string)
+            .ok_or(PlatformError::NotLoggedIn)?;
+        if self.id.edition != Edition::International {
+            return Ok((token, None));
+        }
+        let Some(uid) = store::uid_of(&value) else {
+            return Ok((token, None));
+        };
+        let install = self.locate().ok().flatten();
+        let identity = identity::resolve(
+            install.as_ref(),
+            &self.locations.app_dir(),
+            self.id.edition,
+            &uid,
+        );
+        Ok((token, Some(identity)))
+    }
+
     fn add_account_locked(&mut self, close_first: bool) -> Result<(), PlatformError> {
         if !close_first {
             self.refuse_running()?;
@@ -407,25 +436,26 @@ impl Platform for Qoder {
                 updated_at: SystemTime::now(),
             })),
             Err(api::FetchError::NeedsLogin) => Ok(CreditsState::NeedsLogin),
-            Err(api::FetchError::Unavailable) => {
+            Err(api::FetchError::Unavailable | api::FetchError::NeedsIdentity(_)) => {
                 Ok(CreditsState::Unavailable("积分暂不可用，稍后再试。".into()))
             }
         }
     }
 
     fn refresh_checkin(&mut self, account_id: &str) -> Result<CheckinState, PlatformError> {
-        let Ok(token) = self.saved_token(account_id) else {
+        let Ok((token, identity)) = self.campaign_access(account_id) else {
             return Ok(CheckinState::Unavailable);
         };
-        match api::fetch_checkin(self.id.edition, &token) {
+        match api::fetch_checkin(self.id.edition, &token, identity.as_ref()) {
             Ok(state) => Ok(state),
+            Err(api::FetchError::NeedsIdentity(reason)) => Err(PlatformError::Message(reason)),
             Err(_) => Ok(CheckinState::Unavailable),
         }
     }
 
     fn claim_daily(&mut self, account_id: &str) -> Result<ClaimOutcome, PlatformError> {
-        let token = self.saved_token(account_id)?;
-        api::claim_all(self.id.edition, &token)
+        let (token, identity) = self.campaign_access(account_id)?;
+        api::claim_all(self.id.edition, &token, identity.as_ref())
     }
 
     fn rename(&mut self, account_id: &str, label: &str) -> Result<(), PlatformError> {
@@ -571,6 +601,65 @@ mod live_probe {
                     }
                 }
                 Err(error) => println!("accounts: {error}"),
+            }
+        }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    #[ignore = "需要本机真实 Qoder 安装与登录；只读生成设备身份并查询活动列表，不领取"]
+    fn live_probe_device_identity_read_only() {
+        //! 用国内版账号核对设备身份链路（组件定位、验签、运行、请求头被服务端接受）。
+        //! 只调用只读的活动列表接口，对比带与不带身份头的结果；不输出令牌与身份值。
+        let scratch = std::env::temp_dir().join(format!(
+            "cadt-perch-qoder-identity-live-{}",
+            secret::random_hex(6).unwrap_or_default()
+        ));
+        let mut locations = Locations::for_edition(Edition::China).expect("cn locations");
+        locations.state = scratch.join(PlatformId::new(PlatformKind::Qoder, Edition::China).key());
+        let client = Qoder::from_locations(locations);
+        let install = client.locate().ok().flatten();
+        println!(
+            "install: {}",
+            install
+                .as_ref()
+                .map(|install| format!(
+                    "{} ({})",
+                    paths::edition_label(Edition::China),
+                    install.version
+                ))
+                .unwrap_or_else(|| "not found".into())
+        );
+        let value = client
+            .store
+            .read_live_value()
+            .ok()
+            .flatten()
+            .and_then(|value| store::identify(&value).ok())
+            .expect("logged in");
+        let identity = identity::resolve(
+            install.as_ref(),
+            &client.locations.app_dir(),
+            Edition::China,
+            &value.uid,
+        );
+        let headers = identity.headers();
+        let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
+        println!("identity headers: {names:?}");
+        match identity.risk() {
+            Ok(risk) => println!("risk: ok {:?}", risk.lengths()),
+            Err(failure) => println!("risk: unavailable ({failure:?})"),
+        }
+        let with = identity.risk().is_ok().then_some(&identity);
+        let token = token_of(&value.value).expect("token");
+        for (label, identity) in [("base", None), ("identity", with)] {
+            match api::fetch_campaigns(Edition::China, token, identity) {
+                Ok(campaigns) => println!(
+                    "campaigns[{label}]: has_credit={} claimable={}",
+                    campaigns.has_credit_campaign,
+                    campaigns.claimable_ids.len()
+                ),
+                Err(error) => println!("campaigns[{label}]: {error:?}"),
             }
         }
         let _ = fs::remove_dir_all(&scratch);

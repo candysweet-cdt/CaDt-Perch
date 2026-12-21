@@ -1,4 +1,5 @@
-//! WorkBuddy 一键领取：只处理用户本次点击时的当前区服账号，绝不切换登录。
+//! 账号列表的「一键领取」（WorkBuddy / Qoder；ZCode 另走验证码流程）：只处理用户本次点击时的
+//! 当前区服账号，绝不切换登录。
 //! 每收到一个回执才投递下一项；关闭程序、请求限流或任务未启动时不续跑。
 use super::{Command, GlobalBusy, Notice, NoticeKind, Workbench};
 use crate::{
@@ -69,9 +70,18 @@ impl Workbench {
             })
     }
 
+    /// 账号列表是否提供「一键领取」入口。这里只按平台判定，能否点击另见 [`Self::can_claim_all`]。
+    /// MiniMax 的刷新令牌为一次性轮换，批量领取仍只经定时任务。
+    pub(crate) fn supports_claim_all(id: PlatformId) -> bool {
+        matches!(
+            id.kind,
+            PlatformKind::WorkBuddy | PlatformKind::ZCode | PlatformKind::Qoder
+        )
+    }
+
     pub(crate) fn can_claim_all(&self, id: PlatformId) -> bool {
         self.active == id
-            && matches!(id.kind, PlatformKind::WorkBuddy | PlatformKind::ZCode)
+            && Self::supports_claim_all(id)
             && self.batch.is_none()
             && self.state(id).is_some_and(|s| {
                 !s.accounts.is_empty()
@@ -210,13 +220,15 @@ impl Workbench {
 }
 
 /// 在线查询是唯一领取依据。即使列表显示已领（可能隔夜），也只信本次重新核实的结果。
+/// 只有走「先核实再领取」通用路径的平台能到这里；ZCode 由应用层改走验证码流程。
 pub(in crate::app) fn execute(
     platform: &mut dyn Platform,
     id: PlatformId,
     request: u64,
     key: &str,
 ) -> JobResult {
-    let result = if platform.id() != id || id.kind != PlatformKind::WorkBuddy || key.is_empty() {
+    let daily = matches!(id.kind, PlatformKind::WorkBuddy | PlatformKind::Qoder);
+    let result = if platform.id() != id || !daily || key.is_empty() {
         Err(PlatformError::AccountNotFound)
     } else {
         match platform.refresh_checkin(key) {

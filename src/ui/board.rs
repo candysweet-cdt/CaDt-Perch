@@ -991,11 +991,8 @@ pub(crate) fn central(
         fonts.regular(t::CAPTION.size),
         p.secondary.color32(),
     );
-    if matches!(
-        id.kind,
-        crate::core::model::PlatformKind::WorkBuddy | crate::core::model::PlatformKind::ZCode
-    ) && a.mode == Mode::Accounts
-    {
+    // 入口是否出现只由一处平台判定决定；能否点击由 `can_claim_all` 按当前状态决定。
+    if Workbench::supports_claim_all(id) && a.mode == Mode::Accounts {
         let interactive = state.menu.is_none() && state.modal.is_none() && state.drag.is_none();
         if super::claim_button::show(ui, p, fonts, wb, header_rect, interactive) {
             events.push(UiEvent::ClaimAll(id));

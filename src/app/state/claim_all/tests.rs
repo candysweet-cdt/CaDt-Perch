@@ -9,8 +9,13 @@ const CN: PlatformId = PlatformId::new(PlatformKind::WorkBuddy, Edition::China);
 const INTL: PlatformId = PlatformId::new(PlatformKind::WorkBuddy, Edition::International);
 
 fn fixture(keys: &[&str]) -> Workbench {
+    fixture_at(CN, keys)
+}
+
+/// 账号列表已就绪的平台；`wb.active()` 仍是首个平台，需要时再切换。
+fn fixture_at(id: PlatformId, keys: &[&str]) -> Workbench {
     let mut wb = Workbench::new(PLATFORMS);
-    let s = wb.platforms.get_mut(&CN).unwrap();
+    let s = wb.platforms.get_mut(&id).unwrap();
     s.list_request = 1;
     s.accounts = keys
         .iter()
@@ -30,12 +35,14 @@ fn fixture(keys: &[&str]) -> Workbench {
 
 #[derive(Default)]
 struct Fake {
+    /// 冒充的平台；None 表示 WorkBuddy 国内版。
+    id: Option<PlatformId>,
     reads: Vec<String>,
     writes: Vec<String>,
 }
 impl Platform for Fake {
     fn id(&self) -> PlatformId {
-        CN
+        self.id.unwrap_or(CN)
     }
     fn refresh_checkin(&mut self, key: &str) -> Result<CheckinState, PlatformError> {
         self.reads.push(key.to_owned());
@@ -205,18 +212,69 @@ fn rate_limit_stops_even_after_a_confirmed_success() {
 }
 
 #[test]
-fn rejects_invalid_states_non_workbuddy_and_wrong_adapter() {
+fn rejects_invalid_states_unsupported_platforms_and_wrong_adapter() {
     let mut wb = fixture(&["one"]);
     let s = wb.platforms.get_mut(&CN).unwrap();
     s.accounts_error = Some("fixture".into());
     assert!(!wb.can_claim_all(CN));
-    let id = PlatformId::new(PlatformKind::Qoder, Edition::China);
-    wb.select_platform(id);
-    assert!(wb.begin_claim_all(CN).is_empty());
-    assert!(wb.begin_claim_all(id).is_empty());
+
+    // 尚未提供一键领取的平台，账号列表就绪也不能发起。
+    let minimax = PlatformId::new(PlatformKind::MiniMax, Edition::China);
+    let mut ready = fixture_at(minimax, &["one"]);
+    ready.select_platform(minimax);
+    assert!(!ready.can_claim_all(minimax));
+    assert!(ready.begin_claim_all(minimax).is_empty());
+
+    // 适配器属于别的平台时不读也不写。
+    let qoder = PlatformId::new(PlatformKind::Qoder, Edition::China);
     let mut fake = Fake::default();
-    for wrong in [id, INTL] {
+    for wrong in [qoder, INTL] {
         let _ = execute(&mut fake, wrong, 1, "one");
     }
     assert!(fake.reads.is_empty() && fake.writes.is_empty());
+
+    // ZCode 有一键领取入口，但由应用层改走验证码流程，不走这条通用路径。
+    let zcode = PlatformId::new(PlatformKind::ZCode, Edition::China);
+    let mut zfake = Fake {
+        id: Some(zcode),
+        ..Default::default()
+    };
+    let _ = execute(&mut zfake, zcode, 1, "one");
+    assert!(zfake.reads.is_empty() && zfake.writes.is_empty());
+}
+
+#[test]
+fn qoder_batches_claim_each_account_through_the_verified_path() {
+    let id = PlatformId::new(PlatformKind::Qoder, Edition::China);
+    let mut wb = fixture_at(id, &["one", "already", "two", "one"]);
+    wb.select_platform(id);
+    assert!(wb.can_claim_all(id));
+    assert!(Workbench::supports_claim_all(id));
+
+    let mut fake = Fake {
+        id: Some(id),
+        ..Default::default()
+    };
+    let mut next = wb.begin_claim_all(id);
+    while !next.is_empty() {
+        assert_eq!(next.len(), 1);
+        let cmd = &next[0];
+        assert_eq!(cmd.platform(), id);
+        let result = execute(&mut fake, id, cmd.request(), cmd.account_id().unwrap());
+        next = wb.apply(id, result);
+    }
+    // 相同账号只提交一次；列表显示已领的仍先在线核实。
+    assert_eq!(fake.reads, ["one", "already", "two"]);
+    assert_eq!(fake.writes, ["one", "two"]);
+    let s = wb.state(id).unwrap();
+    assert!(s.global_busy.is_none());
+    assert_eq!(
+        s.notice.as_ref().unwrap().text,
+        "新领 2 · 已领 1 · 跳过 0 · 失败 0"
+    );
+    // 国际版区服是另一批，不跟着混进来。
+    let intl = wb
+        .state(PlatformId::new(PlatformKind::Qoder, Edition::International))
+        .unwrap();
+    assert!(intl.statuses.is_empty() && intl.global_busy.is_none());
 }

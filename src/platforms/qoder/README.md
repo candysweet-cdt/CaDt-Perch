@@ -39,6 +39,12 @@
 
 [国际站官方活动说明](https://docs.qoder.com/zh/events/100credits)，2026-12-16 核对：2026-11-19 10:00 新加坡时间（UTC+8）之后，仅 Pro 试用和个人 Lite / Pro / Pro+ / Ultra 套餐适用。Free、Teams 和 Enterprise 不适用；不能照搬中国站会员卡。按新加坡时间每天 10:00 换轮，符合条件的用户本人每轮主动领取 100 通用 Credits；每笔入资源包，有效 30 天。活动结束时间另行公告。没有个人账号状态或领取回执的受支持接口接入；组织用量 API 不等于个人账户状态。
 
+### 每日积分活动的设备身份（2026-12-21）
+
+国际版服务端只对带设备风控身份的请求下发每日 100 Credits 活动，基础请求头查不到活动。栖木在查询与领取前调用客户端自带的 `resources\umid\runtime-info.exe`（只运行已核验安装目录内、离线签名有效的文件；优先 `.qoder-versions\<版本>\resources`，再退回顶层 `resources`）生成 `Cosy-MachineToken / MachineCode / MachineType`，并补上 `Cosy-MachineId`、`Cosy-MachineHostname`、`Cosy-MachineOS` 与真实客户端版本，与官方客户端的活动请求一致。组件缺失、签名不符或运行失败时照常发请求，并在没有活动时明确提示缺少设备身份，不再只显示「暂不可用」；国内版不带这组头。身份只在内存中按账号缓存约 50 分钟，不落盘、不进日志。协议细节见 `docs/research/login-switch.md`。
+
+这条链路只在国内版客户端上做过只读实测（组件定位、验签、运行、活动列表接口接受带身份头的请求）；国际版真机未验证。手动核对：`cargo test --locked --offline platforms::qoder::live_probe::live_probe_device_identity_read_only -- --ignored --nocapture`，只查询活动列表，不领取，也不输出令牌与身份值。
+
 ### 离线提醒策略（仅测试，无 UI、无定时任务）
 
 - `campaign::evaluate` 接受特定国际区服、当前本地用户、可选官方复核和可选用户偏好，返回 `GuideOnly` 或 `VerifyInClient`。后者只允许提示用户前往核对，不能标成“可领”或“未领”。结果不写入 `CheckinState` 或积分状态。
