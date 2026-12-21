@@ -20,6 +20,7 @@ mod schedule_dialog;
 mod segmented;
 mod settings_more;
 mod settings_page;
+mod settings_rows;
 pub(crate) mod system;
 mod theme;
 pub mod tokens;
