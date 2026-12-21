@@ -497,6 +497,21 @@ pub(crate) fn icon_button(
     resp
 }
 
+/// 还原图标的几何：前框（左下）完整绘制，后框（右上）只返回未被前框遮住的边段。
+/// 整体包围盒与最大化方框一样是 10×10，切换时图标不跳动。
+fn restore_geometry(c: Pos2) -> (Rect, [[Pos2; 2]; 4]) {
+    let front = Rect::from_center_size(c + vec2(-1.5, 1.5), vec2(7.0, 7.0));
+    let back = Rect::from_center_size(c + vec2(1.5, -1.5), vec2(7.0, 7.0));
+    let edges = [
+        [back.left_top(), back.right_top()],
+        [back.right_top(), back.right_bottom()],
+        // 后框左边只露出前框上沿以上的一段，下边只露出前框右侧的一段。
+        [back.left_top(), pos2(back.left(), front.top())],
+        [pos2(front.right(), back.bottom()), back.right_bottom()],
+    ];
+    (front, edges)
+}
+
 /// 标题栏窗口控制按钮（不进入 Tab 顺序，保留可读名称）。
 pub(crate) fn caption_button(
     ui: &mut Ui,
@@ -546,16 +561,15 @@ pub(crate) fn caption_button(
             );
         }
         3 => {
-            // 还原：两个错位的小方框。
+            // 还原：前框在左下、后框在右上（与系统窗控方向一致）；后框只画露出的边段，
+            // 不让后框线条穿过前框内部形成交叉。
             let s = Stroke::new(t::GLYPH_STROKE, ink);
             let painter = ui.painter();
-            let a = Rect::from_center_size(c + vec2(-1.5, -1.5), vec2(7.0, 7.0));
-            let b = Rect::from_center_size(c + vec2(1.5, 1.5), vec2(7.0, 7.0));
-            painter.rect_stroke(a, 0.0, s, StrokeKind::Inside);
-            painter.line_segment([b.left_top(), b.right_top()], s);
-            painter.line_segment([b.left_top(), b.left_bottom()], s);
-            painter.line_segment([b.left_bottom(), b.right_bottom()], s);
-            painter.line_segment([b.right_top(), b.right_bottom()], s);
+            let (front, back_edges) = restore_geometry(c);
+            for [a, b] in back_edges {
+                painter.line_segment([a, b], s);
+            }
+            painter.rect_stroke(front, 0.0, s, StrokeKind::Inside);
         }
         _ => close_glyph(ui, c, ink),
     }
@@ -645,6 +659,12 @@ pub(crate) fn switch(ui: &mut Ui, p: &Palette, on: bool, enabled: bool, label: &
     );
     resp.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, on, label));
     if ui.is_rect_visible(rect) {
+        let radius = rect.height() / 2.0;
+        // 悬停/按压时只在开关周围铺一圈浅底，提示可点的是开关本身而不是整行。
+        if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+            ui.painter()
+                .rect_filled(rect.expand(3.0), radius + 3.0, p.selected.color32());
+        }
         let (track, knob) = if !enabled {
             (
                 if on {
@@ -659,7 +679,6 @@ pub(crate) fn switch(ui: &mut Ui, p: &Palette, on: bool, enabled: bool, label: &
         } else {
             (p.outline.color32(), p.on_accent.color32())
         };
-        let radius = rect.height() / 2.0;
         ui.painter().rect_filled(rect, radius, track);
         let diameter = rect.height() - 6.0;
         let x = if on {
@@ -896,6 +915,28 @@ mod tests {
         assert!(!run(vec![]));
         assert!(!run(vec![Event::PointerMoved(pos), click(true)]));
         assert!(run(vec![click(false)]));
+    }
+
+    #[test]
+    fn restore_glyph_matches_maximize_box_and_keeps_back_edges_out_of_front() {
+        let c = pos2(40.0, 40.0);
+        let (front, edges) = restore_geometry(c);
+        // 前框在左下，整体仍落在与最大化方框相同的 10×10 包围盒里。
+        assert!(front.center().x < c.x && front.center().y > c.y);
+        assert!((front.left() - (c.x - 5.0)).abs() < 0.01);
+        assert!((front.bottom() - (c.y + 5.0)).abs() < 0.01);
+        for [a, b] in edges {
+            assert!(a.y >= c.y - 5.0 - 0.01 && a.y <= c.y + 5.0 + 0.01);
+            assert!(a.x >= c.x - 5.0 - 0.01 && a.x <= c.x + 5.0 + 0.01);
+            assert!(b.y >= c.y - 5.0 - 0.01 && b.y <= c.y + 5.0 + 0.01);
+            assert!(b.x >= c.x - 5.0 - 0.01 && b.x <= c.x + 5.0 + 0.01);
+            // 后框边段（含中点）不能落进前框内部，否则线条会穿过前框。
+            for p in [a, b, pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)] {
+                let inside_x = p.x > front.left() + 0.01 && p.x < front.right() - 0.01;
+                let inside_y = p.y > front.top() + 0.01 && p.y < front.bottom() - 0.01;
+                assert!(!(inside_x && inside_y), "后框边段伸入前框内部：{p:?}");
+            }
+        }
     }
 
     #[test]

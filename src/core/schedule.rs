@@ -44,8 +44,8 @@ const ALL_PLATFORMS: [PlatformId; 10] = [
     PlatformId::new(PlatformKind::Qoder, Edition::International),
     PlatformId::new(PlatformKind::MiniMax, Edition::China),
     PlatformId::new(PlatformKind::MiniMax, Edition::International),
-    PlatformId::new(PlatformKind::Antigravity, Edition::International),
     PlatformId::new(PlatformKind::Codex, Edition::International),
+    PlatformId::new(PlatformKind::Antigravity, Edition::International),
     PlatformId::new(PlatformKind::Claude, Edition::International),
 ];
 

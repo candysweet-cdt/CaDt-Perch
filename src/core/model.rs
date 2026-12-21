@@ -9,8 +9,8 @@ pub enum PlatformKind {
     ZCode,
     Qoder,
     MiniMax,
-    Antigravity,
     Codex,
+    Antigravity,
     Claude,
 }
 
