@@ -1113,3 +1113,58 @@ fn explicit_refresh_after_a_superseded_focus_relist_still_queries_status() {
         assert_eq!(wb.apply(id, reply(explicit, true)).len(), expected.len());
     }
 }
+
+#[test]
+fn ensure_warmup_accounts_loads_missing_or_failed_list_once() {
+    let id = PlatformId::new(PlatformKind::Codex, Edition::International);
+    let mut wb = Workbench::new([id]);
+    // 从未加载：只读重读账号列表（不批量查询额度）。
+    let commands = wb.ensure_warmup_accounts(id);
+    assert_eq!(commands.len(), 1);
+    assert!(matches!(commands[0], Command::Refresh { platform, .. } if platform == id));
+    {
+        let state = wb.state(id).unwrap();
+        assert!(state.accounts_loading);
+        assert!(state.relist_only);
+    }
+    // 加载中不重复发起。
+    assert!(wb.ensure_warmup_accounts(id).is_empty());
+
+    // 加载失败：accounts_error 记下后，预热兜底会再发起一次。
+    let request = commands[0].request();
+    assert!(
+        wb.apply(
+            id,
+            JobResult::Refreshed {
+                request,
+                installation: Ok(installation(false)),
+                accounts: Err(PlatformError::System),
+            }
+        )
+        .is_empty()
+    );
+    {
+        let state = wb.state(id).unwrap();
+        assert!(state.accounts_error.is_some());
+        assert!(!state.accounts_loading);
+    }
+    let retry = wb.ensure_warmup_accounts(id);
+    assert_eq!(retry.len(), 1);
+    assert!(matches!(retry[0], Command::Refresh { .. }));
+
+    // 成功加载后不再触发；只重读列表，不返回额度查询命令。
+    let request = retry[0].request();
+    let followups = wb.apply(
+        id,
+        JobResult::Refreshed {
+            request,
+            installation: Ok(installation(false)),
+            accounts: Ok(vec![account("cxa-a", "甲", false)]),
+        },
+    );
+    assert!(followups.is_empty(), "兜底加载只重读列表，不批量查询额度");
+    let state = wb.state(id).unwrap();
+    assert!(state.accounts_error.is_none());
+    assert!(!state.relist_only);
+    assert!(wb.ensure_warmup_accounts(id).is_empty());
+}

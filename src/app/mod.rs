@@ -34,7 +34,7 @@ use types::{CaptchaParam, Command, JobResult, PlatformEvent};
 use crate::{
     core::{
         jobs::{JobQueue, JobSender},
-        model::{Edition, PlatformId, PlatformKind},
+        model::{CreditsState, Edition, PlatformId, PlatformKind},
         platform::{Platform, PlatformError},
         secret, settings,
     },
@@ -44,7 +44,7 @@ use crate::{
     },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -71,8 +71,8 @@ pub const PLATFORMS: [PlatformId; 10] = [
     PlatformId::new(PlatformKind::Qoder, Edition::International),
     PlatformId::new(PlatformKind::MiniMax, Edition::China),
     PlatformId::new(PlatformKind::MiniMax, Edition::International),
-    PlatformId::new(PlatformKind::Antigravity, Edition::International),
     PlatformId::new(PlatformKind::Codex, Edition::International),
+    PlatformId::new(PlatformKind::Antigravity, Edition::International),
     PlatformId::new(PlatformKind::Claude, Edition::International),
 ];
 
@@ -96,6 +96,15 @@ enum AppEvent {
         platform: PlatformId,
         account_id: String,
         result: Result<String, PlatformError>,
+        /// 预热结束时该账号最近一次成功预热的锚点（在后台线程读取，界面帧不再读盘）。
+        anchor: Option<crate::platforms::codex::WarmupAnchor>,
+    },
+    /// Codex 自动预热排期锚点缓存读取完成。
+    CodexWarmupAnchors(BTreeMap<String, crate::platforms::codex::WarmupAnchor>),
+    /// 单个账号的预热锚点后台重读完成（手动预热后刷新缓存）。
+    CodexWarmupAnchor {
+        account_id: String,
+        anchor: Option<crate::platforms::codex::WarmupAnchor>,
     },
     PreserveStatus(String),
     /// 「额度历史」读取完成；结果只含时间与数值。
@@ -182,8 +191,18 @@ pub struct App {
     settings: settings::Settings,
     settings_error: Option<String>,
     codex_auto_warmup_next: BTreeMap<String, std::time::Instant>,
-    codex_auto_warmup_inflight: Option<String>,
+    codex_auto_warmup_inflight: Option<codex_warmup::Inflight>,
     codex_auto_warmup_status: Option<String>,
+    /// 已确认需要重新登录的账号：暂停自动预热，直到额度可读或手动预热成功。
+    codex_auto_warmup_needs_login: BTreeSet<String>,
+    /// 各账号连续失败次数，用于指数退避。
+    codex_auto_warmup_failures: BTreeMap<String, u32>,
+    /// 预热成功后待补发的额度刷新（发起时平台正忙则下一帧重试）。
+    codex_auto_warmup_refresh_pending: Option<String>,
+    /// 各账号最近一次成功预热的锚点缓存；由后台线程读取、预热完成后更新。
+    codex_warmup_anchors: BTreeMap<String, crate::platforms::codex::WarmupAnchor>,
+    /// 预热兜底加载账号列表失败后的下次重试时刻。
+    codex_warmup_accounts_retry_at: Option<std::time::Instant>,
     preserve_status: Option<String>,
     history: Option<history::Session>,
     background: background::State,
@@ -248,6 +267,11 @@ impl App {
             codex_auto_warmup_next: BTreeMap::new(),
             codex_auto_warmup_inflight: None,
             codex_auto_warmup_status: None,
+            codex_auto_warmup_needs_login: BTreeSet::new(),
+            codex_auto_warmup_failures: BTreeMap::new(),
+            codex_auto_warmup_refresh_pending: None,
+            codex_warmup_anchors: BTreeMap::new(),
+            codex_warmup_accounts_retry_at: None,
             preserve_status: None,
             history: None,
             background: background::State::default(),
@@ -325,6 +349,11 @@ impl App {
             // 关闭时清空轮次计时，下次开启会立即检查一轮。
             self.codex_auto_warmup_next.clear();
             self.codex_auto_warmup_status = None;
+            self.codex_auto_warmup_refresh_pending = None;
+            self.codex_auto_warmup_failures.clear();
+        } else {
+            // 重新开启时给此前被判需重新登录的账号一次重新尝试的机会。
+            self.codex_auto_warmup_needs_login.clear();
         }
     }
 
@@ -641,6 +670,18 @@ impl App {
         self.dispatch(commands);
         // 启动时核对一次开机自启的实际状态：快捷方式可能被手动删除，或 exe 被移动过。
         self.request_autostart_status();
+        // 自动预热的排期锚点在后台线程读取一次，界面帧不再同步读账号库。
+        if self
+            .queue
+            .spawn(|sink| {
+                sink.send(AppEvent::CodexWarmupAnchors(
+                    crate::platforms::codex::warmup_anchors(),
+                ));
+            })
+            .is_err()
+        {
+            self.codex_warmup_anchors.clear();
+        }
     }
 
     /// 界面销毁前调用：之后后台结果只入队，不再请求重绘；同时关闭本地反代监听与验证码窗口。
@@ -704,6 +745,35 @@ impl App {
                             } = &result
                             {
                                 self.record_history(platform, account_id, state);
+                                // 额度恢复可读（并非登录失效）时，解除自动预热的需登录暂停。
+                                if platform == codex_warmup::CODEX
+                                    && !matches!(state, CreditsState::NeedsLogin)
+                                {
+                                    self.codex_auto_warmup_needs_login.remove(account_id);
+                                    self.codex_auto_warmup_failures.remove(account_id);
+                                }
+                            }
+                            // 手动预热成功后同样解除暂停，并在后台线程重读该账号的排期锚点：
+                            // 记录由预热命令的线程写入，界面帧不做账号文件 I/O。
+                            if let JobResult::WarmedUp {
+                                account_id,
+                                result: Ok(_),
+                                ..
+                            } = &result
+                                && platform == codex_warmup::CODEX
+                            {
+                                self.codex_auto_warmup_needs_login.remove(account_id);
+                                self.codex_auto_warmup_failures.remove(account_id);
+                                let anchor_account = account_id.clone();
+                                let _ = self.queue.spawn(move |sink| {
+                                    let anchor = crate::platforms::codex::last_warmup_anchor(
+                                        &anchor_account,
+                                    );
+                                    sink.send(AppEvent::CodexWarmupAnchor {
+                                        account_id: anchor_account,
+                                        anchor,
+                                    });
+                                });
                             }
                             let followups = self.workbench.apply(platform, result);
                             self.workbench.arrange(platform);
@@ -746,7 +816,17 @@ impl App {
                     platform,
                     account_id,
                     result,
-                } => self.codex_auto_warmup_finished(platform, account_id, result),
+                    anchor,
+                } => self.codex_auto_warmup_finished(platform, account_id, result, anchor),
+                AppEvent::CodexWarmupAnchors(anchors) => self.codex_warmup_anchors = anchors,
+                AppEvent::CodexWarmupAnchor { account_id, anchor } => match anchor {
+                    Some(anchor) => {
+                        self.codex_warmup_anchors.insert(account_id, anchor);
+                    }
+                    None => {
+                        self.codex_warmup_anchors.remove(&account_id);
+                    }
+                },
                 AppEvent::PreserveStatus(text) => {
                     self.preserve_status = (!text.is_empty()).then_some(text);
                 }

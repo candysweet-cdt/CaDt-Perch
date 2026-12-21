@@ -677,6 +677,28 @@ impl Workbench {
             Vec::new()
         }
     }
+
+    /// 后台定时任务（Codex 自动预热）的账号列表兜底：从未加载或上次加载失败时重读列表。
+    /// 只重读账号列表，不发起一批额度查询（额度由预热完成后或后台刷新按需查询）；
+    /// 平台正忙或正在加载时返回空，由调用方下一帧再试。
+    pub(crate) fn ensure_warmup_accounts(&mut self, platform: PlatformId) -> Vec<Command> {
+        let needs = self.platforms.get(&platform).is_some_and(|state| {
+            !state.accounts_loading
+                && (state.list_request == 0 || state.accounts_error.is_some())
+                && state.global_busy.is_none()
+                && state.busy.is_empty()
+        });
+        if !needs {
+            return Vec::new();
+        }
+        let commands = self.refresh_platform(platform);
+        if !commands.is_empty()
+            && let Some(state) = self.platforms.get_mut(&platform)
+        {
+            state.relist_only = true;
+        }
+        commands
+    }
 }
 
 #[cfg(test)]

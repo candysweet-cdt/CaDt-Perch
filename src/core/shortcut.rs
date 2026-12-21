@@ -9,6 +9,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr,
+    sync::{Mutex, MutexGuard},
 };
 use windows_sys::Win32::{
     System::Com::{
@@ -103,6 +104,18 @@ struct PersistFileVtable {
 /// 本线程的 COM 会话；成功初始化过才需要配对释放。先于各 ComPtr 声明，所以最后析构。
 struct ComSession(bool);
 
+/// 进程内串行使用 ShellLink：两个 STA 线程同时调用 / 释放 ShellLink 时，系统的 shell 实现
+/// 偶发在 SetPath 内部抛出未捕获的 C++ 异常并终止进程（链接相关测试并发重复运行可复现）。
+/// 快捷方式读写频率很低，用一把全局锁换取稳定；锁须比 ComSession 活得更久。
+static COM_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_com() -> MutexGuard<'static, ()> {
+    // 持锁线程若曾 panic，锁会中毒；这里仍继续用，避免一次失败让后续快捷方式操作全部不可用。
+    COM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Drop for ComSession {
     fn drop(&mut self) {
         if self.0 {
@@ -190,6 +203,7 @@ pub(crate) fn save_link(
     work_dir: &Path,
     description: &str,
 ) -> Result<(), ShortcutError> {
+    let _lock = lock_com();
     let _session = enter();
     let link = create_shell_link()?;
     let persist = query_persist_file(&link)?;
@@ -223,6 +237,7 @@ pub(crate) fn read_link(path: &Path) -> Result<Option<(PathBuf, String)>, Shortc
     if !path.is_file() {
         return Ok(None);
     }
+    let _lock = lock_com();
     let _session = enter();
     let link = create_shell_link()?;
     let persist = query_persist_file(&link)?;

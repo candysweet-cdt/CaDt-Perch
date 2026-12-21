@@ -100,9 +100,7 @@ pub(crate) fn refresh(
 ) -> Result<(), PlatformError> {
     let refresh_token = auth_json::refresh_token(auth).to_owned();
     if refresh_token.is_empty() {
-        return Err(PlatformError::Message(
-            "账号缺少刷新令牌，请重新登录该账号。".into(),
-        ));
+        return Err(PlatformError::NotLoggedIn);
     }
     let body = form_encode(&[
         ("grant_type", "refresh_token"),
@@ -120,9 +118,12 @@ pub(crate) fn refresh(
         TIMEOUT,
     )
     .map_err(|_| PlatformError::Message("刷新登录态失败，请检查网络后重试。".into()))?;
+    if matches!(response.status, 400 | 401 | 403) {
+        return Err(PlatformError::NotLoggedIn);
+    }
     if !(200..300).contains(&response.status) {
         return Err(PlatformError::Message(
-            "刷新登录态被拒绝，请重新登录该账号。".into(),
+            "刷新登录态失败，请检查网络后重试。".into(),
         ));
     }
     let value: Value = serde_json::from_slice(&response.body)
@@ -149,6 +150,22 @@ fn fresh_auth(store: &AccountStore, id: &str) -> Result<Value, PlatformError> {
     Ok(auth)
 }
 
+/// 2100-01-01 的 Unix 秒：超过它的 `reset_at` 视为异常值（按未知处理）。
+const MAX_RESET_UNIX_SECS: u64 = 4_102_444_800;
+/// 超过这个量级的 `reset_at` 只能是毫秒时间戳（秒级要到公元 5138 年）。
+const RESET_MILLIS_THRESHOLD: u64 = 100_000_000_000;
+
+/// 上游 `reset_at` 以秒计；若给的是毫秒则换算成秒，仍超出合理年份的值按“未知（0）”处理，
+/// 避免后续换算本地时间或排期时溢出。
+fn sanitize_reset_at(raw: u64) -> u64 {
+    let secs = if raw > RESET_MILLIS_THRESHOLD {
+        raw / 1000
+    } else {
+        raw
+    };
+    if secs <= MAX_RESET_UNIX_SECS { secs } else { 0 }
+}
+
 fn parse_window(value: &Value) -> Option<Window> {
     let used = value.get("used_percent").and_then(Value::as_f64)?;
     Some(Window {
@@ -157,7 +174,7 @@ fn parse_window(value: &Value) -> Option<Window> {
             .get("limit_window_seconds")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        reset_at: value.get("reset_at").and_then(Value::as_u64).unwrap_or(0),
+        reset_at: sanitize_reset_at(value.get("reset_at").and_then(Value::as_u64).unwrap_or(0)),
     })
 }
 
@@ -212,12 +229,12 @@ fn parse_usage(value: &Value) -> Result<UsageSummary, FetchError> {
         windows
             .iter()
             .copied()
-            .filter(|w| w.window_seconds > 0)
+            .filter(|w| super::window_near(w.window_seconds, target))
             .min_by_key(|w| w.window_seconds.abs_diff(target))
     };
     Ok(UsageSummary {
-        five_hour: closest(18_000),
-        week: closest(604_800),
+        five_hour: closest(super::FIVE_HOUR_WINDOW_SECS),
+        week: closest(super::WEEK_WINDOW_SECS),
         windows,
         plan_type,
         credit_line,
@@ -239,13 +256,18 @@ fn query_usage_raw(auth: &Value) -> Result<UsageSummary, FetchError> {
 }
 
 fn window_label(seconds: u64) -> String {
-    match seconds {
-        0 => "用量窗口".into(),
-        18_000 => "5 小时窗口".into(),
-        604_800 => "一周窗口".into(),
-        s if s % 86_400 == 0 => format!("{} 天窗口", s / 86_400),
-        s if s % 3600 == 0 => format!("{} 小时窗口", s / 3600),
-        s => format!("{} 分钟窗口", s.div_ceil(60)),
+    if seconds == 0 {
+        "用量窗口".into()
+    } else if super::window_near(seconds, super::FIVE_HOUR_WINDOW_SECS) {
+        "5 小时窗口".into()
+    } else if super::window_near(seconds, super::WEEK_WINDOW_SECS) {
+        "一周窗口".into()
+    } else if seconds.is_multiple_of(86_400) {
+        format!("{} 天窗口", seconds / 86_400)
+    } else if seconds.is_multiple_of(3600) {
+        format!("{} 小时窗口", seconds / 3600)
+    } else {
+        format!("{} 分钟窗口", seconds.div_ceil(60))
     }
 }
 
@@ -535,12 +557,28 @@ pub(crate) fn warmup(store: &AccountStore, id: &str) -> Result<String, PlatformE
         refresh(store, id, &mut auth)?;
         usage = query_usage_raw(&auth);
     }
-    let summary = usage
-        .map_err(|_| PlatformError::Message("无法确认当前额度窗口，未发送预热请求。".into()))?;
+    let summary = match usage {
+        Ok(summary) => summary,
+        // 刷新后仍被拒绝：凭据已失效，标记需重新登录，避免自动预热反复重试。
+        Err(FetchError::Unauthorized) => return Err(PlatformError::NotLoggedIn),
+        Err(_) => {
+            return Err(PlatformError::Message(
+                "无法确认当前额度窗口，未发送预热请求。".into(),
+            ));
+        }
+    };
     let now_secs = clock::unix_secs(SystemTime::now());
+    // 上一次预热真正开启的窗口即使用量低到 0%（剩余仍 100%），也已经在计时，不能再发一次。
+    let anchor = store
+        .warmup_record(id)
+        .as_ref()
+        .and_then(super::WarmupAnchor::from_record);
     if let Some(window) = summary.five_hour
         && window.reset_at > now_secs
-        && window.used_percent > 0.0
+        && (window.used_percent > 0.0
+            || clock::from_unix_secs(window.reset_at).is_some_and(|resets_at| {
+                anchor.is_some_and(|anchor| anchor.matches_reset(resets_at))
+            }))
     {
         return Ok("5 小时窗口已在使用中，无需预热。".into());
     }
@@ -570,7 +608,18 @@ pub(crate) fn warmup(store: &AccountStore, id: &str) -> Result<String, PlatformE
         }
         _ => false,
     };
-    store.record_warmup(id, succeeded);
+    let opened_reset_at = if succeeded {
+        // 预热完成后立刻再查一次额度，记下这次实际开启窗口的 reset_at；
+        // 之后的“窗口是否在用”直接与它比对，不再依赖本地时钟或响应耗时。
+        query_usage_raw(&auth)
+            .ok()
+            .and_then(|after| after.five_hour)
+            .map(|window| window.reset_at)
+            .filter(|reset_at| *reset_at > 0)
+    } else {
+        None
+    };
+    store.record_warmup(id, succeeded, opened_reset_at);
     if succeeded {
         Ok("已发送预热请求，5 小时窗口已开始计时。".into())
     } else {
@@ -819,6 +868,50 @@ mod tests {
         assert!(usage.lines.iter().any(|l| l.contains("计划类型：Plus")));
         assert!(usage.lines.iter().any(|l| l.contains("额度余额：12.50")));
         assert!(parse_usage(&json!({})).is_err());
+
+        // reset_at 异常值（毫秒或远超合理年份）会被换算或按未知（0）处理，不会进入后续时间换算。
+        assert_eq!(sanitize_reset_at(4_000_000_000), 4_000_000_000);
+        assert_eq!(sanitize_reset_at(4_000_000_000_000), 4_000_000_000);
+        assert_eq!(sanitize_reset_at(9_000_000_000), 0);
+        assert_eq!(sanitize_reset_at(0), 0);
+        let ms = parse_usage(&json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 0.0,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 4_000_000_000_000u64
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(ms.five_hour.unwrap().reset_at, 4_000_000_000);
+
+        // 只有一周窗口时不能把它误认成 5 小时窗口（否则预热会按周窗口判断“在用”）。
+        let week_only = parse_usage(&json!({
+            "rate_limit": {
+                "secondary_window": {
+                    "used_percent": 10.0,
+                    "limit_window_seconds": 604800,
+                    "reset_at": 4_000_000_000u64
+                }
+            }
+        }))
+        .unwrap();
+        assert!(week_only.five_hour.is_none());
+        assert!(week_only.week.is_some());
+        // 秒级取整误差内的窗口仍按 5 小时窗口识别，标签也写成「5 小时窗口」。
+        let near = parse_usage(&json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 5.0,
+                    "limit_window_seconds": 18060,
+                    "reset_at": 4_000_000_000u64
+                }
+            }
+        }))
+        .unwrap();
+        assert!(near.five_hour.is_some());
+        assert_eq!(window_label(18_060), "5 小时窗口");
     }
 
     #[test]

@@ -24,9 +24,105 @@ use crate::core::{
     platform::{Installation, OAuthPrompt, Platform, PlatformError},
     secret,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const ID: PlatformId = PlatformId::new(PlatformKind::Codex, Edition::International);
+
+/// 5 小时限额窗口长度（秒）。
+pub(crate) const FIVE_HOUR_WINDOW_SECS: u64 = 18_000;
+/// 一周限额窗口长度（秒）。
+pub(crate) const WEEK_WINDOW_SECS: u64 = 604_800;
+/// 窗口时长与目标窗口的允许误差（秒）：吸收上游取整差异，同时避免把明显不同的窗口
+/// （例如只有一周窗口时）误认成 5 小时窗口。平台层与排期层共用这一个口径。
+const WINDOW_MATCH_TOLERANCE_SECS: u64 = 600;
+/// 预热完成后记录的窗口 `reset_at` 与后续查询结果的允许偏差（秒），只吸收秒级取整误差。
+const WARMUP_RESET_TOLERANCE_SECS: u64 = 5;
+/// 旧记录（没有 `opened_reset_at`）的兼容判断：预热完成时刻与上游 reset_at 的允许偏差。
+/// 上游以请求开始计时（reset_at 早于记录完成时刻），只给结束侧留一点余量。
+const WARMUP_ANCHOR_EARLY_SECS: u64 = 300;
+const WARMUP_ANCHOR_LATE_SECS: u64 = 60;
+
+/// 窗口时长 `seconds` 是否属于 `target` 这个窗口（0 表示未知，不算）。
+pub(crate) fn window_near(seconds: u64, target: u64) -> bool {
+    seconds > 0 && seconds.abs_diff(target) <= WINDOW_MATCH_TOLERANCE_SECS
+}
+
+/// 一次成功预热的排期锚点。预热请求极短时用量可能仍是 0%、剩余显示 100%，
+/// 只有靠这条记录才能认出「窗口已被预热开启、正在计时」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WarmupAnchor {
+    warmed_at: SystemTime,
+    opened_reset_at: Option<SystemTime>,
+}
+
+impl WarmupAnchor {
+    fn from_parts(warmed_at: SystemTime, opened_reset_at: Option<SystemTime>) -> Self {
+        Self {
+            warmed_at,
+            opened_reset_at,
+        }
+    }
+
+    pub(crate) fn from_record(record: &account_store::WarmupRecord) -> Option<Self> {
+        if !record.succeeded {
+            return None;
+        }
+        let warmed_at = UNIX_EPOCH.checked_add(Duration::from_millis(record.attempted_ms))?;
+        let opened_reset_at = record
+            .opened_reset_at
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+        Some(Self::from_parts(warmed_at, opened_reset_at))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(warmed_at: SystemTime, opened_reset_at: Option<SystemTime>) -> Self {
+        Self::from_parts(warmed_at, opened_reset_at)
+    }
+
+    /// `resets_at` 是否就是这次成功预热开启的窗口。
+    /// 有 `opened_reset_at` 时直接比对服务端给出的 reset_at（允许几秒取整偏差），不依赖本地时钟；
+    /// 旧记录没有该字段时退回按尝试时刻 + 5 小时的近似判断。
+    pub(crate) fn matches_reset(&self, resets_at: SystemTime) -> bool {
+        if let Some(opened) = self.opened_reset_at {
+            let diff = resets_at
+                .duration_since(opened)
+                .or_else(|_| opened.duration_since(resets_at))
+                .unwrap_or(Duration::ZERO);
+            return diff <= Duration::from_secs(WARMUP_RESET_TOLERANCE_SECS);
+        }
+        let Ok(ahead) = resets_at.duration_since(self.warmed_at) else {
+            return false;
+        };
+        let ahead = ahead.as_secs();
+        ahead + WARMUP_ANCHOR_EARLY_SECS >= FIVE_HOUR_WINDOW_SECS
+            && ahead <= FIVE_HOUR_WINDOW_SECS + WARMUP_ANCHOR_LATE_SECS
+    }
+}
+
+/// 最近一次成功预热的锚点（只读本机桌面账号库）。
+pub(crate) fn last_warmup_anchor(account_id: &str) -> Option<WarmupAnchor> {
+    let user = terminal::user().ok()?;
+    let record = account_store::AccountStore::new(&user).warmup_record(account_id)?;
+    WarmupAnchor::from_record(&record)
+}
+
+/// 全部账号最近一次成功预热的锚点；只在后台线程调用，供界面帧排期缓存使用。
+pub(crate) fn warmup_anchors() -> BTreeMap<String, WarmupAnchor> {
+    match terminal::user() {
+        Ok(user) => account_store::AccountStore::new(&user)
+            .successful_warmups()
+            .into_iter()
+            .filter_map(|(id, record)| {
+                WarmupAnchor::from_record(&record).map(|anchor| (id, anchor))
+            })
+            .collect(),
+        Err(_) => BTreeMap::new(),
+    }
+}
 
 /// 反代向上游声明使用的 Codex 客户端标识版本（与已核验独立 CLI 版本一致）。
 pub(crate) const CLIENT_VERSION: &str = install::VERSION;

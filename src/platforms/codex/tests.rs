@@ -315,3 +315,43 @@ fn incompatible_scalar_does_not_hide_other_valid_windows() {
         Some(21)
     );
 }
+
+#[test]
+fn warmup_anchor_matches_only_the_window_the_warmup_started() {
+    let epoch = std::time::UNIX_EPOCH;
+    let warmed = epoch + std::time::Duration::from_secs(1_000);
+    let reset = |secs: u64| epoch + std::time::Duration::from_secs(secs);
+    // 新记录：直接比对预热完成后记下的窗口 reset_at（允许几秒取整偏差）。
+    let opened = WarmupAnchor::for_test(warmed, Some(reset(1_000 + 18_000 - 21)));
+    assert!(opened.matches_reset(reset(1_000 + 18_000 - 21)));
+    assert!(opened.matches_reset(reset(1_000 + 18_000 - 21 + 4)));
+    assert!(!opened.matches_reset(reset(1_000 + 18_000 - 21 + 6)));
+    // 本地时钟明显偏移时仍按 reset_at 精确匹配，不受 warmed_at 影响。
+    let skewed = WarmupAnchor::for_test(
+        epoch + std::time::Duration::from_secs(500_000),
+        Some(reset(800 + 18_000)),
+    );
+    assert!(skewed.matches_reset(reset(800 + 18_000)));
+    // 空闲窗口每次查询都是“此刻 + 5 小时”，与记录里的 reset_at 对不上。
+    assert!(!opened.matches_reset(reset(5_600 + 18_000)));
+    assert!(!opened.matches_reset(reset(1_000)));
+
+    // 旧记录（没有 opened_reset_at）退回时间差近似判断：
+    // 流在请求开始后 21 秒结束：reset_at = 开始 + 5 小时，比记录时刻早 21 秒。
+    let legacy = WarmupAnchor::for_test(warmed, None);
+    assert!(legacy.matches_reset(reset(1_000 + 18_000 - 21)));
+    assert!(legacy.matches_reset(reset(1_000 + 18_000 - 300)));
+    assert!(!legacy.matches_reset(reset(5_600 + 18_000)));
+    assert!(!legacy.matches_reset(reset(1_000 + 18_000 + 61)));
+    assert!(!legacy.matches_reset(reset(1_000)));
+}
+
+#[test]
+fn window_tolerance_rejects_unrelated_durations() {
+    assert!(window_near(18_000, 18_000));
+    assert!(window_near(18_060, 18_000));
+    assert!(window_near(17_400, 18_000));
+    assert!(!window_near(604_800, 18_000));
+    assert!(!window_near(0, 18_000));
+    assert!(window_near(604_800, 604_800));
+}

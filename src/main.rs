@@ -84,8 +84,7 @@ impl eframe::App for PerchApp {
         core::clipboard::flush_copies(&mut output.platform_output.commands);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.started_hidden {
             self.started_hidden = false;
             if self.tray.is_none() {
@@ -98,6 +97,14 @@ impl eframe::App for PerchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // 收进托盘或最小化后 eframe 只调用 logic、不再调用 ui：自动预热、定时领取与后台刷新
+        // 全靠 drain 的帧 tick，放在这里才不会随窗口隐藏停摆（托盘「显示主窗口」也由这里恢复）。
+        let _ = self.app.drain();
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         // 关闭按钮/Alt+F4/任务栏关闭都先收进托盘；只有托盘菜单「退出」才真正结束。
         if ctx.input(|i| i.viewport().close_requested())
             && !core::tray::exit_requested()

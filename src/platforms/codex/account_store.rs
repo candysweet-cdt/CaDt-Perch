@@ -55,6 +55,9 @@ fn account_id_for(identity: &auth_json::Identity) -> String {
 pub(crate) struct WarmupRecord {
     pub attempted_ms: u64,
     pub succeeded: bool,
+    /// 预热完成后实际开启的 5 小时窗口 `reset_at`（Unix 秒）；旧记录没有这个字段。
+    #[serde(default)]
+    pub opened_reset_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -553,7 +556,12 @@ impl AccountStore {
         }
     }
 
-    pub(crate) fn record_warmup(&self, account_id: &str, succeeded: bool) {
+    pub(crate) fn record_warmup(
+        &self,
+        account_id: &str,
+        succeeded: bool,
+        opened_reset_at: Option<u64>,
+    ) {
         if let Ok(mut manifest) = self.load()
             && manifest.accounts.iter().any(|m| m.id == account_id)
         {
@@ -562,6 +570,7 @@ impl AccountStore {
                 WarmupRecord {
                     attempted_ms: now_ms(),
                     succeeded,
+                    opened_reset_at,
                 },
             );
             let _ = self.save(&manifest);
@@ -572,6 +581,18 @@ impl AccountStore {
         self.load()
             .ok()
             .and_then(|m| m.warmups.get(account_id).cloned())
+    }
+
+    /// 全部最近一次预热成功的记录（账号 id → 记录）；供自动预热在后台线程加载排期缓存。
+    pub(crate) fn successful_warmups(&self) -> BTreeMap<String, WarmupRecord> {
+        let Ok(manifest) = self.load() else {
+            return BTreeMap::new();
+        };
+        manifest
+            .warmups
+            .into_iter()
+            .filter(|(_, record)| record.succeeded)
+            .collect()
     }
 
     /// 格式化最近一次预热时间，供界面提示（不含凭据）。
@@ -756,7 +777,13 @@ mod tests {
             store.reset_request_id(&account.id, "credit-1").unwrap(),
             request
         );
-        store.record_warmup(&account.id, true);
+        store.record_warmup(&account.id, true, Some(4_000_000_000));
+        assert_eq!(
+            store
+                .warmup_record(&account.id)
+                .and_then(|record| record.opened_reset_at),
+            Some(4_000_000_000)
+        );
         store.remove(&account.id).unwrap();
         assert!(store.view_accounts().unwrap().is_empty());
         assert!(store.warmup_record(&account.id).is_none());

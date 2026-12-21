@@ -228,10 +228,8 @@ impl UiState {
             self.last_contrast = Some(contrast);
             system::refresh();
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let p = system::palette();
         theme::apply(&ctx, &p, dark, self.fonts);
-        let _ = app.drain();
         let oauth_active = app.workbench().active_state().is_some_and(|state| {
             state.minimax.oauth().is_some() || state.oauth.is_some() || state.reset_cards.open
         });
@@ -582,12 +580,12 @@ impl UiState {
             .auto_shrink([false, false])
             .show(&mut nav_ui, |ui| {
                 ui.add_space(10.0);
-                // 侧栏上方置顶「自动领取」入口，点进定时任务列表页。
+                // 侧栏上方置顶「定时任务」入口，点进定时任务列表页。
                 let auto_active = tool_page == Some(ToolPage::AutoClaim);
                 let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
                 let row_id = ui.make_persistent_id("rail-auto-claim");
                 let resp = ui.interact(rect, row_id, Sense::click());
-                let mut accessible = String::from("自动领取");
+                let mut accessible = String::from("定时任务");
                 if schedule_enabled > 0 {
                     accessible.push_str(&format!("，已启用 {schedule_enabled} 项"));
                 }
@@ -623,7 +621,7 @@ impl UiState {
                     ui,
                     pos2(rect.left() + 24.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    "自动领取",
+                    "定时任务",
                     if auto_active {
                         fonts.strong(t::BODY.size)
                     } else {
@@ -1419,7 +1417,7 @@ fn navigation_picker_restores_the_same_edition_as_the_rail() {
     wb.select_platform(intl);
     let items = menu_items(MenuKind::Picker, &wb);
     assert_eq!(items.len(), wb.navigation_ids().len() + 4);
-    assert_eq!(items[0].label, "自动领取");
+    assert_eq!(items[0].label, "定时任务");
     assert_eq!(items[0].id, actions::ID_TOOL_AUTO_CLAIM);
     assert_eq!(items.iter().filter(|item| item.selected).count(), 1);
     for (item, platform) in items
@@ -1463,7 +1461,7 @@ fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
         MenuKind::Picker => {
             let mut items: Vec<menu::Item> = vec![menu::Item::new(
                 actions::ID_TOOL_AUTO_CLAIM,
-                "自动领取",
+                "定时任务",
                 true,
                 false,
             )];
