@@ -1,4 +1,4 @@
-//! 定时自动领取应用层控制器：任务增删改查、帧驱动排期、随机错峰与账号级重试编排。
+//! 定时任务应用层控制器：任务增删改查、帧驱动排期、随机错峰与账号级重试编排。
 //! 同一时刻最多运行 1 个定时领取轮次；不切号、不关闭客户端、不阻塞界面渲染。
 
 mod run;
@@ -6,7 +6,7 @@ pub(super) mod runner;
 mod view;
 pub(super) mod zcode;
 
-pub(crate) use view::{PageView, PlatformOption, RecordRow, TaskRow, format_unix};
+pub(crate) use view::{PageView, PlatformOption, RecordRow, TaskRow, TaskSource, format_unix};
 
 use self::{
     run::ActiveRun,
@@ -605,10 +605,7 @@ impl Scheduler {
         });
         let _ = self.persist();
         if runner::should_notify(claimed, failed, needs_attention) {
-            tray::notify(
-                "定时自动领取",
-                &format!("{}：{summary}", task.display_name()),
-            );
+            tray::notify("定时任务", &format!("{}：{summary}", task.display_name()));
         }
     }
 }
@@ -625,12 +622,16 @@ pub(super) fn platform_is_idle(workbench: &Workbench, platform: PlatformId) -> b
 
 impl App {
     pub(crate) fn scheduler_page_view(&self) -> PageView {
-        self.scheduler
-            .page_view(&self.workbench, self.settings.autostart)
+        let mut view = self
+            .scheduler
+            .page_view(&self.workbench, self.settings.autostart);
+        // Codex 自动预热不在 schedules.json 中，但同属按计划执行的任务，一并展示。
+        view.tasks.push(self.codex_warmup_task_row());
+        view
     }
 
     pub(crate) fn scheduler_enabled_count(&self) -> usize {
-        self.scheduler.enabled_count()
+        self.scheduler.enabled_count() + usize::from(self.settings.codex_auto_warmup)
     }
 
     pub(crate) fn save_schedule_task(&mut self, draft: TaskDraft) -> Result<(), String> {

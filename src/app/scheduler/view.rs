@@ -1,4 +1,4 @@
-//! 定时自动领取页面的只读视图快照构建。
+//! 定时任务页面的只读视图快照构建。
 //! 界面层只消费本模块产出的脱敏结构体，不直接接触存储文件或平台适配器。
 
 use super::{Scheduler, zcode::Session as ZCodeSession};
@@ -24,9 +24,17 @@ pub(crate) struct PageView {
     pub load_error: Option<String>,
 }
 
+/// 任务行的来源：普通定时领取写在 `schedules.json`，Codex 自动预热是设置里的内置任务。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskSource {
+    Schedule,
+    CodexWarmup,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TaskRow {
     pub id: String,
+    pub source: TaskSource,
     pub display_name: String,
     pub custom_name: String,
     pub platform: PlatformId,
@@ -164,6 +172,7 @@ impl Scheduler {
         });
         TaskRow {
             id: task.id.clone(),
+            source: TaskSource::Schedule,
             display_name: task.display_name(),
             custom_name: task.name.clone(),
             platform: platform_id,

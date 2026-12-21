@@ -1,4 +1,4 @@
-//! 定时自动领取的后台执行步骤、错误分类与结果汇总。
+//! 定时任务的后台执行步骤、错误分类与结果汇总。
 //! 所有网络与平台写操作都在后台线程经 `PlatformSlot` 独占锁执行，不切号、不关闭客户端。
 
 use super::super::{PlatformSlot, exclusive, new_platform};

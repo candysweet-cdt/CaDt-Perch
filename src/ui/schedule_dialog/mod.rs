@@ -83,7 +83,7 @@ fn show_delete_confirm(
         ui.add_space(t::SPACE[3]);
         ui.add(
             egui::Label::new(widgets::rich(
-                format!("确定删除定时任务「{task_name}」吗？删除后不再按此规则自动领取，已完成的领取结果与历史记录保留。"),
+                format!("确定删除定时任务「{task_name}」吗？删除后不再按此规则自动执行，已完成的领取结果与历史记录保留。"),
                 fonts.regular(t::BODY.size),
                 p.text.color32(),
             ))

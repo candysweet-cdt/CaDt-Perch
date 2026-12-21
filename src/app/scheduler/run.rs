@@ -1,4 +1,4 @@
-//! 定时自动领取运行执行器：逐账号串行派发、账号级精准重试与 ZCode 验证码续接。
+//! 定时任务运行执行器：逐账号串行派发、账号级精准重试与 ZCode 验证码续接。
 //! 后台任务通过 `AppEvent` 回传结果，过期回执按 `step_request` 自动丢弃。
 
 use super::{
@@ -499,7 +499,7 @@ impl Scheduler {
 
         if runner::should_notify(run.claimed, run.failed, run.needs_attention) {
             tray::notify(
-                "定时自动领取",
+                "定时任务",
                 &format!(
                     "{}（{}）：{summary}",
                     task_name,

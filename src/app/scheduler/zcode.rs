@@ -216,7 +216,7 @@ impl Session {
                     self.spawn_captcha(request, prep.captcha, queue)
                 } else {
                     tray::notify(
-                        "定时自动领取 · 需要验证",
+                        "定时任务 · 需要验证",
                         &format!(
                             "ZCode 定时领取「{plan_name}」需要完成验证码，请点击托盘图标打开主窗口继续（2 分钟内有效）。"
                         ),

@@ -1,14 +1,14 @@
-//! 自动领取页面：定时任务列表、实时错峰/重试状态与最近执行记录。
+//! 定时任务页面：定时任务列表、实时错峰/重试状态与最近执行记录。
 //! 渲染帧只消费应用层只读快照并发出 UiEvent，不做任何文件或网络 I/O。
 
 use super::{
     theme::Fonts,
     tokens::{self as t, Palette},
     widgets::{self, BtnKind},
-    workbench::UiEvent,
+    workbench::{ToolPage, UiEvent},
 };
 use crate::{
-    app::scheduler::{PageView, RecordRow, TaskRow},
+    app::scheduler::{PageView, RecordRow, TaskRow, TaskSource},
     core::schedule::RunStatus,
 };
 use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, ScrollArea, Stroke, Ui};
@@ -41,7 +41,7 @@ pub(crate) fn show(
 
             ui.add_space(t::SPACE[4]);
             ui.label(widgets::rich(
-                "定时任务",
+                "任务列表",
                 fonts.strong(t::BODY.size),
                 p.text.color32(),
             ));
@@ -70,7 +70,7 @@ fn header(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &PageView, events: &mut 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(widgets::rich(
-                "自动领取",
+                "定时任务",
                 fonts.strong(t::HEADING.size),
                 p.text.color32(),
             ));
@@ -135,7 +135,7 @@ fn runtime_note(
                     caption(
                         ui,
                         fonts,
-                        "希望重启电脑后也能自动领取？",
+                        "希望重启电脑后也能自动执行？",
                         p.secondary.color32(),
                     );
                     let go = widgets::button(ui, p, fonts, "去开启开机自启", BtnKind::Quiet, true);
@@ -156,7 +156,7 @@ fn empty_state(ui: &mut Ui, p: &Palette, fonts: Fonts) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(widgets::rich(
-                "还没有定时自动领取任务",
+                "还没有定时任务",
                 fonts.strong(t::BODY.size),
                 p.text.color32(),
             ));
@@ -179,17 +179,30 @@ fn task_row(ui: &mut Ui, p: &Palette, fonts: Fonts, task: &TaskRow, events: &mut
             let sw = widgets::switch(ui, p, task.enabled, !task.running, &toggle_label);
             if !task.running && widgets::activated(ui, &sw) {
                 sw.request_focus();
-                events.push(UiEvent::ScheduleToggle(task.id.clone(), !task.enabled));
+                match task.source {
+                    TaskSource::Schedule => {
+                        events.push(UiEvent::ScheduleToggle(task.id.clone(), !task.enabled))
+                    }
+                    TaskSource::CodexWarmup => {
+                        events.push(UiEvent::SetCodexAutoWarmup(!task.enabled))
+                    }
+                }
             }
-            ui.label(widgets::rich(
-                &task.display_name,
-                fonts.strong(t::BODY.size),
-                if task.enabled && !task.completed {
-                    p.text.color32()
-                } else {
-                    p.secondary.color32()
-                },
-            ));
+            // 任务名称是可选的自定义名称：留空时不显示自动生成的占位名称，
+            // 平台由徽标说明、规则等由下方摘要说明；内置 Codex 预热行始终显示标题。
+            let show_name =
+                task.source == TaskSource::CodexWarmup || !task.custom_name.trim().is_empty();
+            if show_name {
+                ui.label(widgets::rich(
+                    &task.display_name,
+                    fonts.strong(t::BODY.size),
+                    if task.enabled && !task.completed {
+                        p.text.color32()
+                    } else {
+                        p.secondary.color32()
+                    },
+                ));
+            }
             status_tag(
                 ui,
                 p,
@@ -204,8 +217,9 @@ fn task_row(ui: &mut Ui, p: &Palette, fonts: Fonts, task: &TaskRow, events: &mut
         });
     };
 
-    let render_actions = |ui: &mut Ui, events: &mut Vec<UiEvent>| {
-        ui.spacing_mut().item_spacing.x = t::SPACE[2];
+    // Codex 预热的任务参数在 Codex 配置页维护：这里只提供启停开关与「配置」入口，
+    // 不提供立即执行、编辑或删除，避免把内置预热误当作可删除的定时领取任务。
+    let render_run = |ui: &mut Ui, events: &mut Vec<UiEvent>| {
         let run_label = if task.running {
             "执行中…"
         } else {
@@ -215,10 +229,22 @@ fn task_row(ui: &mut Ui, p: &Palette, fonts: Fonts, task: &TaskRow, events: &mut
         if widgets::activated(ui, &run_btn) {
             events.push(UiEvent::ScheduleRunNow(task.id.clone()));
         }
-        let edit_btn = widgets::button(ui, p, fonts, "编辑", BtnKind::Secondary, !task.running);
-        if widgets::activated(ui, &edit_btn) {
-            events.push(UiEvent::ScheduleEdit(task.id.clone()));
+    };
+    let render_edit = |ui: &mut Ui, events: &mut Vec<UiEvent>| match task.source {
+        TaskSource::Schedule => {
+            let edit_btn = widgets::button(ui, p, fonts, "编辑", BtnKind::Secondary, !task.running);
+            if widgets::activated(ui, &edit_btn) {
+                events.push(UiEvent::ScheduleEdit(task.id.clone()));
+            }
         }
+        TaskSource::CodexWarmup => {
+            let config_btn = widgets::button(ui, p, fonts, "配置", BtnKind::Secondary, true);
+            if widgets::activated(ui, &config_btn) {
+                events.push(UiEvent::SelectTool(ToolPage::CodexConfig));
+            }
+        }
+    };
+    let render_delete = |ui: &mut Ui, events: &mut Vec<UiEvent>| {
         let del_btn = widgets::button(ui, p, fonts, "删除", BtnKind::Quiet, !task.running);
         if widgets::activated(ui, &del_btn) {
             events.push(UiEvent::ScheduleDeleteAsk(
@@ -231,33 +257,27 @@ fn task_row(ui: &mut Ui, p: &Palette, fonts: Fonts, task: &TaskRow, events: &mut
     if narrow {
         render_info(ui, events);
         ui.add_space(t::SPACE[2]);
-        ui.horizontal(|ui| render_actions(ui, events));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t::SPACE[2];
+            if task.source == TaskSource::Schedule {
+                render_run(ui, events);
+            }
+            render_edit(ui, events);
+            if task.source == TaskSource::Schedule {
+                render_delete(ui, events);
+            }
+        });
     } else {
         ui.horizontal(|ui| {
             render_info(ui, events);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = t::SPACE[2];
-                let del_btn = widgets::button(ui, p, fonts, "删除", BtnKind::Quiet, !task.running);
-                if widgets::activated(ui, &del_btn) {
-                    events.push(UiEvent::ScheduleDeleteAsk(
-                        task.id.clone(),
-                        task.display_name.clone(),
-                    ));
+                if task.source == TaskSource::Schedule {
+                    render_delete(ui, events);
                 }
-                let edit_btn =
-                    widgets::button(ui, p, fonts, "编辑", BtnKind::Secondary, !task.running);
-                if widgets::activated(ui, &edit_btn) {
-                    events.push(UiEvent::ScheduleEdit(task.id.clone()));
-                }
-                let run_label = if task.running {
-                    "执行中…"
-                } else {
-                    "立即执行"
-                };
-                let run_btn =
-                    widgets::button(ui, p, fonts, run_label, BtnKind::Secondary, !task.running);
-                if widgets::activated(ui, &run_btn) {
-                    events.push(UiEvent::ScheduleRunNow(task.id.clone()));
+                render_edit(ui, events);
+                if task.source == TaskSource::Schedule {
+                    render_run(ui, events);
                 }
             });
         });
@@ -422,6 +442,7 @@ mod tests {
         PageView {
             tasks: vec![TaskRow {
                 id: "sch-1".into(),
+                source: TaskSource::Schedule,
                 display_name: "WorkBuddy · 每周五 21:00".into(),
                 custom_name: String::new(),
                 platform: PlatformId::new(PlatformKind::WorkBuddy, Edition::China),
@@ -463,6 +484,104 @@ mod tests {
             autostart: false,
             load_error: None,
         }
+    }
+
+    fn texts_of(view: &PageView) -> Vec<String> {
+        fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => into.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(parts) => {
+                    for part in parts {
+                        collect(part, into);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut expanded = false;
+        let mut events = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 540.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(
+                    ui,
+                    &t::LIGHT,
+                    Fonts {
+                        has_cjk: false,
+                        has_bold: false,
+                    },
+                    view,
+                    None,
+                    &mut expanded,
+                    &mut events,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn codex_warmup_row_shows_config_instead_of_run_edit_delete() {
+        let mut row = sample_view().tasks.remove(0);
+        row.id = "codex-auto-warmup".into();
+        row.source = TaskSource::CodexWarmup;
+        row.display_name = "Codex · 自动预热 5h 窗口".into();
+        row.platform_label = "Codex".into();
+        let view = PageView {
+            tasks: vec![row],
+            history: Vec::new(),
+            platforms: Vec::new(),
+            autostart: true,
+            load_error: None,
+        };
+        let texts = texts_of(&view);
+        assert!(texts.iter().any(|text| text == "配置"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "Codex · 自动预热 5h 窗口"),
+            "内置预热行没有自定义名称也要显示标题：{texts:?}"
+        );
+        for absent in ["立即执行", "编辑", "删除"] {
+            assert!(
+                !texts.iter().any(|text| text == absent),
+                "Codex 预热行不应出现 {absent}：{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_schedule_row_hides_generated_name() {
+        let mut view = sample_view();
+        view.tasks[0].display_name = "MiniMax Code（国内版） · 每天 00:00".into();
+        view.tasks[0].custom_name = String::new();
+        view.tasks[0].platform_label = "MiniMax Code（国内版）".into();
+        let texts = texts_of(&view);
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "MiniMax Code（国内版） · 每天 00:00"),
+            "任务名称留空时不应显示自动生成的名称：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "MiniMax Code（国内版）"),
+            "平台徽标仍应显示：{texts:?}"
+        );
+
+        view.tasks[0].display_name = "晚上签到".into();
+        view.tasks[0].custom_name = "晚上签到".into();
+        let texts = texts_of(&view);
+        assert!(texts.iter().any(|text| text == "晚上签到"), "{texts:?}");
     }
 
     #[test]
