@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>栖木 · 设置页优化提案</title>
+<style>
+:root {
+  --canvas: #f6f7f2;
+  --surface: #ffffff;
+  --hover: #eef2ec;
+  --selected: #daeee4;
+  --text: #192f29;
+  --secondary: #476157;
+  --disabled: #667b73;
+  --divider: #d5dfd8;
+  --outline: #687f75;
+  --accent: #12634e;
+  --accent-hover: #0c5442;
+  --on-accent: #ffffff;
+  --focus: #12634e;
+  --success: #226333;
+  --warning: #834509;
+  --danger: #a02847;
+  --stage: #e8ebe4;
+  --window-shadow: 0 18px 48px rgba(16, 32, 26, .18), 0 0 0 1px rgba(16, 32, 26, .08);
+}
+[data-theme="dark"] {
+  --canvas: #121b19;
+  --surface: #1b2723;
+  --hover: #23332d;
+  --selected: #253f35;
+  --text: #edf5ee;
+  --secondary: #b5cbc0;
+  --disabled: #849b90;
+  --divider: #384a41;
+  --outline: #849d8f;
+  --accent: #92dfbb;
+  --accent-hover: #b2ebce;
+  --on-accent: #102e24;
+  --focus: #4fc48c;
+  --success: #99e3a7;
+  --warning: #ffc27c;
+  --danger: #ff9bb6;
+  --stage: #0d1513;
+  --window-shadow: 0 18px 48px rgba(0, 0, 0, .5), 0 0 0 1px rgba(255, 255, 255, .06);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  min-height: 100vh;
+  background: var(--stage);
+  color: var(--text);
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  padding: 20px 24px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  transition: background .2s ease;
+}
+
+/* ── 预览工具条（不属于产品界面） ─────────────────────────── */
+.preview-bar {
+  width: 920px;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+}
+.seg button {
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.seg button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+/* ── 窗口 ───────────────────────────────────────────────── */
+.window {
+  width: 920px;
+  height: 852px;
+  max-width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: var(--window-shadow);
+  display: flex;
+  flex-direction: column;
+  transition: background .2s ease;
+}
+.titlebar {
+  height: 72px;
+  flex: 0 0 72px;
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+  padding: 0 12px 0 0;
+  user-select: none;
+}
+.brand {
+  width: 216px;
+  flex: 0 0 216px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.brand img { width: 36px; height: 36px; display: block; }
+.brand span { font-size: 20px; font-weight: 600; letter-spacing: .02em; color: var(--text); }
+.win-controls { margin-left: auto; display: flex; gap: 2px; }
+.win-btn {
+  width: 36px; height: 36px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--secondary);
+  display: grid; place-items: center; cursor: default;
+}
+.win-btn:hover { background: var(--hover); color: var(--text); }
+.win-btn.close:hover { background: var(--danger); color: #fff; }
+
+.body { flex: 1; display: flex; min-height: 0; }
+
+/* ── 左侧栏 ─────────────────────────────────────────────── */
+.rail {
+  width: 216px;
+  flex: 0 0 216px;
+  background: var(--canvas);
+  padding: 8px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  transition: background .2s ease;
+}
+.rail-scroll { flex: 1; overflow: hidden; padding: 0 0 8px; }
+.nav-row {
+  height: 40px;
+  border-radius: 8px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  position: relative;
+}
+.nav-row .glyph { width: 16px; height: 16px; color: var(--secondary); display: grid; place-items: center; }
+.nav-row.active { background: var(--selected); color: var(--accent); font-weight: 600; }
+.nav-row.active::before {
+  content: ""; position: absolute; left: 2px; top: 50%; width: 3px; height: 16px;
+  border-radius: 2px; background: var(--accent); transform: translateY(-50%);
+}
+.rail-rule { height: 1px; background: var(--divider); margin: 8px 16px; }
+.rail-caption {
+  font-size: 12px; color: var(--secondary); padding: 4px 16px 6px; letter-spacing: .04em;
+}
+.nav-row.platform { padding-left: 24px; }
+.nav-row.platform.current { color: var(--accent); font-weight: 600; }
+.rail-footer {
+  height: 44px;
+  padding: 0 12px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.version { font-size: 12px; color: var(--secondary); }
+.gear {
+  width: 34px; height: 34px; border: 0; border-radius: 8px;
+  background: var(--selected); color: var(--accent);
+  display: grid; place-items: center;
+}
+
+/* ── 主内容 ─────────────────────────────────────────────── */
+.main {
+  flex: 1;
+  min-width: 0;
+  background: var(--surface);
+  padding: 24px 24px 12px;
+  overflow: auto;
+  transition: background .2s ease;
+}
+.main::-webkit-scrollbar { width: 10px; }
+.main::-webkit-scrollbar-thumb { background: var(--divider); border-radius: 999px; border: 3px solid var(--surface); }
+.page { max-width: 640px; }
+.page-title {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+  color: var(--text);
+}
+
+.section { margin-top: 22px; }
+.section-label {
+  margin: 0 0 8px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: .05em;
+  color: var(--secondary);
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 14px;
+  padding: 6px;
+  transition: background .2s ease, border-color .2s ease;
+}
+.divider { height: 1px; background: var(--divider); margin: 0 12px; }
+
+/* ── 设置行 ─────────────────────────────────────────────── */
+.row {
+  min-height: 48px;
+  padding: 0 12px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  user-select: none;
+}
+.row.with-sub { min-height: 64px; }
+.row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.row-title {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 14px; line-height: 20px; color: var(--text);
+}
+.tag {
+  font-size: 11px; font-weight: 600; line-height: 18px;
+  padding: 0 8px; border-radius: 999px;
+  color: var(--accent); background: var(--selected);
+}
+.sub { font-size: 12px; line-height: 17px; color: var(--secondary); }
+.sub.warn { color: var(--warning); }
+.sub.ok { color: var(--success); }
+
+/* 开关：46×26，滑块 20，与 widgets::switch 一致 */
+.switch {
+  width: 46px; height: 26px; flex: 0 0 auto;
+  border: 0; padding: 0; border-radius: 13px;
+  background: var(--outline);
+  position: relative; cursor: pointer;
+  transition: background .18s ease;
+}
+.switch::after {
+  content: ""; position: absolute; top: 3px; left: 3px;
+  width: 20px; height: 20px; border-radius: 50%;
+  background: var(--on-accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .16);
+  transition: transform .18s cubic-bezier(.2, .8, .2, 1);
+}
+.switch[aria-checked="true"] { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(20px); }
+.switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.switch:not(:disabled):hover { box-shadow: 0 0 0 3px var(--selected); }
+
+/* 按钮与输入 */
+.btn {
+  height: 36px; padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid var(--outline);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit; font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px;
+  transition: background .12s ease, border-color .12s ease;
+}
+.btn:hover { background: var(--hover); }
+.btn:active { background: var(--selected); }
+.btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.btn:disabled { color: var(--disabled); border-color: var(--divider); cursor: default; background: var(--surface); }
+.btn.link {
+  border-color: transparent; background: transparent; color: var(--accent);
+  padding: 0 8px; height: 32px;
+}
+.btn.link:hover { background: var(--selected); }
+.btn-row { gap: 8px; min-height: 56px; }
+.time {
+  width: 84px; height: 32px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit; font-size: 14px;
+  padding: 0 10px;
+  text-align: left;
+}
+.time:focus { outline: 2px solid var(--focus); outline-offset: 1px; border-color: transparent; }
+.status-text { font-size: 12px; line-height: 17px; color: var(--secondary); }
+.status-text.ok { color: var(--success); }
+.status-text.warn { color: var(--warning); }
+.chev { flex: 0 0 auto; color: var(--secondary); display: grid; place-items: center; }
+.hidden { display: none !important; }
+
+.note-strip {
+  width: 920px; max-width: 100%;
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+}
+.note {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.note b { display: block; color: var(--text); font-size: 12px; font-weight: 600; margin-bottom: 2px; }
+</style>
+</head>
+<body>
+
+<div class="preview-bar">
+  <span>交互原型：只有开关和按钮可点</span>
+  <div class="seg" role="group" aria-label="主题预览">
+    <button type="button" data-theme-btn="light" aria-pressed="true">浅色</button>
+    <button type="button" data-theme-btn="dark" aria-pressed="false">深色</button>
+  </div>
+</div>
+
+<div class="window" role="application" aria-label="栖木设置页优化提案">
+  <div class="titlebar">
+    <div class="brand">
+      <img src="../../assets/perch.png" alt="">
+      <span>栖木</span>
+    </div>
+    <div class="win-controls" aria-hidden="true">
+      <button class="win-btn" tabindex="-1">
+        <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+      </button>
+      <button class="win-btn" tabindex="-1">
+        <svg width="12" height="12" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+      <button class="win-btn close" tabindex="-1">
+        <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="body">
+    <nav class="rail" aria-label="平台">
+      <div class="rail-scroll">
+        <div class="nav-row">
+          <span class="glyph" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.2" stroke-linecap="round"/>
+            </svg>
+          </span>
+          自动领取
+        </div>
+        <div class="rail-rule"></div>
+        <div class="rail-caption">平台</div>
+        <div class="nav-row platform current">
+          <span class="glyph" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M5.5 8h5" stroke-linecap="round"/>
+            </svg>
+          </span>
+          WorkBuddy
+        </div>
+        <div class="nav-row platform">Qoder</div>
+        <div class="nav-row platform">MiniMax</div>
+        <div class="nav-row platform">ZCode</div>
+        <div class="nav-row platform">Codex</div>
+        <div class="nav-row platform">Claude</div>
+        <div class="nav-row platform">Antigravity</div>
+      </div>
+      <div class="rail-footer">
+        <span class="version">栖木 0.1.0</span>
+        <button class="gear" aria-label="设置" tabindex="-1">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </nav>
+
+    <main class="main">
+      <div class="page">
+        <h1 class="page-title">设置</h1>
+
+        <!-- 隐私与显示 -->
+        <section class="section">
+          <h2 class="section-label">隐私与显示</h2>
+          <div class="card">
+            <div class="row with-sub">
+              <div class="row-text">
+                <div class="row-title">隐藏账号联系方式</div>
+                <div class="sub" id="mask-sub">邮箱、手机号与账号 ID 打码显示</div>
+              </div>
+              <button type="button" class="switch" id="sw-mask" role="switch" aria-checked="true" aria-label="隐藏账号联系方式"></button>
+            </div>
+            <div class="divider"></div>
+            <div class="row" id="row-preserve">
+              <div class="row-text">
+                <div class="row-title">切号时保留本地会话 <span class="tag">实验</span></div>
+                <div class="sub hidden" id="preserve-sub">上次切号：已整理 3 个会话</div>
+              </div>
+              <button type="button" class="switch" id="sw-preserve" role="switch" aria-checked="false" aria-label="切号时保留本地会话（实验）"></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 提醒 -->
+        <section class="section">
+          <h2 class="section-label">提醒</h2>
+          <div class="card">
+            <div class="row">
+              <div class="row-text">
+                <div class="row-title">活动提醒</div>
+              </div>
+              <button type="button" class="switch" id="sw-remind" role="switch" aria-checked="true" aria-label="活动提醒"></button>
+            </div>
+            <div id="remind-extra">
+              <div class="divider"></div>
+              <div class="row static">
+                <div class="row-text">
+                  <div class="row-title">每日提醒时间</div>
+                </div>
+                <input class="time" type="text" value="09:30" inputmode="numeric" aria-label="每日提醒时间" spellcheck="false">
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 启动 -->
+        <section class="section">
+          <h2 class="section-label">启动</h2>
+          <div class="card">
+            <div class="row">
+              <div class="row-text">
+                <div class="row-title">开机自启并收进托盘</div>
+              </div>
+              <button type="button" class="switch" id="sw-auto" role="switch" aria-checked="false" aria-label="开机自启并收进托盘"></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 备份与迁移 -->
+        <section class="section">
+          <h2 class="section-label">备份与迁移</h2>
+          <div class="card">
+            <div class="row static btn-row">
+              <button type="button" class="btn">导出整库备份…</button>
+              <button type="button" class="btn">从备份恢复…</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 关于与更新 -->
+        <section class="section">
+          <h2 class="section-label">关于与更新</h2>
+          <div class="card">
+            <div class="row static">
+              <div class="row-text">
+                <div class="row-title">版本 v0.1.0</div>
+              </div>
+              <button type="button" class="btn" id="btn-check">检查更新</button>
+            </div>
+            <div class="divider"></div>
+            <div class="row static" id="update-row">
+              <div class="row-text">
+                <div class="status-text ok" id="update-text">已是最新版本</div>
+              </div>
+              <button type="button" class="btn link hidden" id="btn-release">
+                打开发布页
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 2.5H2.5v7h7V7"/><path d="M7 2.5h2.5V5"/><path d="M9.5 2.5L5.5 6.5"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="note-strip">
+  <div class="note"><b>卡片分组</b>五组设置各自成卡，组内用细线分隔；去掉大段说明，只留必要的一行状态。</div>
+  <div class="note"><b>只点开关</b>文字区保持静态、不带悬停反馈；开关本身才有按压反馈与焦点环，避免误触。</div>
+  <div class="note"><b>按需展开</b>提醒时间只在开启提醒后出现，低频内容不占视野。</div>
+  <div class="note"><b>状态即说明</b>脱敏开关关闭时副标题直接变琥珀色警示，不再另起一段。</div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function bindToggle(swId, initial, onLabel) {
+  let on = initial;
+  const sw = $(swId);
+  const paint = () => sw.setAttribute("aria-checked", String(on));
+  const toggle = () => { on = !on; paint(); onLabel(on); };
+  sw.addEventListener("click", toggle);
+  paint();
+  return () => on;
+}
+
+bindToggle("sw-mask", true, (on) => {
+  const sub = $("mask-sub");
+  if (on) {
+    sub.textContent = "邮箱、手机号与账号 ID 打码显示";
+    sub.classList.remove("warn");
+  } else {
+    sub.textContent = "正在显示完整联系方式";
+    sub.classList.add("warn");
+  }
+});
+
+const rowPreserve = $("row-preserve");
+bindToggle("sw-preserve", false, (on) => {
+  const sub = $("preserve-sub");
+  sub.classList.toggle("hidden", !on);
+  rowPreserve.classList.toggle("with-sub", on);
+});
+
+bindToggle("sw-remind", true, (on) => {
+  $("remind-extra").classList.toggle("hidden", !on);
+});
+
+bindToggle("sw-auto", false, () => {});
+
+// 检查更新：检查中 → 交替展示「已是最新」与「发现新版本」
+let checkCount = 0;
+$("btn-check").addEventListener("click", () => {
+  const btn = $("btn-check");
+  const text = $("update-text");
+  const release = $("btn-release");
+  btn.disabled = true;
+  btn.textContent = "正在检查…";
+  release.classList.add("hidden");
+  text.className = "status-text";
+  text.textContent = "正在检查…";
+  setTimeout(() => {
+    checkCount += 1;
+    btn.disabled = false;
+    btn.textContent = "检查更新";
+    if (checkCount % 2 === 1) {
+      text.className = "status-text warn";
+      text.textContent = "发现新版本 v0.2.0";
+      release.classList.remove("hidden");
+    } else {
+      text.className = "status-text ok";
+      text.textContent = "已是最新版本";
+    }
+  }, 700);
+});
+
+// 浅色 / 深色预览
+document.querySelectorAll("[data-theme-btn]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const theme = btn.dataset.themeBtn;
+    document.documentElement.dataset.theme = theme;
+    document.querySelectorAll("[data-theme-btn]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.themeBtn === theme));
+    });
+  });
+});
+</script>
+</body>
+</html>
