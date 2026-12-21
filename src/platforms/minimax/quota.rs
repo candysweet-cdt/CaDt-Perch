@@ -261,7 +261,7 @@ fn fetch_credit_detail(edition: Edition, token: &str) -> Option<String> {
     for entry in list {
         total += parse_percent(entry.get("remaining_amount")).unwrap_or(0.0);
     }
-    Some(format!("积分剩 {}", format_number(total)))
+    Some(format_number(total))
 }
 
 fn usage_with_windows(
@@ -277,7 +277,12 @@ fn usage_with_windows(
         lines.push(text);
     }
     if let Some(line) = credits {
-        lines.push(line);
+        // 只有积分明细时直接显示数字（列头已说明是额度）；与窗口百分比并排时补「积分」区分。
+        lines.push(if lines.is_empty() {
+            line
+        } else {
+            format!("积分 {line}")
+        });
     }
     if lines.is_empty() {
         return CreditsState::Unavailable("额度接口没有返回可读数据，请在官方客户端核对。".into());
@@ -752,13 +757,15 @@ mod tests {
     fn usage_lines_are_not_fake_zero() {
         let state = usage_from_results(None, None);
         assert!(matches!(state, CreditsState::Unavailable(_)));
-        let state = usage_from_results(
-            Some(("5小时剩 55%".into(), false)),
-            Some("积分剩 12".into()),
-        );
+        let state = usage_from_results(None, Some("12".into()));
+        match state {
+            CreditsState::Usage(usage) => assert_eq!(usage.lines, vec!["12"]),
+            other => panic!("unexpected {other:?}"),
+        }
+        let state = usage_from_results(Some(("5小时剩 55%".into(), false)), Some("12".into()));
         match state {
             CreditsState::Usage(usage) => {
-                assert_eq!(usage.lines, vec!["5小时剩 55%", "积分剩 12"]);
+                assert_eq!(usage.lines, vec!["5小时剩 55%", "积分 12"]);
                 assert!(!usage.exhausted);
             }
             other => panic!("unexpected {other:?}"),

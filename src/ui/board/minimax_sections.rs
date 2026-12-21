@@ -1335,7 +1335,7 @@ mod tests {
                             request,
                             account_id,
                             credits: Ok(CreditsState::Usage(Usage {
-                                lines: vec!["5小时剩 55%".into(), "积分剩 3999.58".into()],
+                                lines: vec!["5小时剩 55%".into(), "积分 3999.58".into()],
                                 windows: Vec::new(),
                                 observed_at: now,
                                 valid_until: now + Duration::from_secs(3600),
@@ -1370,7 +1370,7 @@ mod tests {
                 "橙天赪",
                 "当前使用",
                 "已领取",
-                "5小时剩 55% · 积分剩 3999.58",
+                "5小时剩 55% · 积分 3999.58",
                 "终端配置",
                 "暂无记录",
             ] {
