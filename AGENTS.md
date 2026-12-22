@@ -20,7 +20,7 @@
 | 数据 | `serde` + `serde_json`；本地状态放 `%USERPROFILE%\.cadt-perch` |
 | 禁止 | 再引入第二套 UI 框架、异步运行时、重型 HTTP crate，除非有明确收益并经确认 |
 
-release 配置：`opt-level="s"`、`lto=true`、`panic="abort"`、`strip=true`。
+release 配置：`opt-level="s"`、`lto="thin"`、`codegen-units=16`、`panic="abort"`、`strip=true`（thin LTO 换构建速度，体积略增）。
 
 ## 3. 架构约定
 

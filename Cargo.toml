@@ -1,6 +1,6 @@
 [package]
 name = "cadt-perch"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2024"
 description = "CaDt-Perch（栖木）：多平台 AI 账号切换与每日积分领取（Windows 原生桌面端）"
 authors = ["CandySweet"]
@@ -60,7 +60,8 @@ windows-sys = { version = "0.61.2", features = [
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+# thin LTO + 多代码生成单元：每次改动后的 release 构建从约 2 分钟降到几十秒。
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = true
