@@ -270,9 +270,7 @@ impl UiState {
         {
             let wb = app.workbench();
             let screen = ctx.content_rect();
-            let count = wb.navigation_ids().len();
-            let wide =
-                screen.width() >= 840.0 && screen.height() >= 156.0 + (count + 3) as f32 * 42.0;
+            let wide = rail_visible(screen.width(), screen.height());
             let compact = screen.width() < 640.0 || screen.height() < 480.0;
             let margin = if compact { 16 } else { 24 };
             let top = if compact { 8 } else { 24 };
@@ -1455,6 +1453,16 @@ fn settings_icon_sits_in_the_rail_footer_right_side() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn default_window_keeps_the_platform_rail_regardless_of_platform_count() {
+    // 初始客户区 920×600 必须显示侧栏；新增平台不应把侧栏挤成头部下拉。
+    assert!(rail_visible(t::CLIENT.0, t::CLIENT.1));
+    assert!(!rail_visible(t::MIN_CLIENT.0, t::MIN_CLIENT.1));
+    assert!(!rail_visible(839.0, 600.0));
+    assert!(!rail_visible(920.0, 575.0));
+}
+
 fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
     let id = wb.active();
     match kind {
@@ -1702,6 +1710,14 @@ fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
             items
         }
     }
+}
+
+/// 宽窗（显示左侧平台栏）判定。平台栏自身可滚动，高度门槛固定，不随平台数量上涨，
+/// 否则新增平台会让原本显示侧栏的窗口退化成头部下拉选择。
+const WIDE_MIN: (f32, f32) = (840.0, 576.0);
+
+fn rail_visible(width: f32, height: f32) -> bool {
+    width >= WIDE_MIN.0 && height >= WIDE_MIN.1
 }
 
 /// 侧栏底部右下角的设置图标命中区：36×36，距右侧 12 DIP、距底边 8 DIP，与版本号同一行。

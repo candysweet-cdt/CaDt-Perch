@@ -188,29 +188,27 @@ fn task_row(ui: &mut Ui, p: &Palette, fonts: Fonts, task: &TaskRow, events: &mut
                     }
                 }
             }
-            // 任务名称是可选的自定义名称：留空时不显示自动生成的占位名称，
-            // 平台由徽标说明、规则等由下方摘要说明；内置 Codex 预热行始终显示标题。
-            let show_name =
-                task.source == TaskSource::CodexWarmup || !task.custom_name.trim().is_empty();
-            if show_name {
-                ui.label(widgets::rich(
-                    &task.display_name,
-                    fonts.strong(t::BODY.size),
-                    if task.enabled && !task.completed {
-                        p.text.color32()
-                    } else {
-                        p.secondary.color32()
-                    },
-                ));
+            ui.label(widgets::rich(
+                &task.display_name,
+                fonts.strong(t::BODY.size),
+                if task.enabled && !task.completed {
+                    p.text.color32()
+                } else {
+                    p.secondary.color32()
+                },
+            ));
+            // 自定义名称为空时名称已回退为「平台 · 规则」，平台胶囊会重复平台信息，
+            // 只在填写了自定义名称（名称里不含平台）时显示平台徽标。
+            if !task.custom_name.trim().is_empty() {
+                status_tag(
+                    ui,
+                    p,
+                    fonts,
+                    &task.platform_label,
+                    p.canvas.color32(),
+                    p.secondary.color32(),
+                );
             }
-            status_tag(
-                ui,
-                p,
-                fonts,
-                &task.platform_label,
-                p.canvas.color32(),
-                p.secondary.color32(),
-            );
             if task.completed {
                 status_tag(ui, p, fonts, "已完成", p.canvas.color32(), p.info.color32());
             }
@@ -552,6 +550,10 @@ mod tests {
             texts.iter().any(|text| text == "Codex · 自动预热 5h 窗口"),
             "内置预热行没有自定义名称也要显示标题：{texts:?}"
         );
+        assert!(
+            !texts.iter().any(|text| text == "Codex"),
+            "内置预热行名称为空时不应再显示平台胶囊：{texts:?}"
+        );
         for absent in ["立即执行", "编辑", "删除"] {
             assert!(
                 !texts.iter().any(|text| text == absent),
@@ -561,27 +563,31 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_schedule_row_hides_generated_name() {
+    fn unnamed_schedule_row_hides_platform_tag() {
         let mut view = sample_view();
         view.tasks[0].display_name = "MiniMax Code（国内版） · 每天 00:00".into();
         view.tasks[0].custom_name = String::new();
         view.tasks[0].platform_label = "MiniMax Code（国内版）".into();
         let texts = texts_of(&view);
         assert!(
-            !texts
+            texts
                 .iter()
                 .any(|text| text == "MiniMax Code（国内版） · 每天 00:00"),
-            "任务名称留空时不应显示自动生成的名称：{texts:?}"
+            "任务名称留空时应显示「平台 · 规则」占位名称：{texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text == "MiniMax Code（国内版）"),
-            "平台徽标仍应显示：{texts:?}"
+            !texts.iter().any(|text| text == "MiniMax Code（国内版）"),
+            "任务名称留空时不应再显示平台胶囊：{texts:?}"
         );
 
         view.tasks[0].display_name = "晚上签到".into();
         view.tasks[0].custom_name = "晚上签到".into();
         let texts = texts_of(&view);
         assert!(texts.iter().any(|text| text == "晚上签到"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "MiniMax Code（国内版）"),
+            "填写自定义名称时应显示平台胶囊：{texts:?}"
+        );
     }
 
     #[test]
