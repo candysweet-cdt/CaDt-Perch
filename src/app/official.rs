@@ -69,8 +69,32 @@ pub(crate) fn profile(id: PlatformId) -> Option<ProfileKind> {
 
 // Official actions stay invisible until the corresponding adapter supplies a fixed handoff.
 pub(crate) fn guide(id: PlatformId) -> Option<Guide> {
-    use crate::platforms::{antigravity, codex, qoder, zcode};
+    use crate::platforms::{antigravity, codex, doubao, qingyan, qoder, trae, zcode};
     let (rows, link) = match id.kind {
+        PlatformKind::ZhipuQingyan if id.edition == Edition::China => (
+            qingyan::guide(id.edition),
+            Link {
+                label: "智谱清言官网",
+                compact: "官网",
+                url: qingyan::GUIDE_URL,
+            },
+        ),
+        PlatformKind::Trae if id.edition == Edition::China => (
+            trae::guide(id.edition),
+            Link {
+                label: "TRAE 中国版",
+                compact: "官网",
+                url: trae::GUIDE_URL,
+            },
+        ),
+        PlatformKind::DoubaoWork if id.edition == Edition::China => (
+            doubao::guide(id.edition),
+            Link {
+                label: "豆包工作",
+                compact: "官网",
+                url: doubao::GUIDE_URL,
+            },
+        ),
         PlatformKind::ZCode if id.edition == Edition::China => (
             zcode::guide(id.edition),
             Link {

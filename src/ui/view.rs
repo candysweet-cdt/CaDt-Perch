@@ -1028,8 +1028,11 @@ mod tests {
                 | PlatformKind::Qoder
                 | PlatformKind::ZCode
                 | PlatformKind::Claude
-                | PlatformKind::Antigravity => Mode::Accounts,
+                | PlatformKind::Antigravity
+                | PlatformKind::ZhipuQingyan
+                | PlatformKind::Trae => Mode::Accounts,
                 PlatformKind::Codex | PlatformKind::MiniMax => Mode::Overlay,
+                PlatformKind::DoubaoWork => Mode::Guide,
             };
             assert_eq!(mode(id), expected);
         }

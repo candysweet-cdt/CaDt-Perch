@@ -43,8 +43,8 @@ mod tests {
     fn navigation_groups_editions_without_losing_or_inventing_targets() {
         let mut wb = Workbench::new(PLATFORMS);
         let families = wb.navigation_ids().collect::<Vec<_>>();
-        assert_eq!(families.len(), 7);
-        assert_eq!(wb.platform_ids().count(), 10);
+        assert_eq!(families.len(), 10);
+        assert_eq!(wb.platform_ids().count(), 13);
         let mut all = Vec::new();
         for id in families {
             wb.select_platform(id);

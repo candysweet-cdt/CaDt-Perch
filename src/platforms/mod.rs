@@ -6,7 +6,10 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod doubao;
 pub mod minimax;
+pub mod qingyan;
 pub mod qoder;
+pub mod trae;
 pub mod workbuddy;
 pub mod zcode;

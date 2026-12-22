@@ -36,7 +36,7 @@ pub const RETRY_DEFAULT_INTERVAL_SECS: u32 = 3 * 60;
 const RETRY_MAX_BACKOFF_SECS: u64 = 30 * 60;
 const RETRY_JITTER_CAP_SECS: u32 = 20;
 
-const ALL_PLATFORMS: [PlatformId; 10] = [
+const ALL_PLATFORMS: [PlatformId; 13] = [
     PlatformId::new(PlatformKind::WorkBuddy, Edition::China),
     PlatformId::new(PlatformKind::WorkBuddy, Edition::International),
     PlatformId::new(PlatformKind::ZCode, Edition::China),
@@ -47,6 +47,9 @@ const ALL_PLATFORMS: [PlatformId; 10] = [
     PlatformId::new(PlatformKind::Codex, Edition::International),
     PlatformId::new(PlatformKind::Antigravity, Edition::International),
     PlatformId::new(PlatformKind::Claude, Edition::International),
+    PlatformId::new(PlatformKind::ZhipuQingyan, Edition::China),
+    PlatformId::new(PlatformKind::Trae, Edition::China),
+    PlatformId::new(PlatformKind::DoubaoWork, Edition::China),
 ];
 
 pub fn platform_from_key(key: &str) -> Option<PlatformId> {

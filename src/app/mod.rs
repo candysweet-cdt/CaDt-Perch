@@ -39,8 +39,9 @@ use crate::{
         secret, settings,
     },
     platforms::{
-        antigravity::Antigravity, claude::Claude, codex::Codex, minimax::MiniMax, qoder::Qoder,
-        workbuddy::WorkBuddy, zcode::ZCode,
+        antigravity::Antigravity, claude::Claude, codex::Codex, doubao::DoubaoWork,
+        minimax::MiniMax, qingyan::Qingyan, qoder::Qoder, trae::Trae, workbuddy::WorkBuddy,
+        zcode::ZCode,
     },
 };
 use std::{
@@ -63,7 +64,7 @@ struct PlatformSlot {
 }
 
 /// WorkBuddy 保持原有顺序，并按已验证能力注册其他区服。
-pub const PLATFORMS: [PlatformId; 10] = [
+pub const PLATFORMS: [PlatformId; 13] = [
     PlatformId::new(PlatformKind::WorkBuddy, Edition::China),
     PlatformId::new(PlatformKind::WorkBuddy, Edition::International),
     PlatformId::new(PlatformKind::ZCode, Edition::China),
@@ -74,6 +75,9 @@ pub const PLATFORMS: [PlatformId; 10] = [
     PlatformId::new(PlatformKind::Codex, Edition::International),
     PlatformId::new(PlatformKind::Antigravity, Edition::International),
     PlatformId::new(PlatformKind::Claude, Edition::International),
+    PlatformId::new(PlatformKind::ZhipuQingyan, Edition::China),
+    PlatformId::new(PlatformKind::Trae, Edition::China),
+    PlatformId::new(PlatformKind::DoubaoWork, Edition::China),
 ];
 
 enum AppEvent {
@@ -1378,6 +1382,13 @@ pub(crate) fn new_platform(id: PlatformId) -> Result<Box<dyn Platform + Send>, P
         }
         PlatformKind::Claude if id.edition == Edition::International => {
             Box::new(Claude::new(id.edition)?)
+        }
+        PlatformKind::ZhipuQingyan if id.edition == Edition::China => {
+            Box::new(Qingyan::new(id.edition)?)
+        }
+        PlatformKind::Trae if id.edition == Edition::China => Box::new(Trae::new(id.edition)?),
+        PlatformKind::DoubaoWork if id.edition == Edition::China => {
+            Box::new(DoubaoWork::new(id.edition)?)
         }
         _ => return Err(PlatformError::Unavailable),
     };

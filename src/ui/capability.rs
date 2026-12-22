@@ -136,6 +136,27 @@ pub(super) fn of(id: PlatformId) -> Capabilities {
             claim: true,
             checkin: true,
         },
+        // 智谱清言：桌面登录快照 + 每日登录积分只读核对（幂等领取接口未确认）。
+        (PlatformKind::ZhipuQingyan, Edition::China) => Capabilities {
+            accounts: A::Managed,
+            readings: R::PerAccount,
+            claim: false,
+            checkin: true,
+        },
+        // TRAE 中国版：每日签到状态与手动领取；设备绑定，不做定时批量自动领。
+        (PlatformKind::Trae, Edition::China) => Capabilities {
+            accounts: A::Managed,
+            readings: R::PerAccount,
+            claim: true,
+            checkin: true,
+        },
+        // 豆包工作：首版仅本机检测 + 官方入口指引，不读取加密登录态。
+        (PlatformKind::DoubaoWork, Edition::China) => Capabilities {
+            accounts: A::Manual,
+            readings: R::OfficialClient,
+            claim: false,
+            checkin: false,
+        },
         _ => Capabilities {
             accounts: A::Manual,
             readings: R::OfficialClient,
@@ -196,6 +217,33 @@ mod tests {
                     Capabilities {
                         accounts: A::Managed,
                         readings: R::PerAccount,
+                        claim: false,
+                        checkin: false,
+                    }
+                ),
+                PlatformKind::ZhipuQingyan => assert_eq!(
+                    c,
+                    Capabilities {
+                        accounts: A::Managed,
+                        readings: R::PerAccount,
+                        claim: false,
+                        checkin: true,
+                    }
+                ),
+                PlatformKind::Trae => assert_eq!(
+                    c,
+                    Capabilities {
+                        accounts: A::Managed,
+                        readings: R::PerAccount,
+                        claim: true,
+                        checkin: true,
+                    }
+                ),
+                PlatformKind::DoubaoWork => assert_eq!(
+                    c,
+                    Capabilities {
+                        accounts: A::Manual,
+                        readings: R::OfficialClient,
                         claim: false,
                         checkin: false,
                     }

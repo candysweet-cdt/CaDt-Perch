@@ -12,6 +12,12 @@ pub enum PlatformKind {
     Codex,
     Antigravity,
     Claude,
+    /// 智谱清言（chatglm.cn），与 ZCode（智谱编程）区分。
+    ZhipuQingyan,
+    /// TRAE 中国版（字节）。
+    Trae,
+    /// 豆包工作 / 豆包电脑版（字节）。
+    DoubaoWork,
 }
 
 /// 同一平台的不同发行区服；凭据、域名与安装目录互相独立。
@@ -52,6 +58,12 @@ impl PlatformId {
             (PlatformKind::Codex, Edition::International) => "codex-intl",
             (PlatformKind::Claude, Edition::China) => "claude-cn",
             (PlatformKind::Claude, Edition::International) => "claude-intl",
+            (PlatformKind::ZhipuQingyan, Edition::China) => "zhipu-qingyan-cn",
+            (PlatformKind::ZhipuQingyan, Edition::International) => "zhipu-qingyan-intl",
+            (PlatformKind::Trae, Edition::China) => "trae-cn",
+            (PlatformKind::Trae, Edition::International) => "trae-intl",
+            (PlatformKind::DoubaoWork, Edition::China) => "doubao-work-cn",
+            (PlatformKind::DoubaoWork, Edition::International) => "doubao-work-intl",
         }
     }
 
@@ -65,6 +77,9 @@ impl PlatformId {
             PlatformKind::Antigravity => "Antigravity",
             PlatformKind::Codex => "Codex",
             PlatformKind::Claude => "Claude",
+            PlatformKind::ZhipuQingyan => "智谱清言",
+            PlatformKind::Trae => "TRAE",
+            PlatformKind::DoubaoWork => "豆包工作",
         }
     }
 
@@ -536,6 +551,9 @@ mod tests {
             PlatformKind::Antigravity,
             PlatformKind::Codex,
             PlatformKind::Claude,
+            PlatformKind::ZhipuQingyan,
+            PlatformKind::Trae,
+            PlatformKind::DoubaoWork,
         ]
         .into_iter()
         .flat_map(|kind| {
