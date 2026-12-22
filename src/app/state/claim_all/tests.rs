@@ -219,11 +219,11 @@ fn rejects_invalid_states_unsupported_platforms_and_wrong_adapter() {
     assert!(!wb.can_claim_all(CN));
 
     // 尚未提供一键领取的平台，账号列表就绪也不能发起。
-    let minimax = PlatformId::new(PlatformKind::MiniMax, Edition::China);
-    let mut ready = fixture_at(minimax, &["one"]);
-    ready.select_platform(minimax);
-    assert!(!ready.can_claim_all(minimax));
-    assert!(ready.begin_claim_all(minimax).is_empty());
+    let antigravity = PlatformId::new(PlatformKind::Antigravity, Edition::International);
+    let mut ready = fixture_at(antigravity, &["one"]);
+    ready.select_platform(antigravity);
+    assert!(!ready.can_claim_all(antigravity));
+    assert!(ready.begin_claim_all(antigravity).is_empty());
 
     // 适配器属于别的平台时不读也不写。
     let qoder = PlatformId::new(PlatformKind::Qoder, Edition::China);
@@ -277,4 +277,45 @@ fn qoder_batches_claim_each_account_through_the_verified_path() {
         .state(PlatformId::new(PlatformKind::Qoder, Edition::International))
         .unwrap();
     assert!(intl.statuses.is_empty() && intl.global_busy.is_none());
+}
+
+#[test]
+fn minimax_batches_only_desktop_accounts_through_the_verified_path() {
+    let id = PlatformId::new(PlatformKind::MiniMax, Edition::China);
+    let mut wb = fixture_at(id, &["desk-a", "cli-a", "desk-b", "desk-a"]);
+    for row in &mut wb.platforms.get_mut(&id).unwrap().accounts {
+        if row.id == "cli-a" {
+            row.source = crate::core::model::AccountSource::CliProfile;
+        }
+    }
+    wb.select_platform(id);
+    assert!(wb.can_claim_all(id));
+    assert!(Workbench::supports_claim_all(id));
+    // 国际版没有签到，不提供一键领取入口。
+    assert!(!Workbench::supports_claim_all(PlatformId::new(
+        PlatformKind::MiniMax,
+        Edition::International
+    )));
+
+    let mut fake = Fake {
+        id: Some(id),
+        ..Default::default()
+    };
+    let mut next = wb.begin_claim_all(id);
+    while !next.is_empty() {
+        assert_eq!(next.len(), 1);
+        let cmd = &next[0];
+        assert_eq!(cmd.platform(), id);
+        let result = execute(&mut fake, id, cmd.request(), cmd.account_id().unwrap());
+        next = wb.apply(id, result);
+    }
+    // CLI 配置只是外部目录引用，不核实也不领取；相同桌面账号只提交一次。
+    assert_eq!(fake.reads, ["desk-a", "desk-b"]);
+    assert_eq!(fake.writes, ["desk-a", "desk-b"]);
+    let s = wb.state(id).unwrap();
+    assert!(s.global_busy.is_none());
+    assert_eq!(
+        s.notice.as_ref().unwrap().text,
+        "新领 2 · 已领 0 · 跳过 0 · 失败 0"
+    );
 }

@@ -1,11 +1,16 @@
-//! 账号列表的「一键领取」（WorkBuddy / Qoder；ZCode 另走验证码流程）：只处理用户本次点击时的
-//! 当前区服账号，绝不切换登录。
+//! 账号列表的「一键领取」（WorkBuddy / Qoder / MiniMax 国内版；ZCode 另走验证码流程）：只处理
+//! 用户本次点击时的当前区服账号，绝不切换登录。
 //! 每收到一个回执才投递下一项；关闭程序、请求限流或任务未启动时不续跑。
+//! MiniMax 只处理桌面账号：刷新令牌一次性轮换，批量流程与定时任务一样逐个串行，
+//! 桌面客户端运行中且需要刷新令牌时跳过该账号。
 use super::{Command, GlobalBusy, Notice, NoticeKind, Workbench};
 use crate::{
     app::types::JobResult,
     core::{
-        model::{CheckinState, ClaimOutcome, CreditsState, PlatformId, PlatformKind},
+        model::{
+            AccountSource, CheckinState, ClaimOutcome, CreditsState, Edition, PlatformId,
+            PlatformKind,
+        },
         platform::{Platform, PlatformError},
     },
 };
@@ -71,11 +76,15 @@ impl Workbench {
     }
 
     /// 账号列表是否提供「一键领取」入口。这里只按平台判定，能否点击另见 [`Self::can_claim_all`]。
-    /// MiniMax 的刷新令牌为一次性轮换，批量领取仍只经定时任务。
+    /// MiniMax 只有国内版提供签到；刷新令牌为一次性轮换，批量流程与定时任务一样逐个串行，
+    /// 客户端运行中且需要刷新令牌时跳过，不并发刷新。
     pub(crate) fn supports_claim_all(id: PlatformId) -> bool {
         matches!(
-            id.kind,
-            PlatformKind::WorkBuddy | PlatformKind::ZCode | PlatformKind::Qoder
+            (id.kind, id.edition),
+            (
+                PlatformKind::WorkBuddy | PlatformKind::Qoder | PlatformKind::ZCode,
+                _
+            ) | (PlatformKind::MiniMax, Edition::China)
         )
     }
 
@@ -108,6 +117,10 @@ impl Workbench {
         let mut skipped = 0;
         for row in &state.accounts {
             if !seen.insert(&row.id) {
+                continue;
+            }
+            // MiniMax 的 CLI 配置只是外部目录引用，没有可领取的签到；不提交也不计入跳过。
+            if id.kind == PlatformKind::MiniMax && row.source != AccountSource::Desktop {
                 continue;
             }
             if row.id.is_empty()
@@ -227,7 +240,10 @@ pub(in crate::app) fn execute(
     request: u64,
     key: &str,
 ) -> JobResult {
-    let daily = matches!(id.kind, PlatformKind::WorkBuddy | PlatformKind::Qoder);
+    let daily = matches!(
+        id.kind,
+        PlatformKind::WorkBuddy | PlatformKind::Qoder | PlatformKind::MiniMax
+    );
     let result = if platform.id() != id || !daily || key.is_empty() {
         Err(PlatformError::AccountNotFound)
     } else {

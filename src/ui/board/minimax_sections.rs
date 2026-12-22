@@ -339,7 +339,18 @@ fn empty_state(ui: &mut Ui, p: &Palette, fonts: Fonts, icon: ModuleIcon, text: &
 }
 
 /// 列表表头与主列表同一套列：左侧名称计数，右侧额度列与今日签到列（窄窗合并）。
-fn list_head(ui: &mut Ui, p: &Palette, fonts: Fonts, row_mode: Mode, count: usize) {
+#[allow(clippy::too_many_arguments)]
+fn list_head(
+    ui: &mut Ui,
+    p: &Palette,
+    fonts: Fonts,
+    wb: &Workbench,
+    id: PlatformId,
+    ui_state: &UiState,
+    events: &mut Vec<UiEvent>,
+    row_mode: Mode,
+    count: usize,
+) {
     let width = ui.available_width();
     let col = columns(0.0, width, row_mode, true);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
@@ -358,6 +369,14 @@ fn list_head(ui: &mut Ui, p: &Palette, fonts: Fonts, row_mode: Mode, count: usiz
         fonts.regular(t::CAPTION.size),
         ink,
     );
+    // 与主列表共用一键领取入口；CLI 配置没有签到，不显示。
+    if row_mode == Mode::Accounts && Workbench::supports_claim_all(id) {
+        let interactive =
+            ui_state.menu.is_none() && ui_state.modal.is_none() && ui_state.drag.is_none();
+        if super::super::claim_button::show(ui, p, fonts, wb, rect, interactive) {
+            events.push(UiEvent::ClaimAll(id));
+        }
+    }
     let value_label = if row_mode == Mode::Profiles {
         "上次打开"
     } else if col.narrow {
@@ -647,7 +666,7 @@ fn row_list(
     allow_reorder: bool,
 ) {
     let width = ui.available_width();
-    list_head(ui, p, fonts, row_mode, rows.len());
+    list_head(ui, p, fonts, wb, id, ui_state, events, row_mode, rows.len());
 
     let mut row_ids = Vec::new();
     let mut row_rects: Vec<Rect> = Vec::new();
@@ -1349,23 +1368,29 @@ mod tests {
             }
             let ctx = Context::default();
             let mut state = UiState::new(&ctx);
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.))),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw, |ui| {
+            let mut frame = |input: Vec<Event>| {
                 let mut emitted = Vec::new();
-                central(
-                    ui,
-                    &t::LIGHT,
-                    &wb,
-                    &mut state,
-                    &mut emitted,
-                    width > 800.,
-                    width < 500.,
-                );
-            });
-            out.textures_delta.clear();
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.))),
+                    events: input,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    central(
+                        ui,
+                        &t::LIGHT,
+                        &wb,
+                        &mut state,
+                        &mut emitted,
+                        width > 800.,
+                        width < 500.,
+                    );
+                });
+                out.textures_delta.clear();
+                (out, emitted)
+            };
+            let (base, idle) = frame(vec![]);
+            assert!(idle.is_empty());
             for label in [
                 "橙天赪",
                 "当前使用",
@@ -1374,7 +1399,7 @@ mod tests {
                 "终端配置",
                 "暂无记录",
             ] {
-                let pos = out
+                let pos = base
                     .shapes
                     .iter()
                     .find_map(|s| position(&s.shape, label))
@@ -1384,6 +1409,25 @@ mod tests {
                     "{label} 越界：{pos:?}（宽 {width}）"
                 );
             }
+            // 桌面账号表头提供一键领取；点击只发出事件，不在帧内执行 I/O。
+            let pos = base
+                .shapes
+                .iter()
+                .find_map(|s| position(&s.shape, "一键领取"))
+                .unwrap_or_else(|| panic!("missing 一键领取 at {width}"));
+            assert!(pos.x >= 0. && pos.x < width && pos.y >= 0. && pos.y < 620.);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            let (_, evt) = frame(vec![button(false)]);
+            assert!(
+                matches!(evt.as_slice(), [UiEvent::ClaimAll(p)] if *p == id),
+                "点击一键领取未发出 ClaimAll 事件"
+            );
         }
     }
 }

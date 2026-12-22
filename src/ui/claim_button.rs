@@ -73,6 +73,8 @@ pub(super) fn show(
     resp.on_hover_text(if enabled {
         if id.kind == crate::core::model::PlatformKind::ZCode {
             "逐一检查当前区服账号，只领取确认可领的活动套餐，不切换登录。"
+        } else if id.kind == crate::core::model::PlatformKind::MiniMax {
+            "逐一核实本区服桌面账号，只领取确认可领的积分，不切换登录；客户端运行中且需刷新令牌时会跳过。"
         } else {
             "逐一核实本区服账号，只领取确认可领的积分，不切换登录。"
         }
