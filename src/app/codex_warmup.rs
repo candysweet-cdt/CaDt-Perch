@@ -53,6 +53,28 @@ fn warmup_account_selected(selected: Option<&[String]>, account_id: &str) -> boo
     selected.is_none_or(|ids| ids.iter().any(|id| id == account_id))
 }
 
+/// 选出一个到期的预热账号：跳过需重新登录与已冻结的账号，冻结不影响排期顺序之外的其他账号。
+fn due_warmup_account(
+    state: &crate::app::types::PlatformState,
+    selected: Option<&[String]>,
+    needs_login: &std::collections::BTreeSet<String>,
+    is_frozen: impl Fn(&str) -> bool,
+    next: &std::collections::BTreeMap<String, Instant>,
+    now: Instant,
+) -> Option<String> {
+    state
+        .accounts
+        .iter()
+        .find(|account| {
+            account.id.starts_with("cxa-")
+                && warmup_account_selected(selected, &account.id)
+                && !needs_login.contains(&account.id)
+                && !is_frozen(&account.id)
+                && next.get(&account.id).is_none_or(|at| now >= *at)
+        })
+        .map(|account| account.id.clone())
+}
+
 /// 5 小时窗口仍在使用中（已锚定重置时刻、剩余 < 100%，或由最近一次成功预热开启）且尚未重置时，
 /// 返回距重置还要等多久。空闲窗口（每次查询都变成「此刻 + 5 小时」的 100% 读数）与已到重置时间
 /// 的旧读数不算，避免把排期错误地提前。
@@ -191,6 +213,7 @@ impl App {
         let (start, end) = self.settings.warmup_window();
         let schedule = self.settings.codex_auto_warmup_schedule;
         let selected = self.settings.codex_auto_warmup_accounts.as_deref();
+        let frozen = |id: &str| self.workbench.is_frozen(CODEX, id);
         let state = self.workbench.state(CODEX);
         let accounts_loading = state.is_some_and(|state| state.accounts_loading);
         let accounts_error = state.is_some_and(|state| state.accounts_error.is_some());
@@ -212,6 +235,11 @@ impl App {
             .copied()
             .filter(|id| warmup_account_selected(selected, id))
             .collect();
+        let frozen_selected = selected_accounts.iter().filter(|id| frozen(id)).count();
+        let selected_accounts: Vec<&str> = selected_accounts
+            .into_iter()
+            .filter(|id| !frozen(id))
+            .collect();
         let selected_total = selected_accounts.len();
         let participants: Vec<&str> = selected_accounts
             .iter()
@@ -220,9 +248,18 @@ impl App {
             .collect();
         let needs_login_selected = selected_total - participants.len();
         let account_scope_text = match selected {
+            None if frozen_selected > 0 => {
+                format!("全部桌面账号（已跳过冻结 {frozen_selected} 个）")
+            }
             None => "全部桌面账号".to_owned(),
             Some(_) if accounts_loading || accounts_total == 0 => "指定账号".to_owned(),
+            Some(_) if selected_total == 0 && frozen_selected > 0 => {
+                format!("指定账号（已跳过冻结 {frozen_selected} 个）")
+            }
             Some(_) if selected_total == 0 => "未选择账号".to_owned(),
+            Some(_) if frozen_selected > 0 => {
+                format!("指定 {selected_total} 个账号（已跳过冻结 {frozen_selected} 个）")
+            }
             Some(_) => format!("指定 {selected_total} 个账号"),
         };
         let outside_window = (enabled && schedule)
@@ -249,6 +286,16 @@ impl App {
             Some(("不在限定时段，暂停预热".to_owned(), false))
         } else if enabled && accounts_error {
             Some(("Codex 账号列表读取失败，正在自动重试".to_owned(), true))
+        } else if enabled
+            && !accounts_loading
+            && accounts_total > 0
+            && frozen_selected > 0
+            && selected_total == 0
+        {
+            Some((
+                format!("{frozen_selected} 个账号已冻结，已跳过自动预热"),
+                true,
+            ))
         } else if enabled && !accounts_loading && accounts_total > 0 && selected_total == 0 {
             Some(("未选择参与预热的账号".to_owned(), true))
         } else if enabled && needs_login_selected > 0 && participants.is_empty() {
@@ -274,6 +321,13 @@ impl App {
             && needs_login_selected > 0
         {
             "选中账号均需重新登录".to_owned()
+        } else if enabled
+            && !inflight
+            && !accounts_loading
+            && frozen_selected > 0
+            && participants.is_empty()
+        {
+            "选中账号均已冻结".to_owned()
         } else {
             next_run_summary(
                 enabled,
@@ -405,6 +459,7 @@ impl App {
                 account.id.starts_with("cxa-")
                     && warmup_account_selected(selected, &account.id)
                     && !self.codex_auto_warmup_needs_login.contains(&account.id)
+                    && !self.workbench.is_frozen(CODEX, &account.id)
                     && self.codex_auto_warmup_next.contains_key(&account.id)
             })
             .filter_map(|account| {
@@ -420,20 +475,14 @@ impl App {
                 *at = earlier_wake(now, remaining, *at);
             }
         }
-        let Some(account_id) = state
-            .accounts
-            .iter()
-            .find(|account| {
-                account.id.starts_with("cxa-")
-                    && warmup_account_selected(selected, &account.id)
-                    && !self.codex_auto_warmup_needs_login.contains(&account.id)
-                    && self
-                        .codex_auto_warmup_next
-                        .get(&account.id)
-                        .is_none_or(|at| now >= *at)
-            })
-            .map(|account| account.id.clone())
-        else {
+        let Some(account_id) = due_warmup_account(
+            state,
+            selected,
+            &self.codex_auto_warmup_needs_login,
+            |id| self.workbench.is_frozen(CODEX, id),
+            &self.codex_auto_warmup_next,
+            now,
+        ) else {
             return;
         };
         let Some(slot) = self.platforms.get(&CODEX).cloned() else {
@@ -479,6 +528,10 @@ impl App {
         let Some(account_id) = self.codex_auto_warmup_refresh_pending.clone() else {
             return;
         };
+        if self.workbench.is_frozen(CODEX, &account_id) {
+            self.codex_auto_warmup_refresh_pending = None;
+            return;
+        }
         let exists = self.workbench.state(CODEX).is_some_and(|state| {
             state
                 .accounts
@@ -851,5 +904,39 @@ mod tests {
         let day = Duration::from_secs(86_400);
         assert_eq!(failure_delay(day, 1), day);
         assert_eq!(failure_delay(day, 4), day);
+    }
+
+    #[test]
+    fn due_warmup_account_skips_frozen_and_needs_login_accounts() {
+        use crate::core::model::{Account, AccountSource};
+        let account = |id: &str| Account {
+            id: id.into(),
+            label: id.into(),
+            detail: String::new(),
+            current: false,
+            last_started_at: None,
+            source: AccountSource::Desktop,
+            auth_platform: None,
+        };
+        let state = crate::app::types::PlatformState {
+            accounts: vec![account("cxa-a"), account("cxa-b")],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let next = std::collections::BTreeMap::new();
+        let needs_login = std::collections::BTreeSet::new();
+        assert_eq!(
+            due_warmup_account(&state, None, &needs_login, |id| id == "cxa-a", &next, now),
+            Some("cxa-b".into()),
+            "冻结账号不参与自动预热"
+        );
+        assert_eq!(
+            due_warmup_account(&state, None, &needs_login, |_| true, &next, now),
+            None
+        );
+        assert_eq!(
+            due_warmup_account(&state, None, &needs_login, |_| false, &next, now),
+            Some("cxa-a".into())
+        );
     }
 }

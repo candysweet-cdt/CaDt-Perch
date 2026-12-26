@@ -3,18 +3,53 @@
 //! 阻塞调用，只可在后台线程使用。
 
 use super::wide_str;
-use std::{mem::size_of, ptr, time::Duration};
-use windows_sys::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+use crate::core::settings::ProxyRoute;
+use std::{cell::Cell, mem::size_of, ptr, time::Duration};
+use windows_sys::Win32::{
+    Foundation::GlobalFree,
+    Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+        WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_PROXY,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_PROXY_INFO,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpGetIEProxyConfigForCurrentUser,
+        WinHttpGetProxyForUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts,
+    },
 };
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_HEADERS_BYTES: usize = 16 * 1024;
+
+thread_local! {
+    /// 当前后台线程执行的账号网络出口；未设置时默认直连。
+    static PROXY_ROUTE: Cell<ProxyRoute> = const { Cell::new(ProxyRoute::Direct) };
+}
+
+struct RouteGuard(ProxyRoute);
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        let previous = self.0;
+        PROXY_ROUTE.with(|route| route.set(previous));
+    }
+}
+
+/// 在指定网络出口下执行一段账号操作（含该操作内的所有 HTTP 请求）；
+/// 嵌套调用会正确恢复外层设置，线程结束或 panic 时自动回到默认直连。
+pub fn with_proxy_route<T>(route: ProxyRoute, run: impl FnOnce() -> T) -> T {
+    let previous = PROXY_ROUTE.with(|current| current.replace(route));
+    let _guard = RouteGuard(previous);
+    run()
+}
+
+/// 当前线程（账号操作）的网络出口；未设置时默认直连。
+pub fn current_proxy_route() -> ProxyRoute {
+    PROXY_ROUTE.with(Cell::get)
+}
 
 /// 只保留 RFC 3986 未保留字符，其余按 UTF-8 百分号编码。
 pub fn percent_encode(value: &str) -> String {
@@ -194,6 +229,196 @@ pub fn request_without_redirect(
     send(method, url, headers, body, timeout, true)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedProxy {
+    proxy: String,
+    bypass: String,
+}
+
+/// 读取 WinHTTP 分配的宽字符串并释放原缓冲区。
+unsafe fn take_wide(ptr: *mut u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: WinHTTP 返回的字符串以 NUL 结尾，指针由 GlobalFree 释放一次。
+    let text = unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16(std::slice::from_raw_parts(ptr, len))
+    }
+    .ok()
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+    // SAFETY: 指针来自 WinHTTP 分配，仅释放一次。
+    unsafe {
+        GlobalFree(ptr.cast());
+    }
+    text
+}
+
+/// 解析当前用户的 Windows 系统代理（静态代理、PAC 脚本或自动探测）；未配置时返回 None。
+fn resolve_system_proxy(session: *mut core::ffi::c_void, url: &str) -> Option<ResolvedProxy> {
+    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    // SAFETY: config 是调用期间存活的输出结构。
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
+        return None;
+    }
+    // SAFETY: 返回的字符串由 WinHTTP 分配，最终统一释放。
+    unsafe {
+        let auto_config = config.lpszAutoConfigUrl;
+        let static_proxy = config.lpszProxy;
+        let bypass = config.lpszProxyBypass;
+        let mut resolved: Option<ResolvedProxy> = None;
+        let wants_script = !auto_config.is_null() && *auto_config != 0;
+        let wants_auto = config.fAutoDetect != 0;
+        if (wants_script || wants_auto)
+            && let Some(url_w) = wide_str(url)
+        {
+            let mut options = WINHTTP_AUTOPROXY_OPTIONS {
+                dwFlags: if wants_script {
+                    WINHTTP_AUTOPROXY_CONFIG_URL
+                } else {
+                    WINHTTP_AUTOPROXY_AUTO_DETECT
+                },
+                dwAutoDetectFlags: if wants_auto {
+                    WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A
+                } else {
+                    0
+                },
+                lpszAutoConfigUrl: if wants_script {
+                    auto_config
+                } else {
+                    ptr::null()
+                },
+                ..Default::default()
+            };
+            let mut info = WINHTTP_PROXY_INFO::default();
+            if WinHttpGetProxyForUrl(session, url_w.as_ptr(), &mut options, &mut info) != 0
+                && info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY
+            {
+                let proxy = take_wide(info.lpszProxy);
+                let bypass = take_wide(info.lpszProxyBypass);
+                if let Some(proxy) = proxy {
+                    resolved = Some(ResolvedProxy {
+                        proxy,
+                        bypass: bypass.unwrap_or_default(),
+                    });
+                }
+            } else {
+                // SAFETY: GetProxyForUrl 失败时两个指针可能仍为空。
+                if !info.lpszProxy.is_null() {
+                    GlobalFree(info.lpszProxy.cast());
+                }
+                if !info.lpszProxyBypass.is_null() {
+                    GlobalFree(info.lpszProxyBypass.cast());
+                }
+            }
+        }
+        // 静态代理串无论是否采用都要释放；未启用脚本/自动探测或脚本解析失败时作为回退。
+        let static_proxy_value = take_wide(static_proxy);
+        let bypass_value = take_wide(bypass);
+        if resolved.is_none()
+            && let Some(proxy) = static_proxy_value
+        {
+            resolved = Some(ResolvedProxy {
+                proxy,
+                bypass: bypass_value.unwrap_or_default(),
+            });
+        }
+        // take_wide 已释放 static/bypass；auto_config 未处理时在此释放。
+        if !auto_config.is_null() {
+            GlobalFree(auto_config.cast());
+        }
+        resolved
+    }
+}
+
+/// 把 WinHTTP 代理串规整成单个 `host:port`，优先取 `https=` 项。
+fn pick_proxy_address(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return Some(trimmed.to_string());
+    }
+    let mut http = None;
+    let mut first = None;
+    for part in trimmed.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((scheme, address)) = part.split_once('=') {
+            let address = address.trim();
+            if address.is_empty() {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(address.to_string());
+            }
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "https" => return Some(address.to_string()),
+                "http" => http = Some(address.to_string()),
+                _ => {}
+            }
+        }
+    }
+    http.or(first)
+}
+
+/// 解析指定 URL 应使用的 Windows 系统代理（`host:port`），供不走 WinHTTP 的子进程助手使用。
+pub fn system_proxy_url(url: &str) -> Option<String> {
+    let agent = wide_str("CaDt-Perch")?;
+    // SAFETY: agent 以 NUL 结尾且存活。
+    let session = unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return None;
+    }
+    let resolved = resolve_system_proxy(session, url);
+    // SAFETY: session 来自 WinHttpOpen，只关闭一次。
+    unsafe {
+        WinHttpCloseHandle(session);
+    }
+    resolved.and_then(|proxy| pick_proxy_address(&proxy.proxy))
+}
+
+/// 读取当前用户的 Windows 系统代理（静态代理、PAC 脚本或自动探测），并应用到本次会话。
+/// 所有请求统一走系统代理，不按平台或账号区分；未配置代理时保持 WinHTTP 默认的自动探测。
+fn apply_system_proxy(session: *mut core::ffi::c_void, url: &str) {
+    let Some(proxy) = resolve_system_proxy(session, url) else {
+        return;
+    };
+    let (Some(wide_proxy), Some(wide_bypass)) = (wide_str(&proxy.proxy), wide_str(&proxy.bypass))
+    else {
+        return;
+    };
+    let info = WINHTTP_PROXY_INFO {
+        dwAccessType: WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+        lpszProxy: wide_proxy.as_ptr().cast_mut(),
+        lpszProxyBypass: wide_bypass.as_ptr().cast_mut(),
+    };
+    // SAFETY: 结构体与字符串在调用期间存活；WinHttpSetOption 会复制内容。
+    unsafe {
+        WinHttpSetOption(
+            session,
+            WINHTTP_OPTION_PROXY,
+            (&info as *const WINHTTP_PROXY_INFO).cast(),
+            size_of::<WINHTTP_PROXY_INFO>() as u32,
+        );
+    }
+}
+
 fn send(
     method: &str,
     url: &str,
@@ -214,16 +439,16 @@ fn send(
         wide_str(concat!("CaDt-Perch/", env!("CARGO_PKG_VERSION"))).ok_or(HttpError::BadRequest)?;
     let millis = i32::try_from(timeout.as_millis()).unwrap_or(30_000);
 
+    let route = current_proxy_route();
     // SAFETY: 所有字符串都以 NUL 结尾并在调用期间存活；句柄由 Handle 关闭。
     let session = unsafe {
-        let session = WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        );
-        if session.is_null() {
+        let access = if route == ProxyRoute::Direct {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
+        let session = WinHttpOpen(agent.as_ptr(), access, ptr::null(), ptr::null(), 0);
+        if session.is_null() && route != ProxyRoute::Direct {
             WinHttpOpen(
                 agent.as_ptr(),
                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -242,6 +467,9 @@ fn send(
     // SAFETY: session 有效。
     if unsafe { WinHttpSetTimeouts(session.0, millis, millis, millis, millis) } == 0 {
         return Err(HttpError::Transport);
+    }
+    if route != ProxyRoute::Direct {
+        apply_system_proxy(session.0, url);
     }
     // SAFETY: host 以 NUL 结尾且存活；443/port 为合法端口。
     let connect = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), target.port, 0) });
@@ -434,6 +662,29 @@ mod tests {
         assert_eq!(query_param(url, "missing"), None);
         assert_eq!(query_param("not a url", "code"), None);
         assert_eq!(percent_decode("a%2Fb+c%2"), "a/b+c%2");
+    }
+
+    #[test]
+    fn proxy_route_is_thread_scoped_and_restores_after_nesting() {
+        assert_eq!(current_proxy_route(), ProxyRoute::Direct);
+        let inner = with_proxy_route(ProxyRoute::System, || {
+            assert_eq!(current_proxy_route(), ProxyRoute::System);
+            with_proxy_route(ProxyRoute::Direct, || {
+                assert_eq!(current_proxy_route(), ProxyRoute::Direct);
+                ProxyRoute::Direct
+            })
+        });
+        assert_eq!(inner, ProxyRoute::Direct);
+        assert_eq!(current_proxy_route(), ProxyRoute::Direct);
+        // 即使闭包 panic，出口设置也会恢复，避免污染同线程后续任务。
+        let panicked = std::panic::catch_unwind(|| {
+            with_proxy_route(ProxyRoute::System, || {
+                assert_eq!(current_proxy_route(), ProxyRoute::System);
+                panic!("fixture");
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(current_proxy_route(), ProxyRoute::Direct);
     }
 
     #[test]

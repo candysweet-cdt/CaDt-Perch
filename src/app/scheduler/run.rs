@@ -39,6 +39,8 @@ pub(super) struct ActiveRun {
     pub(super) gap_until: Option<Instant>,
     pub(super) slot: PlatformSlot,
     pub(super) pending: VecDeque<String>,
+    /// 本轮正在处理的账号 ID（非 ZCode 平台没有会话对象可查，重试与回刷都依赖它）。
+    pub(super) current_account: String,
     pub(super) total_in_round: usize,
     pub(super) done_in_round: usize,
     pub(super) claimed: usize,
@@ -76,19 +78,24 @@ impl Scheduler {
         };
         let step_request = self.alloc_request();
         let retry_cfg = task.retry.normalized();
-        let (claimed, already, skipped) = prior_counts;
+        let (claimed, already, mut skipped) = prior_counts;
 
-        let (pending, needs_load) = if let Some(forced) = forced_accounts {
-            (VecDeque::from(forced), false)
+        let (pending_ids, frozen_skipped, needs_load) = if let Some(forced) = forced_accounts {
+            let (ids, frozen) = split_unfrozen(workbench, platform, forced);
+            (ids, frozen, false)
         } else {
             let cached = resolve_target_accounts(workbench, task);
             if cached.is_empty() {
-                (VecDeque::new(), true)
+                (Vec::new(), 0, true)
             } else {
-                (VecDeque::from(cached), false)
+                let (ids, frozen) = split_unfrozen(workbench, platform, cached);
+                (ids, frozen, false)
             }
         };
+        skipped += frozen_skipped;
+        let pending = VecDeque::from(pending_ids);
         let total_in_round = pending.len();
+        let pending_empty = pending.is_empty();
         let is_zcode = runner::platform_is_zcode(platform);
         self.active = Some(ActiveRun {
             task_id: task.id.clone(),
@@ -108,6 +115,7 @@ impl Scheduler {
             gap_until: None,
             slot,
             pending: pending.clone(),
+            current_account: String::new(),
             total_in_round,
             done_in_round: 0,
             claimed,
@@ -119,7 +127,11 @@ impl Scheduler {
             refreshed_accounts: Vec::new(),
             needs_attention: false,
             rate_limited_stop: false,
-            notes: Vec::new(),
+            notes: if frozen_skipped > 0 {
+                vec![frozen_skip_note(frozen_skipped)]
+            } else {
+                Vec::new()
+            },
             zcode: None,
         });
 
@@ -134,6 +146,11 @@ impl Scheduler {
             if spawned.is_err() {
                 self.active = None;
             }
+            return;
+        }
+
+        if pending_empty {
+            self.finish_run(workbench);
             return;
         }
 
@@ -176,8 +193,13 @@ impl Scheduler {
         match result {
             Ok(ids) => {
                 let filtered = filter_account_ids(&run.task_id, ids, &self.data.tasks);
-                run.total_in_round = filtered.len();
-                run.pending = VecDeque::from(filtered);
+                let (ids, frozen) = split_unfrozen(workbench, run.platform, filtered);
+                if frozen > 0 {
+                    run.skipped += frozen;
+                    push_note(&mut run.notes, &frozen_skip_note(frozen), true);
+                }
+                run.total_in_round = ids.len();
+                run.pending = VecDeque::from(ids);
                 if run.pending.is_empty() {
                     self.finish_run(workbench);
                 } else {
@@ -211,6 +233,7 @@ impl Scheduler {
             run.gap_until = None;
             return;
         };
+        run.current_account = account_id.clone();
         self.next_request = self.next_request.wrapping_add(1).max(1);
         let step_request = self.next_request;
         run.step_request = step_request;
@@ -342,11 +365,7 @@ impl Scheduler {
         let Some(run) = self.active.as_mut() else {
             return;
         };
-        let current_id = run
-            .zcode
-            .as_ref()
-            .map(|s| s.account_id().to_owned())
-            .unwrap_or_default();
+        let current_id = std::mem::take(&mut run.current_account);
         run.in_flight = false;
         run.done_in_round += 1;
         run.gap_until = Some(Instant::now() + ACCOUNT_GAP);
@@ -410,6 +429,9 @@ impl Scheduler {
             self.pending_refreshes
                 .push((run.platform, std::mem::take(&mut run.refreshed_accounts)));
         }
+
+        // 空账号 ID 不是可重试目标，避免把空串写进重试队列（会被当作无效账号反复失败）。
+        run.retry_accounts.retain(|id| !id.trim().is_empty());
 
         // 若存在可重试失败的账号且尚未达到重试上限，安排账号级退避重试。
         if !run.retry_accounts.is_empty()
@@ -546,15 +568,34 @@ fn resolve_target_accounts(workbench: &Workbench, task: &ScheduleTask) -> Vec<St
     filter_account_ids(&task.id, cached, std::slice::from_ref(task))
 }
 
-fn filter_account_ids(_task_id: &str, ids: Vec<String>, tasks: &[ScheduleTask]) -> Vec<String> {
+fn filter_account_ids(task_id: &str, ids: Vec<String>, tasks: &[ScheduleTask]) -> Vec<String> {
     let selected = tasks
-        .first()
+        .iter()
+        .find(|t| t.id == task_id)
         .and_then(|t| t.account_ids.as_ref())
         .filter(|list| !list.is_empty());
     match selected {
         Some(allowed) => ids.into_iter().filter(|id| allowed.contains(id)).collect(),
         None => ids,
     }
+}
+
+fn split_unfrozen(
+    workbench: &Workbench,
+    platform: PlatformId,
+    ids: Vec<String>,
+) -> (Vec<String>, usize) {
+    let before = ids.len();
+    let kept: Vec<String> = ids
+        .into_iter()
+        .filter(|id| !workbench.is_frozen(platform, id))
+        .collect();
+    let skipped = before - kept.len();
+    (kept, skipped)
+}
+
+fn frozen_skip_note(count: usize) -> String {
+    format!("已跳过冻结账号 {count} 个")
 }
 
 fn push_note(notes: &mut Vec<String>, text: &str, condition: bool) {
@@ -567,3 +608,6 @@ fn push_note(notes: &mut Vec<String>, text: &str, condition: bool) {
 fn _keep_deferred(d: &DeferredStart) -> &str {
     &d.task_id
 }
+
+#[cfg(test)]
+mod tests;

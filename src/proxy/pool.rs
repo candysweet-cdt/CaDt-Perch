@@ -168,6 +168,24 @@ pub(crate) fn ordered(
     order
 }
 
+/// 按用户在主界面保存的账号顺序排列候选，让「优先级」与账号列表从上到下的顺序一致；
+/// 不在顺序里的账号保持原有相对顺序排在最后。
+pub(crate) fn apply_order(candidates: &mut [ProxyAccount], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    let rank: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    candidates.sort_by_key(|candidate| {
+        rank.get(candidate.id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+}
+
 pub(crate) fn bind(strategy: &str, session: Option<&str>, account_id: &str, state: &mut PoolState) {
     if strategy != "sequential" {
         return;
@@ -226,8 +244,10 @@ pub(crate) struct Row {
     pub id: String,
     pub label: String,
     pub plan_type: String,
-    /// 是否参与反代（没有被用户停用）。
+    /// 是否参与反代（未被用户停用且未冻结）。
     pub included: bool,
+    /// 账号在主界面已冻结，暂不参与反代。
+    pub frozen: bool,
     /// 最长窗口（通常是一周）的剩余百分比。
     pub long: Option<f64>,
     /// 次长窗口（通常是 5 小时）的剩余百分比。
@@ -241,16 +261,19 @@ pub(crate) fn rows(
     state: &PoolState,
     now: Instant,
     excluded: &[String],
+    frozen: &std::collections::BTreeSet<String>,
 ) -> Vec<Row> {
     candidates
         .iter()
         .map(|candidate| {
             let key = rank(&candidate.id, state);
+            let is_frozen = frozen.contains(&candidate.id);
             Row {
                 id: candidate.id.clone(),
                 label: candidate.label.clone(),
                 plan_type: candidate.plan_type.clone(),
-                included: !excluded.contains(&candidate.id),
+                included: !excluded.contains(&candidate.id) && !is_frozen,
+                frozen: is_frozen,
                 long: key.map(|(long, _)| long),
                 short: key.map(|(_, short)| short),
                 cooldown_left: state
@@ -343,7 +366,7 @@ mod tests {
             vec![0, 2]
         );
         assert_eq!(
-            rows(&candidates, &state, now, &[])[1].cooldown_left,
+            rows(&candidates, &state, now, &[], &Default::default())[1].cooldown_left,
             Some(Duration::from_secs(600))
         );
         // 冷却结束后自动回到池中。
@@ -376,12 +399,12 @@ mod tests {
         // 传输错误只短暂避让。
         let fresh = PoolState::default();
         sidestep(&mut state, "c");
-        let left = rows(&candidates, &state, now, &[])[2]
+        let left = rows(&candidates, &state, now, &[], &Default::default())[2]
             .cooldown_left
             .unwrap_or_default();
         assert!(left > Duration::from_secs(30) && left <= SIDESTEP + Duration::from_secs(1));
         assert!(
-            rows(&candidates, &fresh, now, &[])[0]
+            rows(&candidates, &fresh, now, &[], &Default::default())[0]
                 .cooldown_left
                 .is_none()
         );
@@ -410,10 +433,47 @@ mod tests {
             ordered(&candidates, "priority", None, &mut state, now),
             vec![0, 1, 2]
         );
-        let view = rows(&candidates, &state, now, &[]);
+        let view = rows(&candidates, &state, now, &[], &Default::default());
         assert_eq!(view[0].short, Some(95.0));
         assert_eq!(view[0].long, Some(90.0));
         assert_eq!(view[2].short, None);
+    }
+
+    #[test]
+    fn frozen_candidates_are_marked_and_not_included() {
+        let candidates = vec![candidate("a"), candidate("b")];
+        let now = Instant::now();
+        let state = PoolState::default();
+        let frozen = std::collections::BTreeSet::from(["b".to_string()]);
+        let view = rows(&candidates, &state, now, &[], &frozen);
+        assert!(view[0].included && !view[0].frozen);
+        assert!(!view[1].included && view[1].frozen);
+        // 用户停用与冻结互相独立：冻结解除后仍保留停用状态。
+        let excluded = vec!["b".to_string()];
+        let view = rows(&candidates, &state, now, &excluded, &Default::default());
+        assert!(!view[1].included && !view[1].frozen);
+    }
+
+    /// 自定义顺序覆盖账号库顺序，未列出的账号保持原顺序排在最后。
+    #[test]
+    fn custom_order_drives_priority_selection() {
+        let mut candidates = vec![candidate("second"), candidate("third"), candidate("first")];
+        apply_order(
+            &mut candidates,
+            &["first".to_string(), "second".to_string()],
+        );
+        let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["first", "second", "third"]);
+        let now = Instant::now();
+        let mut state = PoolState::default();
+        assert_eq!(
+            ordered(&candidates, "priority", None, &mut state, now),
+            vec![0, 1, 2]
+        );
+        // 空顺序（没有拖拽记录）不改变账号库原顺序。
+        let mut untouched = vec![candidate("a"), candidate("b")];
+        apply_order(&mut untouched, &[]);
+        assert_eq!(untouched[0].id, "a");
     }
 
     #[test]

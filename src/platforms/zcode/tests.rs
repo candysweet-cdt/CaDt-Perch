@@ -570,6 +570,30 @@ fn accounts_without_readable_identity_fall_back_to_content_key() {
 }
 
 #[test]
+fn checkin_reports_claimed_when_server_balance_has_active_offer_plan() {
+    let (mut client, _temp, _launches) = fixture("server-claimed", true);
+    write_creds(
+        &client,
+        &credentials("uid-a", "token-a", "合成甲", "a@example.com"),
+    );
+    write_telemetry(&client, "mid-a");
+    let account = client.import_current().expect("import");
+    // 模拟刚查完余额：服务端已有一笔生效中的一次性活动礼包，且活动投递已为空。
+    client.balance_claimed = Some((account.id.clone(), true));
+    client.offer_cache = Some((account.id.clone(), Instant::now(), Ok(Vec::new())));
+    assert_eq!(
+        client.refresh_checkin(&account.id),
+        Ok(CheckinState::Claimed)
+    );
+
+    client.balance_claimed = Some((account.id.clone(), false));
+    assert_eq!(
+        client.refresh_checkin(&account.id),
+        Ok(CheckinState::Unavailable)
+    );
+}
+
+#[test]
 fn guides_stay_fixed_official_pages() {
     let pages = [INSTALL_URL, LOGIN_URL, USAGE_URL, HELP_URL];
     for (page, slug) in pages

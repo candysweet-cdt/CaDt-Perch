@@ -86,6 +86,8 @@ pub(crate) struct ZCode {
     locations: Locations,
     store: AccountStore,
     offer_cache: Option<(String, Instant, Result<Vec<ClaimOffer>, PlatformError>)>,
+    /// 最近一次余额查询里该账号是否已有生效中的活动礼包（服务端口径，含别处领取）。
+    balance_claimed: Option<(String, bool)>,
     #[cfg(test)]
     fixture: Option<Fixture>,
 }
@@ -111,6 +113,7 @@ impl ZCode {
             locations,
             store,
             offer_cache: None,
+            balance_claimed: None,
             #[cfg(test)]
             fixture: None,
         }
@@ -420,8 +423,11 @@ impl Platform for ZCode {
         let Ok((token, mid, _, version)) = self.account_request_context(account_id) else {
             return Ok(CreditsState::NeedsLogin);
         };
-        match api::fetch_credits(&version, &token, Some(&mid)) {
-            Ok(state) => Ok(state),
+        match api::fetch_balance(&version, &token, Some(&mid)) {
+            Ok(outcome) => {
+                self.balance_claimed = Some((account_id.to_string(), outcome.claimed_offer));
+                Ok(outcome.state)
+            }
             Err(api::FetchError::NeedsLogin) => Ok(CreditsState::NeedsLogin),
             Err(api::FetchError::RateLimited) => {
                 Ok(CreditsState::Unavailable("请求受限，请稍后再试。".into()))
@@ -434,19 +440,30 @@ impl Platform for ZCode {
 
     fn refresh_checkin(&mut self, account_id: &str) -> Result<CheckinState, PlatformError> {
         let now = SystemTime::now();
+        let server_claimed = self
+            .balance_claimed
+            .as_ref()
+            .is_some_and(|(id, claimed)| id == account_id && *claimed);
+        let ledger_claimed = |this: &Self| this.ledger().claimed_today(account_id, now);
         match self.cached_offers(account_id, false) {
             Ok(offers) => {
                 if offers.iter().any(|offer| offer.claimable_at(now)) {
                     Ok(CheckinState::Available)
-                } else if self.ledger().claimed_today(account_id, now) {
+                } else if server_claimed || ledger_claimed(self) {
                     Ok(CheckinState::Claimed)
                 } else {
                     Ok(CheckinState::Unavailable)
                 }
             }
-            Err(PlatformError::NotLoggedIn) => Ok(CheckinState::Unavailable),
+            Err(PlatformError::NotLoggedIn) => {
+                if server_claimed {
+                    Ok(CheckinState::Claimed)
+                } else {
+                    Ok(CheckinState::Unavailable)
+                }
+            }
             Err(_) => {
-                if self.ledger().claimed_today(account_id, now) {
+                if server_claimed || ledger_claimed(self) {
                     Ok(CheckinState::Claimed)
                 } else {
                     Ok(CheckinState::Unavailable)
@@ -673,6 +690,7 @@ mod live_probe {
                         Ok(CreditsState::Unavailable(reason)) => {
                             println!("credits: unavailable ({reason})")
                         }
+                        Ok(CreditsState::Pending(_)) => println!("credits: pending"),
                         Ok(CreditsState::Usage(_)) | Ok(CreditsState::Unknown) => {
                             println!("credits: unknown")
                         }

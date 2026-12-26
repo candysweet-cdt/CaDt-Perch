@@ -79,7 +79,9 @@ fn note_running(running: bool) {
 }
 
 fn list(options: &Options) -> i32 {
-    let mask = settings::load().mask_contacts;
+    let settings = settings::load();
+    let mask = settings.mask_contacts;
+    let frozen = settings.frozen_accounts;
     let out = console::out();
     let mut any = false;
     for id in targets(options) {
@@ -88,6 +90,12 @@ fn list(options: &Options) -> i32 {
                 any = true;
                 for (index, account) in desktop(accounts).into_iter().enumerate() {
                     let current = if account.current { " [当前]" } else { "" };
+                    let frozen = if frozen.contains(&settings::frozen_account_key(id, &account.id))
+                    {
+                        " [已冻结]"
+                    } else {
+                        ""
+                    };
                     let detail = detail_text(&account.detail, mask);
                     let detail = if detail.is_empty() {
                         String::new()
@@ -95,7 +103,7 @@ fn list(options: &Options) -> i32 {
                         format!("  {detail}")
                     };
                     out.write(&format!(
-                        "{:<14} {:>2}. {}{current}{detail}\n",
+                        "{:<14} {:>2}. {}{current}{frozen}{detail}\n",
                         id.key(),
                         index + 1,
                         account.label
@@ -112,6 +120,7 @@ fn list(options: &Options) -> i32 {
 fn status(options: &Options, running: bool) -> i32 {
     let out = console::out();
     note_running(running);
+    let frozen = settings::load().frozen_accounts;
     let mut failed = false;
     for id in targets(options) {
         let mut platform = match new_platform(id) {
@@ -136,6 +145,7 @@ fn status(options: &Options, running: bool) -> i32 {
                 Ok(CreditsState::Ready(credits)) if credits.unlimited => "积分不限量".to_owned(),
                 Ok(CreditsState::Ready(credits)) => format!("积分 {:.2}", credits.total),
                 Ok(CreditsState::NeedsLogin) => "需重新登录".to_owned(),
+                Ok(CreditsState::Pending(_)) => "待生效".to_owned(),
                 Ok(_) => "暂不可用".to_owned(),
                 Err(error) => {
                     failed = true;
@@ -149,8 +159,13 @@ fn status(options: &Options, running: bool) -> i32 {
                 Ok(CheckinState::Unknown) => "未查询",
                 Err(_) => "查询失败",
             };
+            let frozen_mark = if frozen.contains(&settings::frozen_account_key(id, &account.id)) {
+                " [已冻结]"
+            } else {
+                ""
+            };
             out.write(&format!(
-                "{} · {}：{credits}；今日签到：{checkin}\n",
+                "{} · {}：{credits}；今日签到：{checkin}{frozen_mark}\n",
                 id.key(),
                 account.label
             ));

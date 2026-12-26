@@ -122,11 +122,11 @@ impl Order {
 }
 
 #[derive(Clone)]
-pub(super) struct Store {
+pub(crate) struct Store {
     root: Option<PathBuf>,
 }
 impl Store {
-    pub(super) fn new(path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(path: Option<PathBuf>) -> Self {
         Self {
             root: path.map(|p| p.join("account-order")),
         }
@@ -174,6 +174,10 @@ impl Store {
     pub(super) fn load(&self, id: PlatformId) -> Result<Order, OrderError> {
         let root = self.root(false)?;
         Self::read(&root.join(format!("{}.bin", id.key()))).map(|(doc, _)| doc)
+    }
+    /// 读取已保存的自定义顺序供反代等只读消费方使用；没有保存过或读不了都按空处理。
+    pub(crate) fn saved_order(&self, id: PlatformId) -> Vec<String> {
+        self.load(id).map(|order| order.0).unwrap_or_default()
     }
     pub(super) fn save(
         &self,

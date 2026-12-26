@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-mod account_order;
+pub(crate) mod account_order;
 mod autostart;
 mod background;
 pub(crate) mod backup;
@@ -59,6 +59,7 @@ pub type SharedPlatform = Arc<Mutex<Box<dyn Platform + Send>>>;
 /// 读写闸门让各账号的状态查询并行，同时与写操作互斥。
 #[derive(Clone)]
 struct PlatformSlot {
+    id: PlatformId,
     shared: SharedPlatform,
     gate: Arc<RwLock<()>>,
 }
@@ -234,6 +235,8 @@ impl App {
         let settings = settings::load();
         crate::core::model::set_masking(settings.mask_contacts);
         let mut workbench = Workbench::new(PLATFORMS);
+        workbench.sync_account_proxy(&settings.account_proxy);
+        workbench.sync_frozen_accounts(&settings.frozen_accounts);
         let mut platforms = BTreeMap::new();
         for id in PLATFORMS {
             let platform = new_platform(id)?;
@@ -243,12 +246,15 @@ impl App {
             platforms.insert(
                 id,
                 PlatformSlot {
+                    id,
                     shared: Arc::new(Mutex::new(platform)),
                     gate: Arc::new(RwLock::new(())),
                 },
             );
         }
         let home = Self::home_path().unwrap_or_default();
+        let proxy = crate::proxy::ProxyController::new(&home);
+        proxy.set_frozen(settings.frozen_accounts.clone());
         Ok(Self {
             workbench,
             platforms,
@@ -262,7 +268,7 @@ impl App {
             analysis: None,
             analysis_loading: false,
             analysis_error: None,
-            proxy: crate::proxy::ProxyController::new(&home),
+            proxy,
             claim_flow: claims::ClaimFlow::default(),
             auto_next_probe: BTreeMap::new(),
             auto_last_attempt: BTreeMap::new(),
@@ -295,6 +301,20 @@ impl App {
     /// 界面「账号联系方式脱敏」设置是否开启。
     pub(crate) fn mask_contacts(&self) -> bool {
         self.settings.mask_contacts
+    }
+
+    /// 界面外观主题（跟随系统 / 浅色 / 深色）。
+    pub(crate) fn theme_preference(&self) -> settings::ThemeChoice {
+        self.settings.theme
+    }
+
+    /// 切换外观主题：立即生效并写入设置文件；高对比度时仍以系统高对比配色为准。
+    pub(crate) fn set_theme(&mut self, theme: settings::ThemeChoice) {
+        if self.settings.theme == theme {
+            return;
+        }
+        self.settings.theme = theme;
+        self.save_settings();
     }
 
     /// 最近一次保存设置失败的原因；成功保存后清空。
@@ -901,6 +921,76 @@ impl App {
         self.dispatch(commands);
     }
 
+    /// 只刷新一个账号的额度和签到状态，不重读列表，也不影响其他账号。
+    pub(crate) fn refresh_account(&mut self, account_id: &str) {
+        let platform = self.workbench.active();
+        let commands = self.workbench.auto_refresh_status(platform, account_id);
+        self.dispatch(commands);
+    }
+
+    /// 设置单个账号的网络出口（默认直连 / 跟随系统代理），立即保存并按新出口刷新该账号。
+    pub(crate) fn set_account_proxy_route(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+        route: settings::ProxyRoute,
+    ) {
+        if platform != self.workbench.active() {
+            return;
+        }
+        let key = settings::account_proxy_key(platform, account_id);
+        if route == settings::ProxyRoute::Direct {
+            self.settings.account_proxy.remove(&key);
+        } else {
+            self.settings.account_proxy.insert(key, route);
+        }
+        self.save_settings();
+        self.workbench
+            .set_account_proxy_route(platform, account_id, route);
+        let commands = self.workbench.auto_refresh_status(platform, account_id);
+        self.dispatch(commands);
+    }
+
+    /// 冻结/解冻一个账号：立即保存设置并同步到工作台与反代；冻结时不发任何请求，
+    /// 解冻后补一次该账号的只读状态刷新。排序与自定义顺序保持不变。
+    pub(crate) fn set_account_frozen(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+        frozen: bool,
+    ) {
+        if platform != self.workbench.active() {
+            return;
+        }
+        let key = settings::frozen_account_key(platform, account_id);
+        let changed = if frozen {
+            self.settings.frozen_accounts.insert(key)
+        } else {
+            self.settings.frozen_accounts.remove(&key)
+        };
+        if !changed {
+            return;
+        }
+        self.save_settings();
+        self.workbench
+            .set_frozen_account(platform, account_id, frozen);
+        let keys = self.workbench.frozen_keys().clone();
+        self.proxy.set_frozen(keys);
+        self.request_proxy_pool();
+        if frozen {
+            self.workbench.set_notice(
+                platform,
+                types::NoticeKind::Info,
+                "已冻结：跳过自动刷新、自动领取与反代，仍可手动刷新或单次领取。",
+            );
+        } else {
+            self.workbench
+                .set_notice(platform, types::NoticeKind::Info, "已取消冻结。");
+            let commands = self.workbench.auto_refresh_status(platform, account_id);
+            self.dispatch(commands);
+        }
+    }
+
     pub fn select_account(&mut self, account_id: Option<&str>) -> bool {
         let platform = self.workbench.active();
         if browser::Site::active(platform).is_some() {
@@ -1421,6 +1511,18 @@ fn exclusive<T>(slot: &PlatformSlot, job: impl FnOnce(&mut dyn Platform) -> T) -
     job(&mut **guard)
 }
 
+/// 与 [`exclusive`] 相同，但按指定账号的网络出口设置（直连 / 系统代理）执行。
+fn exclusive_account<T>(
+    slot: &PlatformSlot,
+    account_id: &str,
+    job: impl FnOnce(&mut dyn Platform) -> T,
+) -> T {
+    let route = settings::account_proxy_route(slot.id, account_id);
+    exclusive(slot, |platform| {
+        crate::core::http::with_proxy_route(route, || job(platform))
+    })
+}
+
 /// 状态查询各自构造独立平台实例并行执行：只取读写闸门的读锁，与写操作互斥。
 /// 查询不共享 `&mut Platform`，因此同一平台的多个账号可以同时请求网络。
 fn run_status(
@@ -1448,9 +1550,17 @@ fn run_status(
     }
 }
 
-/// 在后台线程里执行一条命令；所有阻塞操作都在这里发生。
+/// 在后台线程里执行一条命令；按账号设置选择直连或系统代理，所有阻塞操作都在这里发生。
 /// 调用方负责取得平台访问权（见 `run_shared` 与 `run_status`）。
 fn run_command(platform: &mut dyn Platform, command: &Command) -> JobResult {
+    let route = command
+        .account_id()
+        .map(|account_id| settings::account_proxy_route(platform.id(), account_id))
+        .unwrap_or_default();
+    crate::core::http::with_proxy_route(route, || execute_command(platform, command))
+}
+
+fn execute_command(platform: &mut dyn Platform, command: &Command) -> JobResult {
     match command {
         Command::Refresh { request, .. } => {
             // 两个只读探测互不依赖：客户端缺失时 register 仍可返回已保存账号。

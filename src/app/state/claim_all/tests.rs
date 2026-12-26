@@ -153,6 +153,20 @@ fn one_click_checks_each_unique_id_and_never_claims_unverified_or_switches() {
 }
 
 #[test]
+fn frozen_accounts_are_skipped_in_batch_claim_but_counted() {
+    let mut wb = fixture(&["one", "two"]);
+    wb.set_frozen_account(CN, "one", true);
+    let fake = run(&mut wb);
+    assert_eq!(fake.reads, ["two"], "冻结账号不参与一键领取");
+    assert_eq!(fake.writes, ["two"]);
+    let s = wb.state(CN).unwrap();
+    assert!(s.notice.as_ref().unwrap().text.contains("跳过 1"));
+    // 单账号手动领取不受冻结限制。
+    let single = wb.claim_daily("one");
+    assert!(matches!(single.as_slice(), [Command::Claim { .. }]));
+}
+
+#[test]
 fn stale_receipts_busy_controls_and_edition_change_never_redirect_a_batch() {
     let mut wb = fixture(&["one", "two"]);
     let first = wb.begin_claim_all(CN).remove(0);

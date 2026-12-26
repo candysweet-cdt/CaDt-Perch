@@ -47,6 +47,8 @@ fn current_account_badge_shows_next_to_name_and_falls_back_when_narrow() {
                 false,
                 false,
                 true,
+                false,
+                false,
             );
         });
         out.textures_delta.clear();
@@ -157,6 +159,8 @@ fn usage_meter_row_shows_bars_plan_and_hides_duplicate_email() {
                 false,
                 false,
                 false,
+                false,
+                false,
             );
         });
         out.textures_delta.clear();
@@ -256,6 +260,8 @@ fn auth_platform_badge_shows_next_to_name_and_falls_back_when_narrow() {
                 false,
                 false,
                 true,
+                false,
+                false,
             );
         });
         out.textures_delta.clear();
@@ -297,6 +303,76 @@ fn auth_platform_badge_shows_next_to_name_and_falls_back_when_narrow() {
             Shape::Text(text) => {
                 text.galley.job.text.starts_with("当前使用 · Z.ai (CN)")
             }
+            _ => false,
+        }),
+        _ => false,
+    }));
+}
+
+#[test]
+fn frozen_badge_shows_next_to_name_and_falls_back_when_narrow() {
+    let state = PlatformState::default();
+    let account = Account {
+        id: "fixture-f".into(),
+        label: "橙天赪".into(),
+        detail: String::new(),
+        current: false,
+        last_started_at: None,
+        source: AccountSource::Desktop,
+        auth_platform: None,
+    };
+    let ctx = Context::default();
+    let ui_state = UiState::new(&ctx);
+    let fonts = ui_state.fonts;
+    let render = |width: f32| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 80.))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            paint_person_row(
+                ui,
+                &t::LIGHT,
+                fonts,
+                Rect::from_min_size(Pos2::ZERO, vec2(width, 56.0)),
+                &state,
+                Mode::Accounts,
+                &account,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+            );
+        });
+        out.textures_delta.clear();
+        out.shapes
+    };
+    let wide = render(640.);
+    let badge = wide
+        .iter()
+        .find_map(|s| text_shape(&s.shape, "已冻结"))
+        .expect("宽窗显示已冻结徽标");
+    assert!(badge.right() <= 640.);
+    assert!(
+        wide.iter()
+            .find_map(|s| text_shape(&s.shape, "已冻结，未自动刷新"))
+            .is_some(),
+        "未查过状态的冻结账号在说明行写明未自动刷新"
+    );
+    let narrow = render(200.);
+    assert!(
+        narrow
+            .iter()
+            .all(|s| text_shape(&s.shape, "已冻结").is_none()),
+        "窄窗不单独画已冻结徽标"
+    );
+    assert!(narrow.iter().any(|s| match &s.shape {
+        Shape::Text(text) => text.galley.job.text.starts_with("已冻结 · "),
+        Shape::Vec(parts) => parts.iter().any(|part| match part {
+            Shape::Text(text) => text.galley.job.text.starts_with("已冻结 · "),
             _ => false,
         }),
         _ => false,

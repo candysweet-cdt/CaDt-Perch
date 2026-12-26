@@ -17,6 +17,7 @@ pub mod model;
 pub mod platform;
 pub mod process;
 pub mod schedule;
+pub(crate) mod screen;
 pub mod secret;
 pub mod settings;
 pub(crate) mod shortcut;

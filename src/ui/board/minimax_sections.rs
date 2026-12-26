@@ -421,6 +421,8 @@ fn paint_row(
     grip: bool,
     focused: bool,
     separate: bool,
+    proxy_system: bool,
+    frozen: bool,
 ) {
     let col = columns(row.left(), row.width(), row_mode, true);
     let painter = ui.painter().clone();
@@ -578,6 +580,14 @@ fn paint_row(
     let marked = account.current && row_mode == Mode::Accounts;
     let desc = match busy {
         Some(op) => view::busy(op).to_string(),
+        None if frozen && status.is_none() => {
+            let detail = view::detail(account);
+            if detail.is_empty() {
+                "已冻结，未自动刷新".to_owned()
+            } else {
+                detail
+            }
+        }
         None => view::detail(account),
     };
     let name_cy = cy - 10.0;
@@ -587,15 +597,26 @@ fn paint_row(
     } else {
         fonts.regular(t::BODY.size)
     };
-    // 「当前使用」徽标紧贴名称右侧；空间不够时整块不画，由下方说明行退回“当前使用 · 详情”。
-    let badge_w = if marked {
-        widgets::badge_width(ui, p, fonts, "当前使用")
-    } else {
-        0.0
-    };
-    let badge_fits = marked && name_w >= badge_w + 8.0 + 28.0;
+    // 「当前使用」与「系统代理」徽标紧贴名称右侧；空间不够时整块不画，由下方说明行退回完整写法。
+    let mut badges: Vec<&str> = Vec::new();
+    if marked {
+        badges.push("当前使用");
+    }
+    if frozen {
+        badges.push("已冻结");
+    }
+    if proxy_system {
+        badges.push("系统代理");
+    }
+    let badge_widths: Vec<f32> = badges
+        .iter()
+        .map(|text| widgets::badge_width(ui, p, fonts, text))
+        .collect();
+    let badges_width: f32 =
+        badge_widths.iter().sum::<f32>() + 8.0 * badge_widths.len().saturating_sub(1) as f32;
+    let badge_fits = !badges.is_empty() && name_w >= badges_width + 8.0 + 28.0;
     let name_limit = if badge_fits {
-        (name_w - badge_w - 8.0).max(24.0)
+        (name_w - badges_width - 8.0).max(24.0)
     } else {
         name_w
     };
@@ -612,24 +633,22 @@ fn paint_row(
         name,
         p.text.color32(),
     );
-    let badge_shown =
-        badge_fits && col.name_left + name_width + 8.0 + badge_w <= col.name_left + name_w + 0.5;
+    let badge_shown = badge_fits
+        && col.name_left + name_width + 8.0 + badges_width <= col.name_left + name_w + 0.5;
     if badge_shown {
-        widgets::badge(
-            ui,
-            p,
-            fonts,
-            pos2(col.name_left + name_width + 8.0, name_cy - 10.0),
-            "当前使用",
-            selected,
-        );
+        let mut x = col.name_left + name_width + 8.0;
+        for (text, width) in badges.iter().zip(badge_widths.iter()) {
+            widgets::badge(ui, p, fonts, pos2(x, name_cy - 10.0), text, selected);
+            x += width + 8.0;
+        }
     }
-    // 有徽标时说明行只放详情/忙碌原因；徽标放不下时说明行回到主列表写法。
-    let desc = if marked && !badge_shown {
+    // 有徽标时说明行只放详情/忙碌原因；徽标放不下时说明行回到完整写法。
+    let desc = if !badges.is_empty() && !badge_shown {
+        let prefix = badges.join(" · ");
         if desc.is_empty() {
-            "当前使用".to_string()
+            prefix
         } else {
-            format!("当前使用 · {desc}")
+            format!("{prefix} · {desc}")
         }
     } else {
         desc
@@ -686,6 +705,7 @@ fn row_list(
             account,
             st.statuses.get(&account.id),
             st.busy.get(&account.id).copied(),
+            wb.is_frozen(id, &account.id),
         );
         resp.widget_info(|| WidgetInfo::selected(Role::ListItem, true, selected, &accessible));
         row_ids.push(row_id);
@@ -708,7 +728,38 @@ fn row_list(
             can_reorder,
             resp.has_focus(),
             !next_selected,
+            wb.account_proxy_route(id, &account.id) == crate::core::settings::ProxyRoute::System,
+            wb.is_frozen(id, &account.id),
         );
+        let col = columns(rect.left(), rect.width(), row_mode, true);
+        let menu_rect = row_menu_rect(&col, rect);
+        let menu_resp = row_menu_button(
+            ui,
+            p,
+            menu_rect,
+            ui.make_persistent_id(("mm-row-menu", id, &account.id)),
+        );
+        let menu_open = widgets::activated(ui, &menu_resp);
+        if menu_open {
+            menu_resp.request_focus();
+            events.push(UiEvent::SelectAccount(id, account.id.clone()));
+            ui_state.menu = Some(OpenMenu {
+                kind: MenuKind::Account,
+                account_id: Some(account.id.clone()),
+                state: menu::State {
+                    anchor: menu_rect,
+                    ..Default::default()
+                },
+            });
+        }
+        let on_menu = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .is_some_and(|pos| menu_rect.contains(pos))
+        });
+        if on_menu || menu_open {
+            continue;
+        }
         if let (Some(pos), true) = pointer
             && can_reorder
             && rect.contains(pos)
@@ -1085,7 +1136,7 @@ pub(super) fn page(
             }
         });
 
-    // 底部操作区：左已选 / 重要提示，右 更多 · 领取 · 切换或启动。
+    // 底部操作区：左已选 / 重要提示，右 领取 · 切换或启动。
     let (msg, kind) = status(id, st, wb.order_notice());
     let important = !msg.is_empty() && !(kind == NoticeKind::Info && msg.starts_with("方向键选择"));
     let detail = if narrow {
@@ -1103,8 +1154,8 @@ pub(super) fn page(
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if !detail.is_empty() {
-                // 右侧按钮宽度主按钮 + 领取 + 更多约 274 DIP，左侧信息占用剩余宽度。
-                let left_w = (ui.available_width() - 286.0).max(0.0);
+                // 右侧按钮宽度主按钮 + 领取约 200 DIP，左侧信息占用剩余宽度。
+                let left_w = (ui.available_width() - 212.0).max(0.0);
                 if left_w > 24.0 {
                     let galley = widgets::elided(
                         ui,
@@ -1137,16 +1188,6 @@ pub(super) fn page(
                     if widgets::activated(ui, &claim) {
                         events.push(UiEvent::Action(ID_CLAIM, target.clone()));
                     }
-                }
-                let more = widgets::button(ui, p, fonts, "更多", BtnKind::Menu, a.manage);
-                if widgets::activated(ui, &more) {
-                    ui_state.menu = Some(OpenMenu {
-                        kind: MenuKind::More,
-                        state: menu::State {
-                            anchor: more.rect,
-                            ..Default::default()
-                        },
-                    });
                 }
             });
         });

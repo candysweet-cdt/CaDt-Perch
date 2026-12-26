@@ -161,6 +161,11 @@ impl App {
         let mut total_accounts = 0usize;
         for account in &state.accounts {
             total_accounts += 1;
+            // 冻结账号不参与批量领取；单账号手动领取不走这里。
+            if self.workbench.is_frozen(platform, &account.id) {
+                skipped += 1;
+                continue;
+            }
             let Some(status) = state.statuses.get(&account.id) else {
                 skipped += 1;
                 continue;
@@ -260,9 +265,10 @@ impl App {
             self.workbench.claim_flow_note(
                 platform,
                 NoticeKind::Warning,
-                "当前没有可领取的活动套餐，正在刷新状态。".into(),
+                "当前没有可领取的活动套餐，正在刷新该账号状态。".into(),
             );
-            let commands = self.workbench.refresh();
+            // 单账号领取没有可领礼包时只刷新这一个账号，不连带刷新整页全部账号。
+            let commands = self.workbench.auto_refresh_status(platform, account_id);
             self.dispatch(commands);
             return;
         };
@@ -975,6 +981,7 @@ mod tests {
             settings: AutoClaimSettings::default(),
         };
         let slot = PlatformSlot {
+            id: ID,
             shared: Arc::new(Mutex::new(Box::new(fake) as Box<dyn Platform + Send>)),
             gate: Arc::new(RwLock::new(())),
         };
@@ -1181,6 +1188,25 @@ mod tests {
                 .as_ref()
                 .is_some_and(|n| n.text.contains("验证码未通过"))
         );
+    }
+
+    #[test]
+    fn zcode_batch_targets_skip_frozen_but_single_claim_remains_available() {
+        let statuses = vec![("a1", vec![offer("p1", 3)]), ("a2", vec![offer("p2", 2)])];
+        let (mut app, _calls) = app_with(
+            "p1",
+            Script::Claimed,
+            vec![account("a1"), account("a2")],
+            statuses,
+        );
+        app.workbench.set_frozen_account(ID, "a2", true);
+        let (targets, skipped, total) = app.collect_batch_targets(ID);
+        assert_eq!(total, 2);
+        assert_eq!(skipped, 1, "冻结账号计入跳过");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].account_id, "a1");
+        // 单账号手动领取仍可选冻结账号。
+        assert!(app.pick_claim_target(ID, "a2", None).is_some());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! 定时任务的后台执行步骤、错误分类与结果汇总。
 //! 所有网络与平台写操作都在后台线程经 `PlatformSlot` 独占锁执行，不切号、不关闭客户端。
 
-use super::super::{PlatformSlot, exclusive, new_platform};
+use super::super::{PlatformSlot, exclusive_account, new_platform};
 use crate::core::{
     model::{
         CheckinState, ClaimDecision, ClaimOffer, ClaimOutcome, ClaimPreparation, PlatformId,
@@ -113,7 +113,7 @@ pub(super) fn run_daily_account(
     account_id: &str,
     check_first: bool,
 ) -> AccountOutcome {
-    exclusive(slot, |platform| {
+    exclusive_account(slot, account_id, |platform| {
         if check_first {
             match platform.refresh_checkin(account_id) {
                 Ok(CheckinState::Claimed) => return AccountOutcome::Already,
@@ -149,37 +149,39 @@ pub(super) fn run_zcode_offers(
     account_id: &str,
     now: SystemTime,
 ) -> ZCodeOffersOutcome {
-    exclusive(slot, |platform| match platform.claim_offers(account_id) {
-        Ok(offers) => {
-            let claimable: Vec<ClaimOffer> = offers
-                .into_iter()
-                .filter(|offer| offer.claimable_at(now))
-                .collect();
-            if claimable.is_empty() {
-                ZCodeOffersOutcome::Skipped("当前无可领活动套餐".into())
-            } else {
-                ZCodeOffersOutcome::Offers(claimable)
+    exclusive_account(slot, account_id, |platform| {
+        match platform.claim_offers(account_id) {
+            Ok(offers) => {
+                let claimable: Vec<ClaimOffer> = offers
+                    .into_iter()
+                    .filter(|offer| offer.claimable_at(now))
+                    .collect();
+                if claimable.is_empty() {
+                    ZCodeOffersOutcome::Skipped("当前无可领活动套餐".into())
+                } else {
+                    ZCodeOffersOutcome::Offers(claimable)
+                }
             }
+            Err(PlatformError::NotLoggedIn) => ZCodeOffersOutcome::NeedsLogin,
+            Err(PlatformError::AccountNotFound) => {
+                ZCodeOffersOutcome::Skipped(PlatformError::AccountNotFound.to_string())
+            }
+            Err(PlatformError::RateLimited) => ZCodeOffersOutcome::Failed {
+                reason: PlatformError::RateLimited.to_string(),
+                retryable: true,
+                rate_limited: true,
+            },
+            Err(PlatformError::Unavailable) => ZCodeOffersOutcome::Failed {
+                reason: PlatformError::Unavailable.to_string(),
+                retryable: true,
+                rate_limited: false,
+            },
+            Err(error) => ZCodeOffersOutcome::Failed {
+                reason: error.to_string(),
+                retryable: false,
+                rate_limited: false,
+            },
         }
-        Err(PlatformError::NotLoggedIn) => ZCodeOffersOutcome::NeedsLogin,
-        Err(PlatformError::AccountNotFound) => {
-            ZCodeOffersOutcome::Skipped(PlatformError::AccountNotFound.to_string())
-        }
-        Err(PlatformError::RateLimited) => ZCodeOffersOutcome::Failed {
-            reason: PlatformError::RateLimited.to_string(),
-            retryable: true,
-            rate_limited: true,
-        },
-        Err(PlatformError::Unavailable) => ZCodeOffersOutcome::Failed {
-            reason: PlatformError::Unavailable.to_string(),
-            retryable: true,
-            rate_limited: false,
-        },
-        Err(error) => ZCodeOffersOutcome::Failed {
-            reason: error.to_string(),
-            retryable: false,
-            rate_limited: false,
-        },
     })
 }
 
@@ -188,7 +190,7 @@ pub(super) fn run_zcode_prepare(
     account_id: &str,
     plan_id: &str,
 ) -> ZCodePrepareOutcome {
-    exclusive(slot, |platform| {
+    exclusive_account(slot, account_id, |platform| {
         match platform.prepare_claim(account_id, plan_id) {
             Ok(prep) => ZCodePrepareOutcome::Ready(Box::new(prep)),
             Err(PlatformError::RateLimited) => ZCodePrepareOutcome::Failed {
@@ -234,7 +236,7 @@ pub(super) fn run_zcode_submit(
     captcha_param: Option<String>,
     captcha_region: Option<String>,
 ) -> ZCodeSubmitOutcome {
-    exclusive(slot, |platform| {
+    exclusive_account(slot, account_id, |platform| {
         match platform.submit_claim(
             account_id,
             plan_id,

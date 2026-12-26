@@ -62,8 +62,57 @@ pub(super) struct Columns {
     pub(super) name_right: f32,
     pub(super) value_right: f32,
     pub(super) check_right: Option<f32>,
+    /// 每行最右侧「…」账号菜单按钮的右边缘。
+    pub(super) action_right: f32,
     pub(super) narrow: bool,
     pub(super) checkin: bool,
+}
+
+/// 每行最右侧的账号菜单按钮（固定 28×28 命中区）。
+pub(super) fn row_menu_rect(col: &Columns, row: Rect) -> Rect {
+    let side = 28.0;
+    Rect::from_center_size(
+        pos2(col.action_right - side / 2.0, row.center().y),
+        vec2(side, side),
+    )
+}
+
+/// 行尾「…」图标按钮：三枚矢量圆点，悬停/按下有底，键盘聚焦有焦点环。
+pub(super) fn row_menu_button(
+    ui: &mut Ui,
+    p: &Palette,
+    rect: Rect,
+    id: egui::Id,
+) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "账号操作"));
+    if ui.is_rect_visible(rect) {
+        let body = rect.shrink(2.0);
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(body, t::RADIUS, p.selected.color32());
+        } else if resp.hovered() {
+            ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+        }
+        let ink = if resp.hovered() {
+            p.text.color32()
+        } else {
+            p.secondary.color32()
+        };
+        for dx in [-5.0, 0.0, 5.0] {
+            ui.painter()
+                .circle_filled(pos2(rect.center().x + dx, rect.center().y), 1.4, ink);
+        }
+        if widgets::focus_ring(&resp) {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                t::RADIUS,
+                Stroke::new(t::FOCUS_WIDTH, p.focus.color32()),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    resp
 }
 
 pub(super) fn columns(left: f32, width: f32, mode: Mode, checkin: bool) -> Columns {
@@ -71,12 +120,16 @@ pub(super) fn columns(left: f32, width: f32, mode: Mode, checkin: bool) -> Colum
     let inset = if narrow { 12.0 } else { 16.0 };
     let b_left = left + inset;
     let b_right = left + width - inset;
+    // 最右侧留出每行「…」菜单按钮（28 DIP）及与签到文字之间的 14 DIP 间距，
+    // 右侧数据列整体左移 42 DIP，避免「查询中…」「已领取…」贴在一起。
+    let action_right = b_right;
+    let content_right = b_right - 42.0;
     let accounts = mode == Mode::Accounts && checkin;
-    let check_right = (accounts && !narrow).then_some(b_right);
+    let check_right = (accounts && !narrow).then_some(content_right);
     let right = if check_right.is_some() {
-        b_right - 106.0 - 24.0
+        content_right - 106.0 - 24.0
     } else {
-        b_right
+        content_right
     };
     let value_w = if narrow { 100.0 } else { 124.0 };
     Columns {
@@ -84,6 +137,7 @@ pub(super) fn columns(left: f32, width: f32, mode: Mode, checkin: bool) -> Colum
         name_right: (right - value_w - 8.0).max(b_left),
         value_right: right,
         check_right,
+        action_right,
         narrow,
         checkin: mode == Mode::Accounts && checkin,
     }
@@ -185,6 +239,8 @@ pub(super) fn paint_person_row(
     // 下一行是选中态时不再画行底分隔线：分隔线会紧贴选中底色，被看成选中块上方凸出的一截。
     separate: bool,
     checkin_enabled: bool,
+    proxy_system: bool,
+    frozen: bool,
 ) {
     let col = columns(row.left(), row.width(), mode, checkin_enabled);
     let painter = ui.painter().clone();
@@ -275,13 +331,25 @@ pub(super) fn paint_person_row(
         (None, Some(display)) => usage_meta(account, display, status),
         (None, None) => view::detail(account),
     };
+    // 冻结后不再自动查询状态；从未查过时说明行明说原因，避免看起来像漏查。
+    let base = if frozen && status.is_none() && base.is_empty() {
+        "已冻结，未自动刷新".to_owned()
+    } else {
+        base
+    };
     // 「当前使用」与登录入口徽标紧贴名称右侧；空间不足时退回说明行。
     let mut badges: Vec<&str> = Vec::new();
     if marked {
         badges.push("当前使用");
     }
+    if frozen {
+        badges.push("已冻结");
+    }
     if let Some(platform) = view::auth_badge(account) {
         badges.push(platform);
+    }
+    if proxy_system {
+        badges.push("系统代理");
     }
     let badge_widths: Vec<f32> = badges
         .iter()
@@ -652,6 +720,7 @@ fn toolbar(
         if widgets::activated(ui, &resp) {
             ui_state.menu = Some(OpenMenu {
                 kind: MenuKind::Installation,
+                account_id: None,
                 state: menu::State {
                     anchor: resp.rect,
                     ..Default::default()
@@ -740,6 +809,7 @@ fn toolbar(
         if widgets::activated(ui, &resp) {
             ui_state.menu = Some(OpenMenu {
                 kind: MenuKind::Manage,
+                account_id: None,
                 state: menu::State {
                     anchor: resp.rect,
                     ..Default::default()
@@ -812,6 +882,7 @@ fn header(
             if widgets::activated(ui, &resp) {
                 ui_state.menu = Some(OpenMenu {
                     kind: MenuKind::Picker,
+                    account_id: None,
                     state: menu::State {
                         anchor: resp.rect,
                         active: wb.navigation_ids().position(|entry| entry == id),
@@ -1064,6 +1135,7 @@ pub(crate) fn central(
                     account,
                     st.statuses.get(&account.id),
                     st.busy.get(&account.id).copied(),
+                    wb.is_frozen(id, &account.id),
                 );
                 resp.widget_info(|| {
                     WidgetInfo::selected(Role::ListItem, true, selected, &accessible)
@@ -1077,6 +1149,9 @@ pub(crate) fn central(
                     .accounts
                     .get(i + 1)
                     .is_some_and(|next| st.selected.as_deref() == Some(next.id.as_str()));
+                let proxy_system = wb.account_proxy_route(id, &account.id)
+                    == crate::core::settings::ProxyRoute::System;
+                let frozen = wb.is_frozen(id, &account.id);
                 paint_person_row(
                     ui,
                     p,
@@ -1090,7 +1165,39 @@ pub(crate) fn central(
                     can_reorder,
                     !next_selected,
                     checkin_enabled,
+                    proxy_system,
+                    frozen,
                 );
+                // 行内的列坐标必须按行自身的 left/width 计算，否则「…」会错位到列中间。
+                let row_col = columns(rect.left(), rect.width(), a.mode, checkin_enabled);
+                let menu_rect = row_menu_rect(&row_col, rect);
+                let menu_resp = row_menu_button(
+                    ui,
+                    p,
+                    menu_rect,
+                    ui.make_persistent_id(("row-menu", id, &account.id)),
+                );
+                let menu_open = widgets::activated(ui, &menu_resp);
+                if menu_open {
+                    menu_resp.request_focus();
+                    events.push(UiEvent::SelectAccount(id, account.id.clone()));
+                    state.menu = Some(OpenMenu {
+                        kind: MenuKind::Account,
+                        account_id: Some(account.id.clone()),
+                        state: menu::State {
+                            anchor: menu_rect,
+                            ..Default::default()
+                        },
+                    });
+                }
+                let on_menu = ui.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| menu_rect.contains(pos))
+                });
+                if on_menu || menu_open {
+                    continue;
+                }
                 if let (Some(pos), true) = pointer
                     && can_reorder
                     && rect.contains(pos)
@@ -1318,16 +1425,6 @@ pub(crate) fn central(
                     if widgets::activated(ui, &claim) {
                         events.push(UiEvent::Action(ID_CLAIM, target.clone()));
                     }
-                }
-                let more = widgets::button(ui, p, fonts, "更多", BtnKind::Menu, a.manage);
-                if widgets::activated(ui, &more) {
-                    state.menu = Some(OpenMenu {
-                        kind: MenuKind::More,
-                        state: menu::State {
-                            anchor: more.rect,
-                            ..Default::default()
-                        },
-                    });
                 }
             });
         });

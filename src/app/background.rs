@@ -102,6 +102,7 @@ fn quota_short(credits: &CreditsState) -> Option<String> {
                 .collect();
             (!parts.is_empty()).then(|| parts.join("·"))
         }
+        CreditsState::Pending(_) => Some("待生效".to_owned()),
         _ => None,
     }
 }
@@ -109,12 +110,18 @@ fn quota_short(credits: &CreditsState) -> Option<String> {
 /// 把一个平台的账号计入统计。可领包含“今日可领”的签到与当前可领的活动套餐。
 fn tally(
     name: &str,
+    platform: PlatformId,
+    wb: &Workbench,
     accounts: &[Account],
     statuses: &BTreeMap<String, crate::app::types::StatusView>,
     now: SystemTime,
     overview: &mut Overview,
 ) {
     for account in accounts {
+        // 冻结账号不进入可领 / 需登录 / 当前额度统计，避免提醒里反复催办。
+        if wb.is_frozen(platform, &account.id) {
+            continue;
+        }
         let Some(status) = statuses.get(&account.id) else {
             continue;
         };
@@ -144,6 +151,8 @@ fn overview(wb: &Workbench, now: SystemTime) -> Overview {
         if let Some(state) = wb.state(platform) {
             tally(
                 &platform_name(wb, platform),
+                platform,
+                wb,
                 &state.accounts,
                 &state.statuses,
                 now,
@@ -338,6 +347,9 @@ impl App {
                 continue;
             };
             for account in &state.accounts {
+                if self.workbench.is_frozen(platform, &account.id) {
+                    continue;
+                }
                 let Some(status) = state.statuses.get(&account.id) else {
                     continue;
                 };
@@ -450,7 +462,17 @@ mod tests {
         );
         let mut overview = Overview::default();
         let accounts = vec![account("a", true), account("b", false), account("c", true)];
-        tally("Codex", &accounts, &statuses, now, &mut overview);
+        let platform = PlatformId::new(PlatformKind::Codex, Edition::International);
+        let wb = Workbench::new([platform]);
+        tally(
+            "Codex",
+            platform,
+            &wb,
+            &accounts,
+            &statuses,
+            now,
+            &mut overview,
+        );
         assert_eq!(
             overview.claimable_by_platform,
             BTreeMap::from([("Codex".to_owned(), 1)])
@@ -488,8 +510,32 @@ mod tests {
             },
         );
         let mut later = Overview::default();
-        tally("ZCode", &[account("z", false)], &offers, now, &mut later);
+        let platform = PlatformId::new(PlatformKind::ZCode, Edition::China);
+        let wb = Workbench::new([platform]);
+        tally(
+            "ZCode",
+            platform,
+            &wb,
+            &[account("z", false)],
+            &offers,
+            now,
+            &mut later,
+        );
         assert_eq!(later.claimable(), 1);
+        // 冻结账号不计入可领 / 需重新登录 / 当前额度统计。
+        let mut frozen = wb;
+        frozen.set_frozen_account(platform, "z", true);
+        let mut skipped = Overview::default();
+        tally(
+            "ZCode",
+            platform,
+            &frozen,
+            &[account("z", false)],
+            &offers,
+            now,
+            &mut skipped,
+        );
+        assert_eq!(skipped.claimable(), 0);
 
         // 一切正常时提示用默认文案、不带角标；提醒正文为空。
         let quiet = Overview::default();

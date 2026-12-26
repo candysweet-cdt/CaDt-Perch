@@ -39,6 +39,10 @@ pub(crate) const ID_API_ADD: u32 = 139;
 pub(crate) const ID_AUTO_CLAIM: u32 = 141;
 pub(crate) const ID_AUTO_INTERVAL: u32 = 142;
 pub(crate) const ID_HISTORY: u32 = 143;
+pub(crate) const ID_REFRESH_ACCOUNT: u32 = 144;
+pub(crate) const ID_PROXY_SYSTEM: u32 = 145;
+pub(crate) const ID_PROXY_DIRECT: u32 = 146;
+pub(crate) const ID_TOGGLE_FROZEN: u32 = 147;
 pub(crate) const ID_PLATFORM_BASE: u32 = 200;
 pub(crate) const ID_TOOL_ANALYSIS: u32 = 300;
 pub(crate) const ID_TOOL_PROXY: u32 = 301;
@@ -75,8 +79,12 @@ pub(crate) struct Actions {
 
 impl Actions {
     pub fn new(id: PlatformId, s: &PlatformState) -> Self {
+        Self::for_account(id, s, view::selected(s))
+    }
+
+    /// 以指定账号为上下文计算权限。账号行菜单传入行账号，避免依赖下一帧才更新的全局选中。
+    pub fn for_account(id: PlatformId, s: &PlatformState, account: Option<&Account>) -> Self {
         let mode = view::mode(id);
-        let account = view::selected(s);
         let unlocked = !s.minimax.busy
             && s.minimax.oauth.is_none()
             && s.oauth.is_none()
@@ -260,6 +268,7 @@ pub(crate) fn permitted(id: u32, a: &Actions) -> bool {
         ID_RESET_CREDITS => a.reset_cards,
         ID_API_ADD => a.api_add,
         ID_HISTORY => a.history,
+        ID_REFRESH_ACCOUNT | ID_PROXY_SYSTEM | ID_PROXY_DIRECT => a.manage,
         _ => false,
     }
 }
@@ -485,11 +494,19 @@ pub(crate) fn confirmation_for(
 
 /// 将当前选中账号在可排序组内上移/下移一位，生成给应用层的排序步骤。
 pub(crate) fn move_place(wb: &Workbench, down: bool) -> Option<crate::app::Place> {
+    let selected = wb.active_state()?.selected.clone()?;
+    move_place_of(wb, &selected, down)
+}
+
+/// 按指定账号（账号行菜单打开的那一行）生成上移/下移步骤，不依赖全局选中。
+pub(crate) fn move_place_of(
+    wb: &Workbench,
+    account_id: &str,
+    down: bool,
+) -> Option<crate::app::Place> {
     let s = wb.active_state()?;
     let rows = wb.reorder_rows(s);
-    let i = rows
-        .iter()
-        .position(|a| Some(&a.id) == s.selected.as_ref())?;
+    let i = rows.iter().position(|a| a.id == account_id)?;
     let j = if down {
         i.checked_add(1)?
     } else {

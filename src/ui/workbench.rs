@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     app::{App, Workbench, official},
-    core::model::{PlatformId, PlatformKind},
+    core::model::{AccountSource, PlatformId, PlatformKind},
 };
 use eframe::egui::{
     self, Align, Align2, Frame, Key, Layout, Margin, Pos2, Rect, Role, Sense, TextureHandle,
@@ -24,7 +24,8 @@ pub(crate) enum MenuKind {
     Installation,
     Picker,
     Manage,
-    More,
+    /// 单个账号行最右侧「…」打开的菜单，`account_id` 指明操作对象。
+    Account,
 }
 
 /// 与具体平台无关的顶层工具页面。
@@ -41,6 +42,8 @@ pub(crate) enum ToolPage {
 pub(crate) struct OpenMenu {
     pub kind: MenuKind,
     pub state: menu::State,
+    /// 账号行菜单对应的账号 ID；其他类型菜单为 None。
+    pub account_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -100,6 +103,7 @@ pub(crate) enum UiEvent {
     CloseResetCards(PlatformId),
     ApiAccountSubmit(PlatformId, String, String, String, String),
     SelectTool(ToolPage),
+    SetTheme(crate::core::settings::ThemeChoice),
     SetMaskContacts(bool),
     SetWorkbuddyPreserveSessions(bool),
     SetCodexPreserveSessions(bool),
@@ -152,6 +156,8 @@ pub(crate) struct UiState {
     icon: Option<TextureHandle>,
     brand: Option<TextureHandle>,
     pub(crate) menu: Option<OpenMenu>,
+    /// 独立弹窗菜单关闭后主窗口会重新收到焦点；这之前的短窗口内不把这次焦点返回当作从客户端切回。
+    pub(crate) menu_focus_guard: Option<std::time::Instant>,
     pub(crate) modal: Option<Modal>,
     pub(crate) drag: Option<RowDrag>,
     /// 左侧栏 Codex 分组是否展开（账号 / 配置 / 分析 / API 反代）。
@@ -164,8 +170,6 @@ pub(crate) struct UiState {
     schedule_modal: Option<schedule_dialog::ModalState>,
     schedule_notice: Option<String>,
     schedule_history_expanded: bool,
-    last_dark: Option<bool>,
-    last_contrast: Option<bool>,
     last_poll: std::time::Instant,
 }
 
@@ -188,6 +192,7 @@ impl UiState {
             icon,
             brand,
             menu: None,
+            menu_focus_guard: None,
             modal: None,
             drag: None,
             codex_nav_expanded: true,
@@ -199,8 +204,6 @@ impl UiState {
             schedule_modal: None,
             schedule_notice: None,
             schedule_history_expanded: false,
-            last_dark: None,
-            last_contrast: None,
             last_poll: std::time::Instant::now(),
         }
     }
@@ -215,20 +218,27 @@ impl UiState {
 
     pub(crate) fn show(&mut self, app: &mut App, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let dark = ctx
+        // 用户可在设置里固定浅色 / 深色；跟随系统时按系统应用主题解析，高对比度优先。
+        let choice = match app.theme_preference() {
+            crate::core::settings::ThemeChoice::System => t::Theme::System,
+            crate::core::settings::ThemeChoice::Light => t::Theme::Light,
+            crate::core::settings::ThemeChoice::Dark => t::Theme::Dark,
+        };
+        let system_dark = ctx
             .system_theme()
             .map_or_else(system::apps_dark, |theme| theme == egui::Theme::Dark);
-        let contrast = system::appearance().contrast;
+        let dark = match choice {
+            t::Theme::System => system_dark,
+            t::Theme::Light => false,
+            t::Theme::Dark => true,
+        };
+        // 系统主题、高对比度与动画开关每秒重读一次；appearance 按主题选择比对缓存。
         let polled = self.last_poll.elapsed() >= std::time::Duration::from_secs(1);
         if polled {
             self.last_poll = std::time::Instant::now();
-        }
-        if polled || self.last_dark != Some(dark) || self.last_contrast != Some(contrast) {
-            self.last_dark = Some(dark);
-            self.last_contrast = Some(contrast);
             system::refresh();
         }
-        let p = system::palette();
+        let p = system::appearance(choice).palette;
         theme::apply(&ctx, &p, dark, self.fonts);
         let oauth_active = app.workbench().active_state().is_some_and(|state| {
             state.minimax.oauth().is_some() || state.oauth.is_some() || state.reset_cards.open
@@ -250,6 +260,8 @@ impl UiState {
                 keys.space = i.consume_key(egui::Modifiers::NONE, Key::Space);
                 keys.up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
                 keys.down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+                keys.left = i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+                keys.right = i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
                 keys.home = i.consume_key(egui::Modifiers::NONE, Key::Home);
                 keys.end = i.consume_key(egui::Modifiers::NONE, Key::End);
             });
@@ -311,6 +323,7 @@ impl UiState {
                             if widgets::activated(ui, &resp) {
                                 self.menu = Some(OpenMenu {
                                     kind: MenuKind::Picker,
+                                    account_id: None,
                                     state: menu::State {
                                         anchor: resp.rect,
                                         ..Default::default()
@@ -904,14 +917,31 @@ impl UiState {
             return;
         };
         let kind = open.kind;
-        let target = Target::read(wb).unwrap_or(Target {
-            platform: wb.active(),
-            account: None,
-        });
-        let items = menu_items(kind, wb);
+        let account_id = open.account_id.clone();
+        let target = match &account_id {
+            Some(account_id) => Target {
+                platform: wb.active(),
+                account: wb.active_state().and_then(|state| {
+                    state
+                        .accounts
+                        .iter()
+                        .find(|account| &account.id == account_id)
+                        .cloned()
+                }),
+            },
+            None => Target::read(wb).unwrap_or(Target {
+                platform: wb.active(),
+                account: None,
+            }),
+        };
+        let items = menu_items(kind, wb, account_id.as_deref());
         let fonts = self.fonts;
         let window = ctx.content_rect();
         let outcome = menu::show(ctx, p, fonts, &mut open.state, &items, window, keys);
+        if !ctx.embed_viewports() {
+            self.menu_focus_guard =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        }
         match outcome {
             menu::Outcome::Stay => {}
             menu::Outcome::Dismiss => self.menu = None,
@@ -966,6 +996,7 @@ impl UiState {
                     app.request_autostart_status();
                 }
             }
+            UiEvent::SetTheme(theme) => app.set_theme(theme),
             UiEvent::SetMaskContacts(on) => app.set_mask_contacts(on),
             UiEvent::SetWorkbuddyPreserveSessions(on) => app.set_workbuddy_preserve_sessions(on),
             UiEvent::SetCodexPreserveSessions(on) => app.set_codex_preserve_sessions(on),
@@ -1111,9 +1142,9 @@ impl UiState {
                     let wb = app.workbench();
                     wb.active() == target.platform
                         && Target::read(wb).as_ref() == Some(&target)
-                        && wb
-                            .active_state()
-                            .is_some_and(|s| Actions::new(target.platform, s).manage)
+                        && wb.active_state().is_some_and(|s| {
+                            Actions::for_account(target.platform, s, target.account.as_ref()).manage
+                        })
                 };
                 if valid && let Some(account) = &target.account {
                     app.rename_account(&account.id, &text);
@@ -1204,7 +1235,7 @@ impl UiState {
         match id {
             actions::ID_CLAIM if capability::activity_claim(platform) => {
                 let selection = app.workbench().active_state().and_then(|state| {
-                    let a = Actions::new(platform, state);
+                    let a = Actions::for_account(platform, state, target.account.as_ref());
                     if !a.claim {
                         return None;
                     }
@@ -1261,11 +1292,9 @@ impl UiState {
                 return;
             }
             actions::ID_RESET_CREDITS => {
-                if app
-                    .workbench()
-                    .active_state()
-                    .is_some_and(|s| Actions::new(platform, s).reset_cards)
-                    && let Some(account) = target.account.as_ref()
+                if app.workbench().active_state().is_some_and(|s| {
+                    Actions::for_account(platform, s, target.account.as_ref()).reset_cards
+                }) && let Some(account) = target.account.as_ref()
                 {
                     app.list_reset_credits(&account.id);
                 }
@@ -1273,12 +1302,48 @@ impl UiState {
             }
             actions::ID_HISTORY => {
                 // 打开「额度历史」只读取本机样本，不触发任何平台查询。
-                let allowed = app
-                    .workbench()
-                    .active_state()
-                    .is_some_and(|s| Actions::new(platform, s).history);
+                let allowed = app.workbench().active_state().is_some_and(|s| {
+                    Actions::for_account(platform, s, target.account.as_ref()).history
+                });
                 if allowed && let Some(account) = target.account.as_ref() {
                     app.request_history(platform, &account.id);
+                }
+                return;
+            }
+            actions::ID_REFRESH_ACCOUNT => {
+                let allowed = app.workbench().active_state().is_some_and(|s| {
+                    Actions::for_account(platform, s, target.account.as_ref()).manage
+                });
+                if allowed && let Some(account) = target.account.as_ref() {
+                    app.refresh_account(&account.id);
+                }
+                return;
+            }
+            actions::ID_TOGGLE_FROZEN => {
+                // 只改本机设置，不读写平台文件；账号仍存在即可切换，不受忙碌状态限制。
+                let exists = app.workbench().active_state().is_some_and(|s| {
+                    target
+                        .account
+                        .as_ref()
+                        .is_some_and(|account| s.accounts.iter().any(|row| row.id == account.id))
+                });
+                if exists && let Some(account) = target.account.as_ref() {
+                    let frozen = app.workbench().is_frozen(platform, &account.id);
+                    app.set_account_frozen(platform, &account.id, !frozen);
+                }
+                return;
+            }
+            actions::ID_PROXY_SYSTEM | actions::ID_PROXY_DIRECT => {
+                let allowed = app.workbench().active_state().is_some_and(|s| {
+                    Actions::for_account(platform, s, target.account.as_ref()).manage
+                });
+                if allowed && let Some(account) = target.account.as_ref() {
+                    let route = if id == actions::ID_PROXY_DIRECT {
+                        crate::core::settings::ProxyRoute::Direct
+                    } else {
+                        crate::core::settings::ProxyRoute::System
+                    };
+                    app.set_account_proxy_route(platform, &account.id, route);
                 }
                 return;
             }
@@ -1312,7 +1377,7 @@ impl UiState {
             let Some(state) = wb.active_state() else {
                 return;
             };
-            let a = Actions::new(platform, state);
+            let a = Actions::for_account(platform, state, target.account.as_ref());
             match id {
                 actions::ID_REFRESH => {
                     if a.refresh {
@@ -1330,7 +1395,11 @@ impl UiState {
                     }
                 }
                 actions::ID_ORDER_UP | actions::ID_ORDER_DOWN => {
-                    reorder = actions::move_place(wb, id == actions::ID_ORDER_DOWN);
+                    let down = id == actions::ID_ORDER_DOWN;
+                    reorder = match target.account.as_ref() {
+                        Some(account) => actions::move_place_of(wb, &account.id, down),
+                        None => actions::move_place(wb, down),
+                    };
                 }
                 actions::ID_RENAME => {
                     if a.manage {
@@ -1409,11 +1478,74 @@ impl UiState {
 
 #[cfg(test)]
 #[test]
+fn account_row_menu_includes_former_more_items_for_that_row() {
+    use crate::app::types::PlatformState;
+    use crate::core::model::Account;
+    fn collect<'a>(items: &'a [menu::Item], out: &mut Vec<&'a str>) {
+        for item in items {
+            out.push(item.label.as_str());
+            collect(item.children(), out);
+        }
+    }
+    let id = PlatformId::new(PlatformKind::WorkBuddy, crate::core::model::Edition::China);
+    let wb = Workbench::new([id]);
+    let desktop = |account_id: &str| Account {
+        id: account_id.into(),
+        label: account_id.into(),
+        detail: String::new(),
+        current: false,
+        last_started_at: None,
+        source: AccountSource::Desktop,
+        auth_platform: None,
+    };
+    let mut state = PlatformState::default();
+    state.accounts = vec![desktop("a"), desktop("b")];
+    // 不预先设置 selected：行菜单必须按传入的行账号判定可用状态。
+    let items = account_menu_items(id, &wb, &state, &state.accounts[0]);
+    let mut labels = Vec::new();
+    collect(&items, &mut labels);
+    for expected in [
+        "刷新此账号",
+        "冻结账号",
+        "网络",
+        "直连（默认）",
+        "跟随系统代理",
+        "额度历史…",
+        "排序",
+        "向上移动",
+        "向下移动",
+        "重命名…",
+        "解绑账号…",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "缺少菜单项 {expected}: {labels:?}"
+        );
+    }
+    let network = items
+        .iter()
+        .find(|item| item.label == "网络")
+        .expect("网络二级菜单");
+    assert_eq!(network.children().len(), 2);
+    assert!(
+        items.len() <= 8,
+        "一级菜单应收敛为少量分组项: {:?}",
+        items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+    );
+    let rename = items
+        .iter()
+        .find(|item| item.label == "重命名…")
+        .expect("重命名项");
+    assert!(rename.enabled, "行账号的菜单项不应依赖全局选中");
+}
+
+#[cfg(test)]
+#[test]
 fn navigation_picker_restores_the_same_edition_as_the_rail() {
     let mut wb = Workbench::new(crate::app::PLATFORMS);
     let intl = wb.active_editions().unwrap()[1];
     wb.select_platform(intl);
-    let items = menu_items(MenuKind::Picker, &wb);
+    let items = menu_items(MenuKind::Picker, &wb, None);
     assert_eq!(items.len(), wb.navigation_ids().len() + 4);
     assert_eq!(items[0].label, "定时任务");
     assert_eq!(items[0].id, actions::ID_TOOL_AUTO_CLAIM);
@@ -1463,9 +1595,217 @@ fn default_window_keeps_the_platform_rail_regardless_of_platform_count() {
     assert!(!rail_visible(920.0, 575.0));
 }
 
-fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
+/// 把一组相关项收进二级菜单；只有一个可用相关项时直接平铺，避免单击一次多余的层级。
+fn push_menu_group(items: &mut Vec<menu::Item>, label: &str, children: Vec<menu::Item>) {
+    match children.len() {
+        0 => {}
+        1 => items.extend(children),
+        _ => {
+            let enabled = children.iter().any(|item| item.enabled);
+            items.push(menu::Item::submenu(label, enabled, children));
+        }
+    }
+}
+
+/// 单个账号行「…」菜单：常用项放在一级，其余按分组收进二级菜单，均按这一行账号判定。
+fn account_menu_items(
+    id: PlatformId,
+    wb: &Workbench,
+    state: &crate::app::types::PlatformState,
+    account: &crate::core::model::Account,
+) -> Vec<menu::Item> {
+    let a = Actions::for_account(id, state, Some(account));
+    let route = wb.account_proxy_route(id, &account.id);
+    let frozen = wb.is_frozen(id, &account.id);
+    let mut items = vec![
+        menu::Item::new(actions::ID_REFRESH_ACCOUNT, "刷新此账号", a.manage, false),
+        menu::Item::new(
+            actions::ID_TOGGLE_FROZEN,
+            if frozen {
+                "取消冻结"
+            } else {
+                "冻结账号"
+            },
+            true,
+            frozen,
+        ),
+    ];
+    push_menu_group(
+        &mut items,
+        "网络",
+        vec![
+            menu::Item::new(
+                actions::ID_PROXY_DIRECT,
+                "直连（默认）",
+                a.manage,
+                route == crate::core::settings::ProxyRoute::Direct,
+            ),
+            menu::Item::new(
+                actions::ID_PROXY_SYSTEM,
+                "跟随系统代理",
+                a.manage,
+                route == crate::core::settings::ProxyRoute::System,
+            ),
+        ],
+    );
+    // 原底部「更多」的菜单项按用途分组进入二级菜单，统一按这一行的账号判定可用状态。
+    let desktop_selected = a.mode == Mode::Accounts
+        || (a.mode == Mode::Overlay && account.source == AccountSource::Desktop);
+    let profile_selected = a.mode == Mode::Profiles
+        || (a.mode == Mode::Overlay && account.source == AccountSource::CliProfile);
+    let mut account_items = Vec::new();
+    if profile_selected && official::profile(id).is_some_and(|p| p.can_login()) {
+        account_items.push(menu::Item::new(
+            actions::ID_PROFILE_LOGIN,
+            "启动官方登录…",
+            a.profile_login,
+            false,
+        ));
+    }
+    if a.profile_add {
+        account_items.push(menu::Item::new(
+            actions::ID_PROFILE_ADD,
+            "添加独立 CLI 配置…",
+            true,
+            false,
+        ));
+    }
+    if a.api_add {
+        account_items.push(menu::Item::new(
+            actions::ID_API_ADD,
+            "添加 API Key 账户…",
+            true,
+            false,
+        ));
+    }
+    if a.import_accounts {
+        account_items.push(menu::Item::new(
+            actions::ID_IMPORT_ACCOUNTS,
+            "导入账号文件…",
+            true,
+            false,
+        ));
+    }
+    if a.export {
+        account_items.push(menu::Item::new(
+            actions::ID_EXPORT_ACCOUNTS,
+            "导出账号（含凭据）…",
+            true,
+            false,
+        ));
+    }
+    push_menu_group(&mut items, "账号管理", account_items);
+
+    let mut maintenance = Vec::new();
+    if a.warmup {
+        maintenance.push(menu::Item::new(
+            actions::ID_WARMUP,
+            "预热账号…",
+            true,
+            false,
+        ));
+    }
+    if a.history {
+        maintenance.push(menu::Item::new(
+            actions::ID_HISTORY,
+            "额度历史…",
+            true,
+            false,
+        ));
+    }
+    if a.reset_cards {
+        maintenance.push(menu::Item::new(
+            actions::ID_RESET_CREDITS,
+            "使用重置卡…",
+            true,
+            false,
+        ));
+    }
+    push_menu_group(&mut items, "额度与维护", maintenance);
+
+    if capability::auto_claim(id)
+        && let Some(settings) = wb.claim_settings(id)
+    {
+        let editable =
+            state.global_busy.is_none() && state.oauth.is_none() && state.busy.is_empty();
+        push_menu_group(
+            &mut items,
+            "自动领取",
+            vec![
+                menu::Item::new(
+                    actions::ID_AUTO_CLAIM,
+                    if settings.enabled {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    editable,
+                    settings.enabled,
+                ),
+                menu::Item::new(
+                    actions::ID_AUTO_INTERVAL,
+                    &format!("间隔：{} 分钟", settings.interval_minutes),
+                    editable,
+                    false,
+                ),
+            ],
+        );
+    }
+
+    let reorder_ready = wb.can_reorder();
+    let rows = wb.reorder_rows(state);
+    let position = rows.iter().position(|row| row.id == account.id);
+    push_menu_group(
+        &mut items,
+        "排序",
+        vec![
+            menu::Item::new(
+                actions::ID_ORDER_UP,
+                "向上移动   Ctrl+↑",
+                reorder_ready && position.is_some_and(|index| index > 0),
+                false,
+            ),
+            menu::Item::new(
+                actions::ID_ORDER_DOWN,
+                "向下移动   Ctrl+↓",
+                reorder_ready && position.is_some_and(|index| index + 1 < rows.len()),
+                false,
+            ),
+        ],
+    );
+    items.push(menu::Item::new(
+        actions::ID_RENAME,
+        "重命名…",
+        a.manage,
+        false,
+    ));
+    items.push(menu::Item::new(
+        actions::ID_REMOVE,
+        if desktop_selected {
+            "解绑账号…"
+        } else {
+            "移除配置…"
+        },
+        a.manage,
+        false,
+    ));
+    items
+}
+
+fn menu_items(kind: MenuKind, wb: &Workbench, account_id: Option<&str>) -> Vec<menu::Item> {
     let id = wb.active();
     match kind {
+        MenuKind::Account => {
+            let Some(state) = wb.active_state() else {
+                return Vec::new();
+            };
+            let Some(account) = account_id
+                .and_then(|wanted| state.accounts.iter().find(|account| account.id == wanted))
+            else {
+                return Vec::new();
+            };
+            account_menu_items(id, wb, state, account)
+        }
         MenuKind::Picker => {
             let mut items: Vec<menu::Item> = vec![menu::Item::new(
                 actions::ID_TOOL_AUTO_CLAIM,
@@ -1570,143 +1910,6 @@ fn menu_items(kind: MenuKind, wb: &Workbench) -> Vec<menu::Item> {
                     false,
                 ));
             }
-            items
-        }
-        MenuKind::More => {
-            let Some(state) = wb.active_state() else {
-                return Vec::new();
-            };
-            let a = Actions::new(id, state);
-            let selected = view::selected(state);
-            let profile_selected = a.mode == Mode::Profiles
-                || (a.mode == Mode::Overlay
-                    && selected.is_some_and(|account| {
-                        account.source == crate::core::model::AccountSource::CliProfile
-                    }));
-            let mut items = Vec::new();
-            if profile_selected && official::profile(id).is_some_and(|p| p.can_login()) {
-                items.push(menu::Item::new(
-                    actions::ID_PROFILE_LOGIN,
-                    "启动官方登录…",
-                    a.profile_login,
-                    false,
-                ));
-            }
-            if a.profile_add {
-                items.push(menu::Item::new(
-                    actions::ID_PROFILE_ADD,
-                    "添加独立 CLI 配置…",
-                    true,
-                    false,
-                ));
-            }
-            if a.api_add {
-                items.push(menu::Item::new(
-                    actions::ID_API_ADD,
-                    "添加 API Key 账户…",
-                    true,
-                    false,
-                ));
-            }
-            if a.import_accounts {
-                items.push(menu::Item::new(
-                    actions::ID_IMPORT_ACCOUNTS,
-                    "导入账号文件…",
-                    true,
-                    false,
-                ));
-            }
-            if a.export {
-                items.push(menu::Item::new(
-                    actions::ID_EXPORT_ACCOUNTS,
-                    "导出账号（含凭据）…",
-                    true,
-                    false,
-                ));
-            }
-            if a.warmup {
-                items.push(menu::Item::new(
-                    actions::ID_WARMUP,
-                    "预热账号…",
-                    true,
-                    false,
-                ));
-            }
-            if a.history {
-                items.push(menu::Item::new(
-                    actions::ID_HISTORY,
-                    "额度历史…",
-                    true,
-                    false,
-                ));
-            }
-            if a.reset_cards {
-                items.push(menu::Item::new(
-                    actions::ID_RESET_CREDITS,
-                    "使用重置卡…",
-                    true,
-                    false,
-                ));
-            }
-            if capability::auto_claim(id)
-                && let Some(settings) = wb.claim_settings(id)
-            {
-                let editable =
-                    state.global_busy.is_none() && state.oauth.is_none() && state.busy.is_empty();
-                items.push(menu::Item::new(
-                    actions::ID_AUTO_CLAIM,
-                    if settings.enabled {
-                        "自动领取：已开启"
-                    } else {
-                        "自动领取：已关闭"
-                    },
-                    editable,
-                    settings.enabled,
-                ));
-                items.push(menu::Item::new(
-                    actions::ID_AUTO_INTERVAL,
-                    &format!("自动领取间隔：{} 分钟", settings.interval_minutes),
-                    editable,
-                    false,
-                ));
-            }
-            let reorder_ready = wb.can_reorder();
-            let rows = wb.reorder_rows(state);
-            let first = rows.first().map(|a| &a.id);
-            let last = rows.last().map(|a| &a.id);
-            items.push(menu::Item::new(
-                actions::ID_ORDER_UP,
-                "向上移动   Ctrl+↑",
-                reorder_ready && first != state.selected.as_ref() && first.is_some(),
-                false,
-            ));
-            items.push(menu::Item::new(
-                actions::ID_ORDER_DOWN,
-                "向下移动   Ctrl+↓",
-                reorder_ready && last != state.selected.as_ref() && last.is_some(),
-                false,
-            ));
-            items.push(menu::Item::new(
-                actions::ID_RENAME,
-                "重命名…",
-                a.manage,
-                false,
-            ));
-            let desktop_selected = a.mode == Mode::Accounts
-                || (a.mode == Mode::Overlay
-                    && selected.is_some_and(|account| {
-                        account.source == crate::core::model::AccountSource::Desktop
-                    }));
-            items.push(menu::Item::new(
-                actions::ID_REMOVE,
-                if desktop_selected {
-                    "解绑账号…"
-                } else {
-                    "移除配置…"
-                },
-                a.manage,
-                false,
-            ));
             items
         }
     }

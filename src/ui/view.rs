@@ -122,6 +122,7 @@ pub(super) fn credits(s: Option<&StatusView>) -> (String, NoticeKind) {
             (amount, Info)
         }
         Some(CreditsState::NeedsLogin) => ("需重新登录".into(), Warning),
+        Some(CreditsState::Pending(_)) => ("待生效".into(), Info),
         Some(CreditsState::Usage(usage)) => {
             let line = usage
                 .lines
@@ -427,8 +428,12 @@ pub(super) fn accessible_row(
     a: &Account,
     s: Option<&StatusView>,
     op: Option<BusyKind>,
+    frozen: bool,
 ) -> String {
     let mut info = vec![label(a).into(), detail(a)];
+    if frozen {
+        info.push("已冻结".into());
+    }
     if let Some(platform) = a.auth_platform {
         info.push(format!("登录入口 {}", platform.label()));
     }
@@ -599,6 +604,9 @@ pub(super) fn notice(id: PlatformId, s: &PlatformState) -> (String, NoticeKind) 
             if let Some(status) = s.statuses.get(&a.id) {
                 match &status.credits {
                     CreditsState::Unavailable(reason) => return (reason.clone(), Warning),
+                    CreditsState::Pending(at) => {
+                        return (format!("已领取的套餐将于 {} 生效。", when(*at)), Info);
+                    }
                     CreditsState::NeedsLogin => {
                         return ("请在桌面客户端重新登录后刷新。".into(), Warning);
                     }
@@ -660,6 +668,9 @@ pub(super) fn notice(id: PlatformId, s: &PlatformState) -> (String, NoticeKind) 
         if let Some(status) = s.statuses.get(&a.id) {
             match &status.credits {
                 CreditsState::Unavailable(reason) => return (reason.clone(), Warning),
+                CreditsState::Pending(at) => {
+                    return (format!("已领取的套餐将于 {} 生效。", when(*at)), Info);
+                }
                 CreditsState::NeedsLogin => {
                     return (
                         if id.kind == PlatformKind::WorkBuddy {
@@ -835,9 +846,10 @@ mod tests {
             source: crate::core::model::AccountSource::CliProfile,
             auth_platform: None,
         };
-        let profile = accessible_row(Mode::Profiles, &a, None, None);
+        let profile = accessible_row(Mode::Profiles, &a, None, None, false);
         assert!(!profile.contains("当前使用") && !profile.contains("积分"));
-        assert!(accessible_row(Mode::Accounts, &a, None, None).contains("当前使用"));
+        assert!(accessible_row(Mode::Accounts, &a, None, None, true).contains("已冻结"));
+        assert!(accessible_row(Mode::Accounts, &a, None, None, false).contains("当前使用"));
     }
     #[test]
     fn workbuddy_warns_against_in_client_account_switching() {

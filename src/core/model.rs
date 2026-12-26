@@ -214,6 +214,8 @@ pub enum CreditsState {
     /// 最近一次成功读取
     Ready(Credits),
     Usage(Usage),
+    /// 已领取的套餐尚未到生效时间（如待生效的限时礼包），当前没有可用额度。
+    Pending(SystemTime),
     /// 登录态失效，需要用户在客户端重新登录
     NeedsLogin,
     /// 查询失败或暂不可解析；不阻断切换账号

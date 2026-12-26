@@ -11,7 +11,7 @@ use super::{
 use crate::platforms::codex::account_store::{AccountStore, ProxyAccount};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -43,6 +43,8 @@ pub(super) struct Config {
     pub(super) home: PathBuf,
     /// 不参与反代的账号（栖木内部标识）。
     pub(super) excluded: Vec<String>,
+    /// 已冻结账号键（`<平台键>|<账号 id>`）；与停用不同，冻结由主界面控制且即时生效。
+    pub(super) frozen: Arc<Mutex<BTreeSet<String>>>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) stats: Arc<ProxyStats>,
     pub(super) pool: Arc<Mutex<PoolState>>,
@@ -573,13 +575,19 @@ fn quota_loop(cfg: Config, refresh_rx: mpsc::Receiver<String>) {
             next = now + QUOTA_EVERY;
         }
         let store = AccountStore::new(&cfg.home);
+        let frozen = match cfg.frozen.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
         let ids: Vec<String> = match forced {
-            Some(id) => vec![id],
+            Some(id) if !super::is_account_frozen(&frozen, &id) => vec![id],
+            Some(_) => Vec::new(),
             None => store
                 .proxy_candidates()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|candidate| candidate.id)
+                .filter(|id| !super::is_account_frozen(&frozen, id))
                 .collect(),
         };
         for id in ids {
@@ -621,11 +629,14 @@ fn handle_proxy(
         .to_owned();
     let uses_lite = discovery::is_lite_model(&model);
     let store = AccountStore::new(&cfg.home);
-    let candidates: Vec<ProxyAccount> = store
-        .proxy_candidates()
-        .unwrap_or_default()
+    let frozen = match cfg.frozen.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let candidates: Vec<ProxyAccount> = super::candidates(&cfg.home)
         .into_iter()
         .filter(|candidate| !cfg.excluded.contains(&candidate.id))
+        .filter(|candidate| !super::is_account_frozen(&frozen, &candidate.id))
         .collect();
     if candidates.is_empty() {
         return respond_error(
@@ -1190,6 +1201,7 @@ mod tests {
             strategy: "balanced".into(),
             home: PathBuf::new(),
             excluded: Vec::new(),
+            frozen: Arc::new(Mutex::new(BTreeSet::new())),
             stop: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(ProxyStats::default()),
             pool: Arc::new(Mutex::new(PoolState::default())),
@@ -1241,6 +1253,7 @@ mod tests {
             strategy: "balanced".into(),
             home,
             excluded: Vec::new(),
+            frozen: Arc::new(Mutex::new(BTreeSet::new())),
             stop: Arc::clone(&stop),
             stats: Arc::clone(&stats),
             pool: Arc::new(Mutex::new(PoolState::default())),
@@ -1347,6 +1360,7 @@ mod tests {
             strategy: "balanced".into(),
             home,
             excluded: Vec::new(),
+            frozen: Arc::new(Mutex::new(BTreeSet::new())),
             stop: Arc::clone(&stop),
             stats: Arc::clone(&stats),
             pool: Arc::new(Mutex::new(PoolState::default())),

@@ -10,10 +10,17 @@ mod settings;
 pub(crate) mod tunnel;
 mod upstream;
 
-use crate::core::platform::PlatformError;
-use crate::platforms::codex::account_store::AccountStore;
+use crate::{
+    app::account_order,
+    core::{
+        model::{Edition, PlatformId, PlatformKind},
+        platform::PlatformError,
+    },
+    platforms::codex::account_store::{AccountStore, ProxyAccount},
+};
 pub(crate) use settings::{STRATEGIES, Settings};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -23,6 +30,14 @@ use std::{
     time::Instant,
 };
 
+const CODEX_ID: PlatformId = PlatformId::new(PlatformKind::Codex, Edition::International);
+
+/// 反代只会用到 Codex 桌面账号；冻结键统一按主设置的 `<平台键>|<账号 id>` 判定。
+pub(super) fn is_account_frozen(frozen: &BTreeSet<String>, account_id: &str) -> bool {
+    frozen.contains(&crate::core::settings::frozen_account_key(
+        CODEX_ID, account_id,
+    ))
+}
 #[derive(Default)]
 pub(crate) struct ProxyStats {
     pub requests: AtomicU64,
@@ -73,6 +88,8 @@ pub(crate) struct ProxyController {
     pub last_error: Option<String>,
     /// 用户主动开启的公网隧道；未开启时为空。
     tunnel: Option<tunnel::Tunnel>,
+    /// 已冻结账号键（来自主设置），请求线程与额度线程即时读取，无需重启监听。
+    frozen: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl ProxyController {
@@ -91,6 +108,23 @@ impl ProxyController {
             bound_port: None,
             last_error,
             tunnel: None,
+            frozen: Arc::new(Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    /// 更新冻结账号集合（主设置里的全部冻结键）；反代按 Codex 键过滤，运行中即时生效。
+    pub(crate) fn set_frozen(&self, keys: BTreeSet<String>) {
+        match self.frozen.lock() {
+            Ok(mut guard) => *guard = keys,
+            Err(poisoned) => *poisoned.into_inner() = keys,
+        }
+    }
+
+    /// 当前冻结集合的快照，供账号池状态读取在后台线程使用。
+    pub(crate) fn frozen_snapshot(&self) -> BTreeSet<String> {
+        match self.frozen.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -108,6 +142,7 @@ impl ProxyController {
             strategy: self.settings.strategy.clone(),
             home: home.to_path_buf(),
             excluded: self.settings.excluded.clone(),
+            frozen: Arc::clone(&self.frozen),
             stop: Arc::clone(&self.stop),
             stats: Arc::clone(&self.stats),
             pool: Arc::clone(&self.pool),
@@ -228,18 +263,53 @@ impl ProxyController {
     }
 }
 
+/// 反代候选账号：读取 Codex 账号库，并按主界面保存的账号顺序排列。
+pub(crate) fn candidates(home: &Path) -> Vec<ProxyAccount> {
+    let mut list = AccountStore::new(home)
+        .proxy_candidates()
+        .unwrap_or_default();
+    // 自定义顺序文件位于 `%USERPROFILE%\.cadt-perch\account-order`，与主界面共用。
+    let order = account_order::Store::new(Some(home.join(".cadt-perch"))).saved_order(CODEX_ID);
+    pool::apply_order(&mut list, &order);
+    list
+}
+
 /// 读取账号池的当前状态给界面用。会读取账号库（DPAPI 解密），只能在后台线程调用。
 pub(crate) fn pool_rows(
     home: &Path,
     pool: &Mutex<pool::PoolState>,
     excluded: &[String],
+    frozen: &BTreeSet<String>,
 ) -> Vec<pool::Row> {
     let state = match pool.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let candidates = AccountStore::new(home)
-        .proxy_candidates()
-        .unwrap_or_default();
-    pool::rows(&candidates, &state, Instant::now(), excluded)
+    let list = candidates(home);
+    let frozen_ids: BTreeSet<String> = list
+        .iter()
+        .filter(|candidate| is_account_frozen(frozen, &candidate.id))
+        .map(|candidate| candidate.id.clone())
+        .collect();
+    pool::rows(&list, &state, Instant::now(), excluded, &frozen_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_keys_only_match_the_codex_platform() {
+        let mut frozen = BTreeSet::new();
+        frozen.insert(crate::core::settings::frozen_account_key(CODEX_ID, "cxa-1"));
+        frozen.insert(crate::core::settings::frozen_account_key(
+            PlatformId::new(PlatformKind::ZCode, Edition::China),
+            "cxa-2",
+        ));
+        assert!(is_account_frozen(&frozen, "cxa-1"));
+        assert!(
+            !is_account_frozen(&frozen, "cxa-2"),
+            "其他平台同名账号不应被反代当成冻结"
+        );
+    }
 }

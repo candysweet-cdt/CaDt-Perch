@@ -6,9 +6,13 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const http = require('node:http');
+const https = require('node:https');
+const tls = require('node:tls');
 
 const TRUSTED_DOMAINS = new Set(['www.workbuddy.cn', 'www.codebuddy.cn', 'www.workbuddy.ai']);
 const REQUEST_TIMEOUT_MS = 8000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 function emit(value) {
   process.stdout.write(JSON.stringify(value));
@@ -33,13 +37,100 @@ function authHeaders(domain, token, userId, enterpriseId) {
   return headers;
 }
 
+// 栖木在账号设为「跟随系统代理」时传入系统代理 host:port；未设置时保持 fetch 默认直连。
+function proxyAddress() {
+  const raw = String(process.env.CADT_WORKBUDDY_PROXY || '').trim();
+  if (!raw) return null;
+  const match = raw.match(/^(?:https?:\/\/)?(\[[^\]]+\]|[^:/]+):(\d{1,5})$/i);
+  if (!match) return null;
+  const port = Number(match[2]);
+  return port > 0 && port <= 65535 ? { host: match[1], port } : null;
+}
+
+function proxyPostJson(url, headers, proxy) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const authority = `${target.hostname}:${target.port || 443}`;
+    const connect = http.request({
+      host: proxy.host,
+      port: proxy.port,
+      method: 'CONNECT',
+      path: authority,
+      headers: { Host: authority },
+    });
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    connect.setTimeout(REQUEST_TIMEOUT_MS, () => connect.destroy(new Error('proxy timeout')));
+    connect.once('error', fail);
+    connect.once('connect', (response, socket) => {
+      if (response.statusCode !== 200) {
+        socket.destroy();
+        fail(new Error(`proxy status ${response.statusCode}`));
+        return;
+      }
+      const secure = tls.connect({ socket, servername: target.hostname });
+      secure.once('error', fail);
+      secure.once('secureConnect', () => {
+        const req = https.request(
+          {
+            method: 'POST',
+            host: target.hostname,
+            port: target.port || 443,
+            path: `${target.pathname}${target.search}`,
+            headers: { ...headers, Host: target.host, Connection: 'close' },
+            agent: false,
+            createConnection: (_options, callback) => {
+              callback(null, secure);
+            },
+          },
+          (res) => {
+            const chunks = [];
+            let size = 0;
+            res.on('data', (chunk) => {
+              size += chunk.length;
+              if (size > MAX_RESPONSE_BYTES) {
+                req.destroy(new Error('response too large'));
+                return;
+              }
+              chunks.push(chunk);
+            });
+            res.once('end', () => {
+              if (settled) return;
+              settled = true;
+              const status = res.statusCode || 0;
+              resolve({
+                status,
+                ok: status >= 200 && status < 300,
+                json: async () => JSON.parse(Buffer.concat(chunks).toString('utf8')),
+              });
+            });
+            res.once('error', fail);
+          },
+        );
+        req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('request timeout')));
+        req.once('error', fail);
+        req.end('{}');
+      });
+    });
+    connect.end();
+  });
+}
+
 async function postJson(domain, path, token, userId, enterpriseId) {
-  const response = await fetch(`https://${domain}${path}`, {
+  const url = `https://${domain}${path}`;
+  const headers = authHeaders(domain, token, userId, enterpriseId);
+  const proxy = proxyAddress();
+  if (proxy) return proxyPostJson(url, headers, proxy);
+  const response = await fetch(url, {
     method: 'POST',
     body: '{}',
     redirect: 'error',
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    headers: authHeaders(domain, token, userId, enterpriseId),
+    headers,
   });
   return response;
 }

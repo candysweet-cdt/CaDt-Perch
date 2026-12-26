@@ -1,11 +1,43 @@
 //! 应用级设置：账号联系方式脱敏与 Codex 专用选项。
 //! 非敏感，以 JSON 保存在 `%USERPROFILE%\.cadt-perch\settings.json`；读取失败时按默认值。
 
-use super::secret;
+use super::{model::PlatformId, secret};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+};
 
 const VERSION: u8 = 1;
+
+/// 单个账号的网络出口：默认直连，只有单独配置过的账号才跟随系统代理。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyRoute {
+    #[default]
+    Direct,
+    System,
+}
+
+/// 账号代理设置在 `account_proxy` 表里的键。
+pub fn account_proxy_key(platform: PlatformId, account_id: &str) -> String {
+    format!("{}|{account_id}", platform.key())
+}
+
+/// 冻结账号在 `frozen_accounts` 里的键；与代理键同格式，平台与账号互不串用。
+pub fn frozen_account_key(platform: PlatformId, account_id: &str) -> String {
+    format!("{}|{account_id}", platform.key())
+}
+
+/// 读取指定账号的网络出口；未单独配置时默认直连。
+pub fn account_proxy_route(platform: PlatformId, account_id: &str) -> ProxyRoute {
+    load()
+        .account_proxy
+        .get(&account_proxy_key(platform, account_id))
+        .copied()
+        .unwrap_or_default()
+}
 
 fn default_true() -> bool {
     true
@@ -38,11 +70,25 @@ fn default_background_refresh() -> u64 {
     60
 }
 
+/// 界面外观主题：跟随系统（默认）、固定浅色或固定深色。
+/// 高对比度仍优先使用系统高对比配色，不受这里的选择影响。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub version: u8,
     pub mask_contacts: bool,
+    /// 界面外观主题；旧设置文件没有该字段时跟随系统。
+    #[serde(default)]
+    pub theme: ThemeChoice,
     /// Codex 切桌面账号时把当前账号的本地项目/会话状态复制给目标账号（默认开启）。
     #[serde(default = "default_true")]
     pub codex_preserve_sessions: bool,
@@ -79,6 +125,12 @@ pub struct Settings {
     /// 后台刷新全部平台额度的间隔（分钟）：0 关闭，否则 15–360；供托盘摘要与提醒使用。
     #[serde(default = "default_background_refresh")]
     pub background_refresh_minutes: u64,
+    /// 逐账号网络出口：键为 `"<平台键>|<账号 id>"`，缺省直连；只保存显式设为跟随系统代理的账号。
+    #[serde(default)]
+    pub account_proxy: BTreeMap<String, ProxyRoute>,
+    /// 已冻结账号：键为 `"<平台键>|<账号 id>"`；冻结后跳过自动刷新、自动领取与反代。
+    #[serde(default)]
+    pub frozen_accounts: BTreeSet<String>,
 }
 
 /// 解析 "H:MM" 或 "HH:MM"；只认 24 小时制的纯数字。
@@ -121,6 +173,13 @@ impl Settings {
             ids.sort();
             ids.dedup();
         }
+        // 冻结键只接受合法长度，空白项直接丢弃，避免坏配置把无效账号写回文件。
+        self.frozen_accounts = self
+            .frozen_accounts
+            .iter()
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty() && key.len() <= 256)
+            .collect();
         self
     }
 
@@ -161,6 +220,7 @@ impl Default for Settings {
         Self {
             version: VERSION,
             mask_contacts: true,
+            theme: ThemeChoice::System,
             codex_preserve_sessions: true,
             codex_auto_warmup: false,
             codex_auto_warmup_interval_minutes: default_warmup_interval(),
@@ -173,6 +233,8 @@ impl Default for Settings {
             reminders: false,
             reminder_time: default_reminder_time(),
             background_refresh_minutes: default_background_refresh(),
+            account_proxy: BTreeMap::new(),
+            frozen_accounts: BTreeSet::new(),
         }
     }
 }
@@ -205,6 +267,34 @@ pub fn save(settings: &Settings) -> Result<(), secret::SecretError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_defaults_to_system_and_round_trips() {
+        assert_eq!(Settings::default().theme, ThemeChoice::System);
+        for (theme, text) in [
+            (ThemeChoice::System, "\"system\""),
+            (ThemeChoice::Light, "\"light\""),
+            (ThemeChoice::Dark, "\"dark\""),
+        ] {
+            assert_eq!(serde_json::to_string(&theme).unwrap(), text);
+            let file = Settings {
+                theme,
+                ..Settings::default()
+            };
+            let back: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&file).unwrap()).unwrap();
+            assert_eq!(back.theme, theme);
+        }
+        // 旧文件没有 theme 字段：保持默认跟随系统，其余设置不丢。
+        let legacy: Settings =
+            serde_json::from_slice(br#"{"version":1,"mask_contacts":false}"#).unwrap();
+        assert_eq!(legacy.theme, ThemeChoice::System);
+        assert!(!legacy.mask_contacts);
+        // 无法识别的主题值按损坏配置处理，回到默认设置。
+        let broken: Result<Settings, _> =
+            serde_json::from_slice(br#"{"version":1,"mask_contacts":false,"theme":"neon"}"#);
+        assert!(broken.is_err());
+    }
 
     #[test]
     fn defaults_to_masked_and_round_trips_file_contents() {
@@ -247,6 +337,72 @@ mod tests {
         }
         .normalized();
         assert_eq!(clamped.codex_auto_warmup_interval_minutes, 5);
+    }
+
+    #[test]
+    fn account_proxy_routes_default_to_direct_and_round_trip() {
+        use crate::core::model::{Edition, PlatformId, PlatformKind};
+        let settings = Settings::default();
+        assert!(settings.account_proxy.is_empty());
+        assert_eq!(ProxyRoute::default(), ProxyRoute::Direct);
+        let platform = PlatformId::new(PlatformKind::ZCode, Edition::China);
+        let key = account_proxy_key(platform, "z-abc");
+        assert_eq!(key, "zcode-cn|z-abc");
+        let custom = Settings {
+            account_proxy: BTreeMap::from([(key.clone(), ProxyRoute::System)]),
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert_eq!(
+            back.account_proxy.get(&key).copied(),
+            Some(ProxyRoute::System)
+        );
+        // 旧设置文件没有 account_proxy 字段时整体默认直连，不影响其他设置。
+        let legacy: Settings =
+            serde_json::from_slice(br#"{"version":1,"mask_contacts":false}"#).unwrap();
+        assert!(legacy.account_proxy.is_empty());
+        assert!(!legacy.mask_contacts);
+        assert_eq!(
+            serde_json::to_string(&ProxyRoute::Direct).unwrap(),
+            "\"direct\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProxyRoute::System).unwrap(),
+            "\"system\""
+        );
+    }
+
+    #[test]
+    fn frozen_accounts_default_empty_normalize_and_round_trip() {
+        use crate::core::model::{Edition, PlatformId, PlatformKind};
+        let settings = Settings::default();
+        assert!(settings.frozen_accounts.is_empty());
+        let platform = PlatformId::new(PlatformKind::Codex, Edition::International);
+        assert_eq!(frozen_account_key(platform, "cxa-1"), "codex-intl|cxa-1");
+        let custom = Settings {
+            frozen_accounts: BTreeSet::from(["codex-intl|cxa-1".to_owned()]),
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert!(back.frozen_accounts.contains("codex-intl|cxa-1"));
+        // 旧设置文件没有 frozen_accounts 字段：其余设置照常生效，冻结列表为空。
+        let legacy: Settings = serde_json::from_slice(
+            br#"{"version":1,"mask_contacts":false,"account_proxy":{"zcode-cn|z":"system"}}"#,
+        )
+        .unwrap();
+        assert!(legacy.frozen_accounts.is_empty());
+        assert!(!legacy.mask_contacts);
+        // 空白、超长项被丢弃，首尾空白被裁掉。
+        let long = format!("codex-intl|{}", "x".repeat(300));
+        let cleaned = Settings {
+            frozen_accounts: BTreeSet::from(["  ".to_owned(), " zcode-cn|z-1 ".to_owned(), long]),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(
+            cleaned.frozen_accounts,
+            BTreeSet::from(["zcode-cn|z-1".to_owned()])
+        );
     }
 
     #[test]

@@ -75,7 +75,14 @@ impl eframe::App for PerchApp {
             .iter()
             .any(|event| matches!(event, egui::Event::WindowFocused(true)))
         {
-            self.app.resume_client_login();
+            let skip = self
+                .ui
+                .menu_focus_guard
+                .take()
+                .is_some_and(|until| std::time::Instant::now() <= until);
+            if !skip {
+                self.app.resume_client_login();
+            }
         }
         core::clipboard::translate_shortcuts(&mut raw_input.events);
     }

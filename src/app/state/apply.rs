@@ -223,7 +223,9 @@ impl Workbench {
                 state
                     .accounts
                     .iter()
-                    .filter(|account| auto_status(platform, account))
+                    .filter(|account| {
+                        auto_status(platform, account) && !self.is_frozen(platform, &account.id)
+                    })
                     .map(|account| account.id.clone())
                     .collect()
             })

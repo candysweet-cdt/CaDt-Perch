@@ -26,10 +26,17 @@ pub(super) fn describe(row: &PoolRow) -> String {
         (Some(short), None) => parts.push(format!("剩余 {short:.0}%")),
         (None, _) => parts.push("额度未读取".to_owned()),
     }
-    if !row.included {
-        parts.push("已停用".to_owned());
+    let status = if row.frozen {
+        "已冻结（不参与反代）".to_owned()
+    } else if !row.included {
+        "已停用".to_owned()
     } else if let Some(secs) = row.cooldown_secs {
-        parts.push(format!("冷却中，约 {} 后结束", remaining_short(secs)));
+        format!("冷却中，约 {} 后结束", remaining_short(secs))
+    } else {
+        String::new()
+    };
+    if !status.is_empty() {
+        parts.push(status);
     }
     parts.join(" · ")
 }
@@ -83,14 +90,24 @@ pub(crate) fn section(
             row.label.trim()
         };
         ui.horizontal(|ui| {
-            let toggle = widgets::checkbox(ui, p, fonts, row.included, label);
-            if widgets::activated(ui, &toggle) {
-                toggle.request_focus();
-                events.push(UiEvent::ProxyToggleAccount(row.id.clone()));
+            if row.frozen {
+                // 冻结行不响应勾选：解冻需回账号页操作，避免两处状态互相覆盖。
+                ui.label(widgets::rich(
+                    label,
+                    fonts.regular(t::BODY.size),
+                    p.text.color32(),
+                ));
+                ui.add_space(t::SPACE[2]);
+            } else {
+                let toggle = widgets::checkbox(ui, p, fonts, row.included, label);
+                if widgets::activated(ui, &toggle) {
+                    toggle.request_focus();
+                    events.push(UiEvent::ProxyToggleAccount(row.id.clone()));
+                }
+                ui.add_space(t::SPACE[2]);
             }
-            ui.add_space(t::SPACE[2]);
             let text = describe(row);
-            let color = if !row.included || row.cooldown_secs.is_some() {
+            let color = if row.frozen || !row.included || row.cooldown_secs.is_some() {
                 p.warning.color32()
             } else {
                 p.secondary.color32()
@@ -115,6 +132,7 @@ mod tests {
             label: String::new(),
             plan_type: "Plus".into(),
             included,
+            frozen: false,
             short,
             long,
             cooldown_secs: cooldown,
@@ -136,5 +154,10 @@ mod tests {
             describe(&row(false, Some(10.0), None, None)),
             "Plus · 剩余 10% · 已停用"
         );
+        let frozen = PoolRow {
+            frozen: true,
+            ..row(false, Some(10.0), None, Some(780))
+        };
+        assert_eq!(describe(&frozen), "Plus · 剩余 10% · 已冻结（不参与反代）");
     }
 }

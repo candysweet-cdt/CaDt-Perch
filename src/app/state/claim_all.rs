@@ -108,6 +108,19 @@ impl Workbench {
             return Vec::new();
         }
         let request = self.advance();
+        // 冻结账号不参与批量领取，但计入跳过；单独领取仍可在行菜单手动发起。
+        let frozen_ids: BTreeSet<String> = self
+            .platforms
+            .get(&id)
+            .map(|state| {
+                state
+                    .accounts
+                    .iter()
+                    .filter(|row| self.is_frozen(id, &row.id))
+                    .map(|row| row.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(state) = self.platforms.get_mut(&id) else {
             return Vec::new();
         };
@@ -121,6 +134,10 @@ impl Workbench {
             }
             // MiniMax 的 CLI 配置只是外部目录引用，没有可领取的签到；不提交也不计入跳过。
             if id.kind == PlatformKind::MiniMax && row.source != AccountSource::Desktop {
+                continue;
+            }
+            if frozen_ids.contains(&row.id) {
+                skipped += 1;
                 continue;
             }
             if row.id.is_empty()

@@ -96,6 +96,21 @@ fn run_helper(payload: &Payload, fields: &Value, mode: &str) -> Value {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
+    // 助手用 Node 的 fetch 访问接口，不经过栖木的 WinHTTP 客户端；
+    // 跟随系统代理时把解析出的代理地址交给它，直连时不设置，保持默认直连。
+    if crate::core::http::current_proxy_route() == crate::core::settings::ProxyRoute::System
+        && let Some(domain) = fields
+            .as_object()
+            .and_then(|map| map.values().next())
+            .and_then(|field| field.get("domain"))
+            .and_then(Value::as_str)
+        && let Some(proxy) =
+            crate::core::http::system_proxy_url(&format!("https://{}", domain.trim()))
+    {
+        command.env("CADT_WORKBUDDY_PROXY", proxy);
+    } else {
+        command.env_remove("CADT_WORKBUDDY_PROXY");
+    }
     let Ok(mut child) = command.spawn() else {
         return json!({});
     };

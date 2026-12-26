@@ -21,20 +21,23 @@ impl App {
         self.proxy_pool_loading = true;
         let pool = self.proxy.pool_handle();
         let excluded = self.proxy.settings.excluded.clone();
+        let frozen = self.proxy.frozen_snapshot();
         let spawned = self.queue.spawn(move |sink| {
             // 回传的只有脱敏后的行：别名、计划与额度读数。
-            let rows: Vec<types::PoolRow> = crate::proxy::pool_rows(&home, &pool, &excluded)
-                .into_iter()
-                .map(|row| types::PoolRow {
-                    id: row.id,
-                    label: row.label,
-                    plan_type: row.plan_type,
-                    included: row.included,
-                    long: row.long,
-                    short: row.short,
-                    cooldown_secs: row.cooldown_left.map(|left| left.as_secs()),
-                })
-                .collect();
+            let rows: Vec<types::PoolRow> =
+                crate::proxy::pool_rows(&home, &pool, &excluded, &frozen)
+                    .into_iter()
+                    .map(|row| types::PoolRow {
+                        id: row.id,
+                        label: row.label,
+                        plan_type: row.plan_type,
+                        included: row.included,
+                        frozen: row.frozen,
+                        long: row.long,
+                        short: row.short,
+                        cooldown_secs: row.cooldown_left.map(|left| left.as_secs()),
+                    })
+                    .collect();
             sink.send(AppEvent::ProxyPool(rows));
         });
         if spawned.is_err() {

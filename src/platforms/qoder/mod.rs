@@ -586,6 +586,7 @@ mod live_probe {
                             Ok(CreditsState::Unavailable(reason)) => {
                                 println!("credits: unavailable ({reason})")
                             }
+                            Ok(CreditsState::Pending(_)) => println!("credits: pending"),
                             Ok(CreditsState::Usage(_)) | Ok(CreditsState::Unknown) => {
                                 println!("credits: unknown")
                             }

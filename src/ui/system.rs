@@ -5,7 +5,6 @@ use std::{cell::Cell, mem::size_of, ptr};
 #[derive(Clone, Copy)]
 pub(super) struct Appearance {
     pub palette: Palette,
-    pub contrast: bool,
     pub motion: bool,
 }
 use windows_sys::Win32::{
@@ -28,27 +27,46 @@ use windows_sys::Win32::{
 use windows_sys::core::w;
 
 thread_local! {
-    static ACTIVE: Cell<Option<Appearance>> = const { Cell::new(None) };
+    /// 最近一次解析结果连同所用的主题选择：选择或系统外观变化时重算。
+    static ACTIVE: Cell<Option<(Theme, Appearance)>> = const { Cell::new(None) };
 }
 
+/// 窗口清除色用的当前色板；首帧尚未解析时按跟随系统现算一次，不写缓存。
 pub(crate) fn palette() -> Palette {
-    appearance().palette
+    match ACTIVE.get() {
+        Some((_, p)) => p.palette,
+        None => resolve(Theme::default(), apps_dark(), contrast_palette()),
+    }
 }
 
-pub(super) fn appearance() -> Appearance {
-    if let Some(p) = ACTIVE.get() {
+/// 按用户选择（跟随系统 / 浅色 / 深色）与当前系统外观解析色板；高对比度优先。
+pub(super) fn appearance(theme: Theme) -> Appearance {
+    if let Some((cached, p)) = ACTIVE.get()
+        && cached == theme
+    {
         return p;
     }
     let contrast = contrast_palette();
     let p = Appearance {
-        palette: resolve(Theme::default(), apps_dark(), contrast),
-        contrast: contrast.is_some(),
+        palette: resolve(theme, apps_dark(), contrast),
         motion: contrast.is_none() && enabled(SPI_GETCLIENTAREAANIMATION) && !power_saver(),
     };
-    ACTIVE.set(Some(p));
+    ACTIVE.set(Some((theme, p)));
     p
 }
 
+/// 系统是否允许界面动画；沿用最近一次 [`appearance`] 的结果。
+pub(crate) fn motion() -> bool {
+    match ACTIVE.get() {
+        Some((_, p)) => p.motion,
+        None => {
+            let contrast = contrast_palette();
+            contrast.is_none() && enabled(SPI_GETCLIENTAREAANIMATION) && !power_saver()
+        }
+    }
+}
+
+/// 让下一次 [`appearance`] 重新读取系统主题、高对比度与动画开关。
 pub(crate) fn refresh() {
     ACTIVE.set(None);
 }

@@ -1168,3 +1168,73 @@ fn ensure_warmup_accounts_loads_missing_or_failed_list_once() {
     assert!(!state.relist_only);
     assert!(wb.ensure_warmup_accounts(id).is_empty());
 }
+
+#[test]
+fn frozen_account_skips_auto_status_and_background_refresh_but_allows_manual_single() {
+    let mut wb = workbench();
+    wb.set_frozen_account(cn(), "a1", true);
+    let followups = load(
+        &mut wb,
+        vec![account("a1", "甲", true), account("a2", "乙", false)],
+    );
+    assert!(
+        followups
+            .iter()
+            .all(|command| command.account_id() != Some("a1")),
+        "刷新列表后不应自动查询冻结账号"
+    );
+    let request = status_request(&followups, "a2");
+    let _ = wb.apply(
+        cn(),
+        JobResult::Status {
+            request,
+            account_id: "a2".into(),
+            credits: Ok(CreditsState::Unknown),
+            checkin: Ok(CheckinState::Unknown),
+            offers: Ok(Vec::new()),
+        },
+    );
+    let background = wb.refresh_in_background(cn());
+    assert!(
+        background
+            .iter()
+            .any(|command| command.account_id() == Some("a2"))
+    );
+    assert!(
+        background
+            .iter()
+            .all(|command| command.account_id() != Some("a1"))
+    );
+    let manual = wb.auto_refresh_status(cn(), "a1");
+    assert!(
+        matches!(manual.as_slice(), [Command::Status { account_id, .. }] if account_id == "a1"),
+        "手动单次刷新冻结账号仍应发出查询"
+    );
+}
+
+#[test]
+fn freezing_does_not_change_account_order() {
+    let mut wb = workbench();
+    let order: Order = serde_json::from_str(r#"["b","a"]"#).unwrap();
+    wb.load_order(cn(), Ok(order));
+    let _ = load(
+        &mut wb,
+        vec![account("a", "甲", false), account("b", "乙", false)],
+    );
+    wb.arrange(cn());
+    let ids = |wb: &Workbench| -> Vec<String> {
+        wb.active_state()
+            .unwrap()
+            .accounts
+            .iter()
+            .map(|account| account.id.clone())
+            .collect()
+    };
+    assert_eq!(ids(&wb), ["b", "a"]);
+    wb.set_frozen_account(cn(), "b", true);
+    wb.arrange(cn());
+    assert_eq!(ids(&wb), ["b", "a"], "冻结不改变排序");
+    wb.set_frozen_account(cn(), "b", false);
+    wb.arrange(cn());
+    assert_eq!(ids(&wb), ["b", "a"], "解冻也不改变排序");
+}

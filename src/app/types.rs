@@ -27,6 +27,8 @@ pub struct PoolRow {
     pub plan_type: String,
     /// 是否参与反代。
     pub included: bool,
+    /// 已在主界面冻结，暂不参与反代。
+    pub frozen: bool,
     /// 最长窗口（通常是一周）的剩余百分比。
     pub long: Option<f64>,
     /// 次长窗口（通常是 5 小时）的剩余百分比。

@@ -3,8 +3,11 @@
 
 use super::account_order::{self, Order, OrderError, Place, State as OrderState};
 use super::types::{BusyKind, Command, GlobalBusy, Notice, NoticeKind, PlatformState};
-use crate::core::model::{Account, Edition, PlatformId, PlatformKind};
-use std::collections::BTreeMap;
+use crate::core::{
+    model::{Account, Edition, PlatformId, PlatformKind},
+    settings::ProxyRoute,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod apply;
 pub(super) mod claim_all;
@@ -86,6 +89,10 @@ pub struct Workbench {
     pub(crate) browser: super::browser::Book,
     opening_guides: std::collections::BTreeSet<PlatformId>,
     batch: Option<claim_all::Batch>,
+    /// 界面读取用的逐账号网络出口快照；只含显式设为系统代理的账号，默认直连。
+    account_proxy: BTreeMap<String, ProxyRoute>,
+    /// 已冻结账号键（`"<平台键>|<账号 id>"`）快照；由应用层从设置同步。
+    frozen: BTreeSet<String>,
 }
 
 impl Workbench {
@@ -112,6 +119,8 @@ impl Workbench {
             orders,
             opening_guides: Default::default(),
             batch: None,
+            account_proxy: BTreeMap::new(),
+            frozen: BTreeSet::new(),
             codex_query_at: None,
             active: first.unwrap_or(PlatformId::new(PlatformKind::WorkBuddy, Edition::China)),
             platforms,
@@ -178,6 +187,88 @@ impl Workbench {
     }
     pub(crate) fn order_notice(&self) -> Option<&'static str> {
         self.orders.get(&self.active).and_then(OrderState::notice)
+    }
+
+    /// 同步逐账号网络出口快照（来自设置）。
+    pub(crate) fn sync_account_proxy(&mut self, routes: &BTreeMap<String, ProxyRoute>) {
+        self.account_proxy = routes
+            .iter()
+            .filter(|(_, route)| **route != ProxyRoute::Direct)
+            .map(|(key, route)| (key.clone(), *route))
+            .collect();
+    }
+
+    /// 指定账号的网络出口；未显式配置时默认直连。
+    pub(crate) fn account_proxy_route(&self, platform: PlatformId, account_id: &str) -> ProxyRoute {
+        self.account_proxy
+            .get(&crate::core::settings::account_proxy_key(
+                platform, account_id,
+            ))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// 更新单个账号的网络出口快照（持久化由应用层负责）。
+    pub(crate) fn set_account_proxy_route(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+        route: ProxyRoute,
+    ) {
+        let key = crate::core::settings::account_proxy_key(platform, account_id);
+        if route == ProxyRoute::Direct {
+            self.account_proxy.remove(&key);
+        } else {
+            self.account_proxy.insert(key, route);
+        }
+    }
+
+    /// 同步已冻结账号快照（来自设置）。
+    pub(crate) fn sync_frozen_accounts(&mut self, keys: &BTreeSet<String>) {
+        self.frozen = keys.clone();
+    }
+
+    /// 指定账号是否已冻结；未同步或未配置时为未冻结。
+    pub(crate) fn is_frozen(&self, platform: PlatformId, account_id: &str) -> bool {
+        self.frozen
+            .contains(&crate::core::settings::frozen_account_key(
+                platform, account_id,
+            ))
+    }
+
+    /// 更新单个账号的冻结快照（持久化由应用层负责）。
+    pub(crate) fn set_frozen_account(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+        frozen: bool,
+    ) {
+        let key = crate::core::settings::frozen_account_key(platform, account_id);
+        if frozen {
+            self.frozen.insert(key);
+        } else {
+            self.frozen.remove(&key);
+        }
+    }
+
+    /// 全部冻结键快照；反代用它同步排除账号。
+    pub(crate) fn frozen_keys(&self) -> &BTreeSet<String> {
+        &self.frozen
+    }
+
+    /// 给指定平台设置一条操作反馈（覆盖旧提示）。
+    pub(crate) fn set_notice(
+        &mut self,
+        platform: PlatformId,
+        kind: NoticeKind,
+        text: impl Into<String>,
+    ) {
+        if let Some(state) = self.platforms.get_mut(&platform) {
+            state.notice = Some(Notice {
+                kind,
+                text: text.into(),
+            });
+        }
     }
     pub(super) fn begin_order(
         &mut self,
@@ -645,6 +736,7 @@ impl Workbench {
             .accounts
             .iter()
             .filter(|account| matches!(account.source, crate::core::model::AccountSource::Desktop))
+            .filter(|account| !self.is_frozen(platform, &account.id))
             .filter(|account| {
                 !state
                     .statuses

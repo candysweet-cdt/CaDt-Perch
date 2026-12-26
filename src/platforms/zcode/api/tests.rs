@@ -131,6 +131,57 @@ fn merge_combines_sources_dedupes_and_sorts_by_priority() {
 }
 
 #[test]
+fn pending_effective_at_only_when_all_active_grants_are_future() {
+    let now = SystemTime::now();
+    let soon = now + Duration::from_secs(3600);
+    let later = now + Duration::from_secs(7200);
+    let secs = |at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs().to_string();
+    let pending = json!({"data": {"plans": [
+        {"status": "active", "entitlements": [
+            {"grant_units": 100000000, "effective_at": secs(later)},
+            {"grant_units": 1000, "effective_at": secs(soon)}
+        ]}
+    ]}});
+    let at = pending_effective_at(&pending, now).expect("pending");
+    let diff = at
+        .duration_since(soon)
+        .or_else(|_| soon.duration_since(at))
+        .unwrap();
+    assert!(diff < Duration::from_secs(1));
+    let started = json!({"data": {"plans": [{"status": "active", "entitlements": [
+        {"grant_units": 3000000, "effective_at": 0}
+    ]}]}});
+    assert!(pending_effective_at(&started, now).is_none());
+    assert!(pending_effective_at(&json!({"data": {"plans": []}}), now).is_none());
+    assert!(pending_effective_at(&json!({"code": 0}), now).is_none());
+}
+
+#[test]
+fn active_offer_plan_detects_claimed_campaign_but_not_daily_start_plan() {
+    let campaign = json!({"data": {"plans": [{
+        "status": "active",
+        "plan_id": "zcode-v3-start-plan-1225-x",
+        "entitlements": [{"grant_units": 100000000, "period": "one_time"}]
+    }]}});
+    assert!(has_active_offer_plan(&campaign));
+    let daily = json!({"data": {"plans": [{
+        "status": "active",
+        "plan_id": "zcode-v3-start-plan-0817",
+        "entitlements": [
+            {"grant_units": 3000000, "period": "daily"},
+            {"grant_units": 5000000, "period": "daily"}
+        ]
+    }]}});
+    assert!(!has_active_offer_plan(&daily));
+    let expired = json!({"data": {"plans": [{
+        "status": "expired",
+        "entitlements": [{"grant_units": 1, "period": "one_time"}]
+    }]}});
+    assert!(!has_active_offer_plan(&expired));
+    assert!(!has_active_offer_plan(&json!({"code": 0})));
+}
+
+#[test]
 fn balance_sums_and_current_ids_parse() {
     let value = json!({"code": 0, "data": {"balances": [
         {"remaining_units": 1200.5, "total_units": 2000},

@@ -129,7 +129,7 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
 /// 每帧应用色板与基础间距；同时把系统动画开关映射到 egui 动画时长。
 pub(crate) fn apply(ctx: &egui::Context, p: &Palette, dark: bool, fonts: Fonts) {
     let v = visuals(p, dark);
-    let motion = system::appearance().motion;
+    let motion = system::motion();
     let body = fonts.regular(t::BODY.size);
     let caption = fonts.regular(t::CAPTION.size);
     let strong = fonts.strong(t::BODY.size);

@@ -13,12 +13,40 @@ use serde_json::{Value, json};
 use std::{
     os::windows::process::CommandExt,
     process::Command,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(25);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// 全进程所有 ZCode 请求共用的最小间隔：多账号状态刷新是并行的，
+/// 不限速会在几秒内打出几十个请求，被服务端 429 后整批账号都拿不到数据。
+const MIN_REQUEST_GAP: Duration = Duration::from_millis(280);
+/// GET 遇到 429 时的退避重试间隔（只重试一次，避免继续加压）。
+const RATE_LIMIT_BACKOFF: Duration = Duration::from_millis(1500);
+
+static REQUEST_GATE: Mutex<Option<Instant>> = Mutex::new(None);
+/// marketing/touch 的递增序号：官方客户端每次轮询都 +1，固定 seq=0 只会投递一次。
+static MARKETING_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 等待到下一个请求窗口并占位；持锁等待保证全局串行限速。
+fn acquire_request_slot() {
+    let mut last = REQUEST_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(last) = *last {
+        let due = last + MIN_REQUEST_GAP;
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+    }
+    *last = Some(Instant::now());
+}
 const ORIGIN: &str = "https://zcode.z.ai";
 const PREVIEW_PATH: &str = "/api/v1/zcode-plan/billing/preview";
 const BALANCE_PATH: &str = "/api/v1/zcode-plan/billing/balance";
@@ -96,8 +124,20 @@ fn request_json(
         Some(value) => Some(serde_json::to_vec(value).map_err(|_| FetchError::Unavailable)?),
         None => None,
     };
-    http::request(method, url, &refs(headers), payload.as_deref(), timeout)
-        .map_err(|_| FetchError::Unavailable)
+    let retryable = payload.is_none();
+    let mut attempts = 0u8;
+    loop {
+        acquire_request_slot();
+        let response = http::request(method, url, &refs(headers), payload.as_deref(), timeout)
+            .map_err(|_| FetchError::Unavailable)?;
+        // 只读 GET 被限流时退避重试一次；写请求不重试，避免重复提交。
+        if response.status == 429 && retryable && attempts == 0 {
+            attempts += 1;
+            std::thread::sleep(RATE_LIMIT_BACKOFF);
+            continue;
+        }
+        return Ok(response);
+    }
 }
 
 fn json_body(response: &Response) -> Result<Value, FetchError> {
@@ -377,12 +417,14 @@ pub(super) fn fetch_marketing_offers(
     token: &str,
     mid: Option<&str>,
 ) -> Result<Vec<ClaimOffer>, FetchError> {
-    let path = format!("{MARKETING_TOUCH_PATH}?seq=0");
+    // 与官方客户端一致：每次请求递增 seq，避免后续轮询/领取前重查拿不到同一批投递。
+    let seq = MARKETING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{MARKETING_TOUCH_PATH}?seq={seq}");
     let value = get_json(version, token, mid, &path)?;
     Ok(parse_marketing_offers(&value))
 }
 
-/// 双来源探测：任一来源成功即可；两个来源都失败才按错误上报。
+/// 双来源探测：任一来源返回活动即可；只拿到空结果时不吞掉限流/登录态错误。
 pub(super) fn fetch_offers(
     version: &str,
     token: &str,
@@ -390,19 +432,27 @@ pub(super) fn fetch_offers(
 ) -> Result<Vec<ClaimOffer>, FetchError> {
     let billing = fetch_preview_offers(version, token, mid);
     let marketing = fetch_marketing_offers(version, token, mid);
-    match (billing, marketing) {
-        (Ok(left), Ok(right)) => Ok(merge_offers(left, right)),
-        (Ok(left), Err(_)) => Ok(merge_offers(left, Vec::new())),
-        (Err(_), Ok(right)) => Ok(merge_offers(Vec::new(), right)),
-        (Err(left), Err(right)) => {
-            if left == FetchError::NeedsLogin || right == FetchError::NeedsLogin {
-                Err(FetchError::NeedsLogin)
-            } else if left == FetchError::RateLimited || right == FetchError::RateLimited {
-                Err(FetchError::RateLimited)
-            } else {
-                Err(FetchError::Unavailable)
-            }
-        }
+    let (left, right) = match (billing, marketing) {
+        (Ok(left), Ok(right)) => return Ok(merge_offers(left, right)),
+        (Ok(left), Err(error)) => (left, Some(error)),
+        (Err(error), Ok(right)) => (right, Some(error)),
+        (Err(left), Err(right)) => (Vec::new(), Some(prefer_error(left, right))),
+    };
+    if left.is_empty()
+        && let Some(error) = right
+    {
+        return Err(error);
+    }
+    Ok(merge_offers(left, Vec::new()))
+}
+
+fn prefer_error(left: FetchError, right: FetchError) -> FetchError {
+    if left == FetchError::NeedsLogin || right == FetchError::NeedsLogin {
+        FetchError::NeedsLogin
+    } else if left == FetchError::RateLimited || right == FetchError::RateLimited {
+        FetchError::RateLimited
+    } else {
+        FetchError::Unavailable
     }
 }
 
@@ -459,23 +509,123 @@ pub(super) fn parse_captcha_config(value: &Value) -> Result<CaptchaSpec, FetchEr
     Ok(spec)
 }
 
+/// 当前生效套餐里全部权益都还没到生效时间时，返回最早的生效时刻（与官方客户端
+/// `resolveStartPlanBalanceAvailability` 的 pending 判定一致）。
+pub(super) fn pending_effective_at(value: &Value, now: SystemTime) -> Option<SystemTime> {
+    let plans = value.pointer("/data/plans").and_then(Value::as_array)?;
+    let mut times = Vec::new();
+    let mut active = 0usize;
+    for plan in plans {
+        let status = plan.get("status").and_then(Value::as_str).unwrap_or("");
+        if !status.eq_ignore_ascii_case("active") {
+            continue;
+        }
+        active += 1;
+        let starts_at = plan.get("starts_at").or_else(|| plan.get("startsAt"));
+        match plan.get("entitlements").and_then(Value::as_array) {
+            Some(rows) if !rows.is_empty() => {
+                for row in rows {
+                    let raw = row
+                        .get("effective_at")
+                        .or_else(|| row.get("effectiveAt"))
+                        .or(starts_at);
+                    times.push(unix_time(raw));
+                }
+            }
+            _ => times.push(unix_time(starts_at)),
+        }
+    }
+    if active == 0 || times.is_empty() {
+        return None;
+    }
+    if times.iter().all(|at| at.is_some_and(|at| at > now)) {
+        times.into_iter().flatten().min()
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BalanceOutcome {
+    pub state: CreditsState,
+    /// 服务端已有生效中的一次性活动礼包（含在其他电脑手动领取的），用于判定“已领取”。
+    pub claimed_offer: bool,
+}
+
+/// 生效套餐中是否包含非“每日签到”型礼包（一次性/周/月等）；
+/// 每日免费的 Start Plan 权益周期是 `daily`，不算活动礼包已领取。
+pub(super) fn has_active_offer_plan(value: &Value) -> bool {
+    let Some(rows) = value.pointer("/data/plans").and_then(Value::as_array) else {
+        return false;
+    };
+    rows.iter().any(|plan| {
+        let status = plan.get("status").and_then(Value::as_str).unwrap_or("");
+        if !status.eq_ignore_ascii_case("active") {
+            return false;
+        }
+        plan.get("entitlements")
+            .and_then(Value::as_array)
+            .is_some_and(|entitlements| {
+                entitlements.iter().any(|row| {
+                    let period = row
+                        .get("period")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    !period.is_empty() && !period.eq_ignore_ascii_case("daily")
+                })
+            })
+    })
+}
+
+pub(super) fn fetch_balance(
+    version: &str,
+    token: &str,
+    mid: Option<&str>,
+) -> Result<BalanceOutcome, FetchError> {
+    let path = format!("{BALANCE_PATH}?app_version={version}");
+    let value = get_json(version, token, mid, &path)?;
+    let claimed_offer = has_active_offer_plan(&value);
+    let state = if let Some(total) = balance_remaining(&value) {
+        CreditsState::Ready(Credits {
+            total,
+            unlimited: false,
+            updated_at: SystemTime::now(),
+        })
+    } else {
+        let server_now =
+            unix_time(value.pointer("/data/server_time")).unwrap_or_else(SystemTime::now);
+        if let Some(at) = pending_effective_at(&value, server_now) {
+            CreditsState::Pending(at)
+        } else if value
+            .pointer("/data/plans")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.is_empty())
+        {
+            // 服务端明确返回空套餐列表：账号当前确实没有可用额度，按 0 展示而不是报“暂不可用”。
+            CreditsState::Ready(Credits {
+                total: 0.0,
+                unlimited: false,
+                updated_at: SystemTime::now(),
+            })
+        } else {
+            CreditsState::Unavailable(
+                "ZCode 未返回可读的套餐额度，请在客户端「设置 → 使用统计」查看。".into(),
+            )
+        }
+    };
+    Ok(BalanceOutcome {
+        state,
+        claimed_offer,
+    })
+}
+
 pub(super) fn fetch_credits(
     version: &str,
     token: &str,
     mid: Option<&str>,
 ) -> Result<CreditsState, FetchError> {
-    let path = format!("{BALANCE_PATH}?app_version={version}");
-    let value = get_json(version, token, mid, &path)?;
-    Ok(match balance_remaining(&value) {
-        Some(total) => CreditsState::Ready(Credits {
-            total,
-            unlimited: false,
-            updated_at: SystemTime::now(),
-        }),
-        None => CreditsState::Unavailable(
-            "ZCode 未返回可读的套餐额度，请在客户端「设置 → 使用统计」查看。".into(),
-        ),
-    })
+    fetch_balance(version, token, mid).map(|outcome| outcome.state)
 }
 
 pub(super) fn fetch_current_plan_ids(
