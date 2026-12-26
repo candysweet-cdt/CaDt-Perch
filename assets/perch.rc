@@ -5,8 +5,8 @@
 1 ICON "assets/perch.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,3,5,0
+PRODUCTVERSION 0,3,5,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "CandySweet"
             VALUE "FileDescription", "CaDt · 栖木"
-            VALUE "FileVersion", "0.3.0"
+            VALUE "FileVersion", "0.3.5"
             VALUE "InternalName", "cadt-perch"
             VALUE "LegalCopyright", "Copyright © 2026 CandySweet"
             VALUE "OriginalFilename", "cadt-perch.exe"
             VALUE "ProductName", "CaDt-Perch"
-            VALUE "ProductVersion", "0.3.0"
+            VALUE "ProductVersion", "0.3.5"
         END
     END
     BLOCK "VarFileInfo"

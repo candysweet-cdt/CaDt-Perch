@@ -1,9 +1,11 @@
 [package]
 name = "cadt-perch"
-version = "0.3.0"
+version = "0.3.5"
 edition = "2024"
 description = "CaDt-Perch（栖木）：多平台 AI 账号切换与每日积分领取（Windows 原生桌面端）"
 authors = ["CandySweet"]
+# 源码可用许可（非 OSI 开源）：用 license-file 指向 LICENSE，不写 license 字段。
+license-file = "LICENSE"
 
 [[bin]]
 name = "cadt-perch"
