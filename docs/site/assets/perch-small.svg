@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" stroke-linecap="round" stroke-linejoin="round">
+  <title>Perch / small optical cut</title>
+  <path d="M3 12 Q1 8 2 3 Q6 3 10 5 Q16 4 22 5 Q26 3 30 3 Q31 8 29 12 Q35 26 23 26 L9 26 Q-3 26 3 12Z" fill="#ff91ae" stroke="#50293c" stroke-width="1.6"/>
+  <path d="M4 5 L9 7 L5 10Z M28 5 L23 7 L27 10Z" fill="#fff5df"/>
+  <path d="M6 14 Q10 13 12 11 Q12 14 16 14 Q20 14 20 11 L26 14 Q29 25 16 25 Q3 25 6 14Z" fill="#fff3d5" stroke="#88415a" stroke-width="0.95"/>
+  <ellipse cx="11" cy="18.6" rx="2.1" ry="3.1" fill="#452238"/>
+  <ellipse cx="21" cy="18.6" rx="2.1" ry="3.1" fill="#452238"/>
+  <circle cx="10.4" cy="17.3" r="0.8" fill="#ffffff"/>
+  <circle cx="21.6" cy="17.3" r="0.8" fill="#ffffff"/>
+  <path d="M15 21 Q16 22.5 17 21" stroke="#a03a52" stroke-width="1" fill="none"/>
+  <ellipse cx="16" cy="5.7" rx="4" ry="3.6" fill="#ff981f" stroke="#7b3b32" stroke-width="1.35"/>
+  <path d="M16 3 Q12 4 12 0.6 Q15 0.3 16 3Z" fill="#267a49"/>
+  <path d="M5 27 Q16 29 26 27" stroke="#174c43" fill="none" stroke-width="3.8"/>
+  <path d="M24 28 Q24 23 30 23 Q29 28 24 28Z" fill="#9dcc72" stroke="#174c43" stroke-width="1"/>
+  <circle cx="11" cy="27" r="2.2" fill="#fff8d9" stroke="#633447" stroke-width="1"/>
+  <circle cx="21" cy="27" r="2.2" fill="#fff8d9" stroke="#633447" stroke-width="1"/>
+</svg>
