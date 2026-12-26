@@ -932,6 +932,41 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Responses 的 usage → OpenAI Chat usage：保留缓存与推理 token 细节，
+/// 与参考实现（codex-tools `build_openai_usage`）一致，便于下游客户端统计真实用量。
+fn chat_usage(usage: &Value) -> Value {
+    let input = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input + output);
+    let mut mapped = json!({
+        "prompt_tokens": input,
+        "completion_tokens": output,
+        "total_tokens": total,
+    });
+    if let Some(cached) = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+    {
+        mapped["prompt_tokens_details"] = json!({"cached_tokens": cached});
+    }
+    if let Some(reasoning) = usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+    {
+        mapped["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
+    }
+    mapped
+}
+
 fn random_id(prefix: &str) -> String {
     let suffix = secret::random_hex(12).unwrap_or_else(|_| format!("{:x}", now_secs()));
     format!("{prefix}{suffix}")
@@ -1069,11 +1104,7 @@ impl Translator {
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
         });
         if let Some(usage) = usage {
-            chunk["usage"] = json!({
-                "prompt_tokens": usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                "completion_tokens": usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-                "total_tokens": usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-            });
+            chunk["usage"] = chat_usage(usage);
         }
         format!("data: {chunk}\n\n")
     }
@@ -1459,10 +1490,12 @@ impl Translator {
                 match self.kind {
                     Downstream::Chat => {
                         let finish = if self.saw_tool { "tool_calls" } else { "stop" };
+                        // 下游用量统计依赖流里带 usage；上游把它放在 response.completed 的 response 对象里，
+                        // 终态块不带就会让客户端把这条记录当成 usage=null（codex-tools 同样在终态块带 usage）。
+                        let usage = response.get("usage").filter(|value| value.is_object());
                         format!(
-                            "{}{}",
-                            self.chat_chunk("", Some(finish)),
-                            "data: [DONE]\n\n"
+                            "{}data: [DONE]\n\n",
+                            self.chat_delta(json!({}), Some(finish), usage)
                         )
                     }
                     Downstream::Anthropic => self.anthropic_terminal(response, None),
@@ -1491,10 +1524,10 @@ impl Translator {
                 }
                 match self.kind {
                     Downstream::Chat => {
+                        let usage = response.get("usage").filter(|value| value.is_object());
                         format!(
-                            "{}{}",
-                            self.chat_chunk("", Some("length")),
-                            "data: [DONE]\n\n"
+                            "{}data: [DONE]\n\n",
+                            self.chat_delta(json!({}), Some("length"), usage)
                         )
                     }
                     Downstream::Anthropic => self.anthropic_terminal(response, Some("max_tokens")),
@@ -1570,15 +1603,25 @@ impl Translator {
                 } else {
                     "stop"
                 };
+                let usage = self
+                    .completed
+                    .as_ref()
+                    .and_then(|completed| completed.raw.as_ref())
+                    .and_then(|raw| raw.get("usage"))
+                    .filter(|value| value.is_object())
+                    .map(chat_usage)
+                    .unwrap_or_else(|| {
+                        json!({
+                            "prompt_tokens": self.input_tokens,
+                            "completion_tokens": self.output_tokens,
+                            "total_tokens": self.input_tokens + self.output_tokens
+                        })
+                    });
                 json!({
                     "id": self.id, "object": "chat.completion",
                     "created": self.created, "model": self.model,
                     "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-                    "usage": {
-                        "prompt_tokens": self.input_tokens,
-                        "completion_tokens": self.output_tokens,
-                        "total_tokens": self.input_tokens + self.output_tokens
-                    }
+                    "usage": usage
                 })
                 .to_string()
             }
@@ -1716,7 +1759,7 @@ mod tests {
 
     #[test]
     fn sse_parser_handles_split_chunks_and_translator_builds_responses() {
-        let raw = b"event: response.output_text.delta\ndata: {\"delta\":\"\xe4\xbd\xa0\"}\n\nevent: response.completed\ndata: {\"response\":{\"id\":\"resp-1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n";
+        let raw = b"event: response.output_text.delta\ndata: {\"delta\":\"\xe4\xbd\xa0\"}\n\nevent: response.completed\ndata: {\"response\":{\"id\":\"resp-1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":5}}}}\n\n";
         let mut parser = SseParser::default();
         let mut events = Vec::new();
         for chunk in raw.chunks(7) {
@@ -1734,6 +1777,24 @@ mod tests {
         assert!(out.contains("\"content\":\"你\""));
         assert!(out.contains("\"finish_reason\":\"stop\""));
         assert!(out.ends_with("data: [DONE]\n\n"));
+        // 流式 Chat 的终态块必须带回 usage，否则下游客户端只能记到 null。
+        let terminal = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|chunk| {
+                chunk
+                    .pointer("/choices/0/finish_reason")
+                    .is_some_and(|value| !value.is_null())
+            })
+            .expect("终态块");
+        assert_eq!(terminal["usage"]["prompt_tokens"], 12);
+        assert_eq!(terminal["usage"]["completion_tokens"], 3);
+        assert_eq!(terminal["usage"]["total_tokens"], 15);
+        assert_eq!(
+            terminal["usage"]["prompt_tokens_details"]["cached_tokens"],
+            5
+        );
         let completed = translator.completed.as_ref().unwrap();
         assert_eq!((completed.input_tokens, completed.output_tokens), (12, 3));
 
