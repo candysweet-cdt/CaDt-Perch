@@ -6,6 +6,8 @@ use super::App;
 /// 设置页一次渲染所需的追加设置。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct More {
+    /// 界面外观主题（跟随系统 / 浅色 / 深色）。
+    pub theme: crate::core::settings::ThemeChoice,
     pub reminders: bool,
     pub reminder_time: String,
     pub autostart: bool,
@@ -16,6 +18,7 @@ pub(crate) struct More {
 impl App {
     pub(crate) fn settings_more(&self) -> More {
         More {
+            theme: self.settings.theme,
             reminders: self.settings.reminders,
             reminder_time: self.settings.reminder_time.clone(),
             autostart: self.settings.autostart,

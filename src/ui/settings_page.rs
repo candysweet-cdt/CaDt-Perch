@@ -2,13 +2,72 @@
 //! 只呈现标题、开关与一行状态；渲染帧只发出 UiEvent，读写与持久化由应用层完成。
 
 use super::{
-    settings_rows::{divider, section, toggle_row},
+    segmented,
+    settings_rows::{content_row, divider, section, toggle_row},
     theme::Fonts,
     tokens::{self as t, Palette},
     widgets,
     workbench::UiEvent,
 };
-use eframe::egui::{self, ScrollArea, Ui};
+use crate::core::settings::ThemeChoice;
+use eframe::egui::{self, Align, Layout, ScrollArea, Ui};
+
+/// 外观主题分段选项：(设置值，可见文案，读屏名称)。
+const THEME_OPTIONS: [(ThemeChoice, &str, &str); 3] = [
+    (ThemeChoice::System, "跟随系统", "外观主题：跟随系统"),
+    (ThemeChoice::Light, "浅色", "外观主题：浅色"),
+    (ThemeChoice::Dark, "深色", "外观主题：深色"),
+];
+
+fn theme_title(ui: &mut Ui, p: &Palette, fonts: Fonts) {
+    ui.label(widgets::rich(
+        "外观主题",
+        fonts.regular(t::BODY.size),
+        p.text.color32(),
+    ));
+}
+
+fn theme_control(
+    ui: &mut Ui,
+    p: &Palette,
+    fonts: Fonts,
+    selected: usize,
+    events: &mut Vec<UiEvent>,
+) {
+    let options: Vec<(&str, String)> = THEME_OPTIONS
+        .iter()
+        .map(|(_, label, name)| (*label, (*name).to_owned()))
+        .collect();
+    if let Some(next) = segmented::show(ui, p, fonts, "settings-theme", &options, selected, true) {
+        events.push(UiEvent::SetTheme(THEME_OPTIONS[next].0));
+    }
+}
+
+/// 主题选择行：左侧标题、右侧分段控件；页面太窄时控件换到下一行，避免互相挤压或溢出。
+fn theme_row(
+    ui: &mut Ui,
+    p: &Palette,
+    fonts: Fonts,
+    current: ThemeChoice,
+    events: &mut Vec<UiEvent>,
+) {
+    let selected = THEME_OPTIONS
+        .iter()
+        .position(|(theme, _, _)| *theme == current)
+        .unwrap_or(0);
+    // 三段分段控件约 264 DIP，加上标题与内边距需要约 360 DIP。
+    if ui.available_width() >= 360.0 {
+        content_row(ui, 48.0, |ui| {
+            theme_title(ui, p, fonts);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme_control(ui, p, fonts, selected, events);
+            });
+        });
+    } else {
+        content_row(ui, 36.0, |ui| theme_title(ui, p, fonts));
+        content_row(ui, 44.0, |ui| theme_control(ui, p, fonts, selected, events));
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
@@ -33,6 +92,8 @@ pub(crate) fn show(
             ));
 
             section(ui, p, fonts, "隐私与显示", |ui| {
+                theme_row(ui, p, fonts, more.theme, events);
+                divider(ui, p);
                 let mask_note = if mask_contacts {
                     ("邮箱、手机号与账号 ID 打码显示", p.secondary.color32())
                 } else {
@@ -176,6 +237,10 @@ mod tests {
         for needle in [
             "设置",
             "隐私与显示",
+            "外观主题",
+            "跟随系统",
+            "浅色",
+            "深色",
             "隐藏账号联系方式",
             "邮箱、手机号与账号 ID 打码显示",
             "切号时保留本地会话",
@@ -212,7 +277,88 @@ mod tests {
     #[test]
     fn narrow_width_keeps_text_inside_the_page() {
         let (texts, _, right) = render(true, true, None, 328.0);
+        assert!(texts.iter().any(|text| text == "外观主题"));
+        assert!(texts.iter().any(|text| text == "跟随系统"));
         assert!(texts.iter().any(|text| text == "隐藏账号联系方式"));
         assert!(right <= 328.0, "窄窗下文字溢出：{right}");
+    }
+
+    /// 渲染一帧设置页，返回事件和「深色」分段的中心位置。
+    fn frame(
+        ctx: &Context,
+        input: Vec<egui::Event>,
+        more: &More,
+    ) -> (Vec<UiEvent>, Option<egui::Pos2>) {
+        fn find(shape: &Shape, center: &mut Option<egui::Pos2>) {
+            match shape {
+                Shape::Text(text) if text.galley.job.text == "深色" => {
+                    *center = Some(text.visual_bounding_rect().center());
+                }
+                Shape::Vec(parts) => {
+                    for part in parts {
+                        find(part, center);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut events = Vec::new();
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 900.0),
+                )),
+                events: input,
+                ..Default::default()
+            },
+            |ui| {
+                show(
+                    ui,
+                    &t::LIGHT,
+                    fonts(),
+                    true,
+                    false,
+                    None,
+                    more,
+                    None,
+                    &mut events,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let mut center = None;
+        for clipped in &out.shapes {
+            find(&clipped.shape, &mut center);
+        }
+        (events, center)
+    }
+
+    #[test]
+    fn choosing_a_theme_emits_the_picked_choice() {
+        let ctx = Context::default();
+        let more = More::default();
+        let (_, center) = frame(&ctx, vec![], &more);
+        let pos = center.expect("应绘制「深色」分段");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut picked = Vec::new();
+        for input in [
+            vec![],
+            vec![egui::Event::PointerMoved(pos), button(true)],
+            vec![button(false)],
+        ] {
+            picked.extend(frame(&ctx, input, &more).0);
+        }
+        assert!(
+            picked
+                .iter()
+                .any(|event| matches!(event, UiEvent::SetTheme(ThemeChoice::Dark))),
+            "点击深色应发出 SetTheme(Dark)"
+        );
     }
 }
