@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>文档 · 栖木 CaDt-Perch</title>
+  <meta name="description" content="栖木 CaDt-Perch 使用文档：桌面界面、命令行与终端界面三种操作方式，账号切换、每日积分领取、定时任务与通用约定。">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" type="image/svg+xml" href="../assets/perch-small.svg">
+  <link rel="stylesheet" href="../site.css">
+  <link rel="stylesheet" href="../docs.css">
+  <script>
+    // 在首帧前恢复上次选择的深浅主题，避免闪烁；默认浅色。
+    try {
+      var savedTheme = window.localStorage.getItem('perch-theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+
+  <header class="header">
+    <div class="wrap nav">
+      <a class="brand" href="../">
+        <img alt="" src="../assets/perch-small.svg" width="32" height="32">
+        <span class="brand-name">栖木<span class="brand-latin">CaDt-Perch</span></span>
+      </a>
+      <nav class="nav-links" aria-label="站内导航">
+        <a href="../#features">功能</a>
+        <a href="../#platforms">平台</a>
+        <a href="./" aria-current="page" class="is-active">文档</a>
+        <a href="../#download">下载</a>
+        <a href="../#faq">常见问题</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="theme-toggle" type="button" aria-label="切换到深色模式" aria-pressed="false" title="切换到深色模式">
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg>
+        </button>
+        <a class="nav-repo" href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>
+        <a class="nav-download" href="../#download">
+          下载
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero" id="top" aria-labelledby="page-title">
+      <div class="wrap">
+        <p class="pill-tag">文档 · DOCS</p>
+        <h1 id="page-title">把栖木用起来<span class="latin">Documentation</span></h1>
+        <p class="docs-deck">三种操作方式，同一份本机账号库：桌面界面负责日常点选与配置，命令行负责脚本与自动化，终端界面负责不离开键盘的快速切换。按你顺手的那种开始。</p>
+        <p class="docs-meta"><span>适用 Windows 10 / 11（x64）</span><span class="sep" aria-hidden="true">·</span><span>单个 EXE，免安装</span><span class="sep" aria-hidden="true">·</span><span>数据留在本机</span></p>
+      </div>
+    </section>
+
+    <div class="wrap docs-layout">
+      <details class="docs-nav" open>
+        <summary>文档导航</summary>
+        <nav aria-label="文档导航">
+          <p class="docs-nav-heading">文档</p>
+          <ul>
+            <li><a href="./" aria-current="page">概览</a></li>
+            <li><a href="gui/">桌面界面</a></li>
+            <li><a href="cli/">命令行</a></li>
+            <li><a href="tui/">终端界面</a></li>
+          </ul>
+          <p class="docs-nav-heading">本页</p>
+          <ul class="docs-nav-toc">
+            <li><a href="#interfaces">三种界面</a></li>
+            <li><a href="#quick-start">快速开始</a></li>
+            <li><a href="#choose">选择合适的界面</a></li>
+            <li><a href="#conventions">通用约定</a></li>
+            <li><a href="#security">数据与安全</a></li>
+            <li><a href="#resources">更多资源</a></li>
+          </ul>
+        </nav>
+      </details>
+
+      <article class="docs-prose prose">
+        <section id="interfaces" aria-labelledby="interfaces-title">
+          <h2 id="interfaces-title">三种界面</h2>
+          <p class="prose-lead">它们读写同一个 <code>%USERPROFILE%\.cadt-perch</code>：在桌面界面导入的账号，命令行和终端界面立刻能看到；命令行改了别名，主窗口刷新后同步。</p>
+          <div class="docs-cards">
+            <a class="doc-card" href="gui/">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v5"/></svg>
+              </span>
+              <h3>桌面界面<small>GUI</small></h3>
+              <p>双击 <code>cadt-perch.exe</code> 打开主窗口。账号管理、切换、领取、定时任务、设置与通知区域常驻都在这里。</p>
+              <span class="doc-card-link">阅读桌面界面指南 →</span>
+            </a>
+            <a class="doc-card" href="cli/">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/></svg>
+              </span>
+              <h3>命令行<small>CLI</small></h3>
+              <p>在终端或脚本里直接调用子命令：<code>list</code>、<code>status</code>、<code>claim</code>、<code>switch</code>、<code>detect</code>、<code>usage</code>、<code>history</code> 与 <code>account</code> 分组，只读查询支持 <code>--json</code>。</p>
+              <span class="doc-card-link">查阅命令行参考 →</span>
+            </a>
+            <a class="doc-card" href="tui/">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 8 2 2-2 2M12 14h5M12 9h5"/></svg>
+              </span>
+              <h3>终端界面<small>TUI</small></h3>
+              <p><code>cadt-perch.exe tui</code> 在终端里按平台分组浏览账号：方向键选择、<kbd>Enter</kbd> 切换、<kbd>c</kbd> 领取、<kbd>r</kbd> 刷新。</p>
+              <span class="doc-card-link">阅读终端界面指南 →</span>
+            </a>
+          </div>
+        </section>
+
+        <section id="quick-start" aria-labelledby="quick-start-title">
+          <h2 id="quick-start-title">快速开始</h2>
+          <ol class="steps-num">
+            <li><strong>下载并运行。</strong>从 <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases">GitHub Releases</a> 或 <a href="https://gitee.com/candysweet-cdt/CaDt-Perch/releases">Gitee Releases</a> 取最新的 <code>cadt-perch.exe</code>，双击打开。不写注册表、不装服务，不需要管理员权限。</li>
+            <li><strong>收录第一个账号。</strong>目标客户端先登录一次；在栖木左侧选平台与区服，点「导入当前账号」。需要第二个账号时点「添加账号」，在客户端完成登录后刷新列表。</li>
+            <li><strong>切换或领取。</strong>选中账号点「切换并启动」换号；点「领取积分」或表头的「一键领取」收今天的积分。想每天自动领，去「定时任务」页加一条规则。</li>
+            <li><strong>试试命令行。</strong>打开终端，<code>cadt-perch.exe list</code> 查看账号，<code>cadt-perch.exe claim --all</code> 领取全部可领账号；<code>cadt-perch.exe --help</code> 看全部子命令。</li>
+          </ol>
+          <div class="callout">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+            <div>
+              <p>切换、添加、解绑前请先保存工作并退出客户端。除「关闭并切换」外，栖木不会强制结束进程。</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="choose" aria-labelledby="choose-title">
+          <h2 id="choose-title">选择合适的界面</h2>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="三种界面对照表">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">对比项</th><th scope="col">桌面界面</th><th scope="col">命令行</th><th scope="col">终端界面</th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row">启动方式</th><td>双击 <code>cadt-perch.exe</code></td><td><code>cadt-perch.exe &lt;子命令&gt;</code></td><td><code>cadt-perch.exe tui</code></td></tr>
+                <tr><th scope="row">适合</th><td>日常使用、首次配置、定时任务与设置</td><td>脚本、计划任务、自动化</td><td>不离开键盘，快速浏览、切换与领取</td></tr>
+                <tr><th scope="row">账号切换</th><td><span class="yes">支持</span></td><td><code>switch</code></td><td><kbd>Enter</kbd></td></tr>
+                <tr><th scope="row">领取积分</th><td>单个 / 一键 / 定时</td><td><code>claim</code>（带验证码的套餐除外）</td><td><kbd>c</kbd></td></tr>
+                <tr><th scope="row">添加 / 重命名 / 解绑 / 冻结</th><td><span class="yes">支持</span></td><td><code>account</code> 分组</td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row">定时任务、设置、整库备份</th><td><span class="yes">支持</span></td><td><span class="no">—</span></td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row">机器可读输出</th><td><span class="no">—</span></td><td><code>--json</code>（只读查询）</td><td><span class="no">—</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="conventions" aria-labelledby="conventions-title">
+          <h2 id="conventions-title">通用约定</h2>
+          <p>不管用哪种界面，平台都用同一组取值标识，账号都按列表顺序编号。桌面界面里它们是左侧栏的平台与区服；命令行里是 <code>--platform</code> 的值与 <code>&lt;平台&gt;</code> 参数；终端界面里是每组的标题。</p>
+          <h3 id="platform-keys">平台取值</h3>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="平台取值表">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">取值</th><th scope="col">平台</th><th scope="col">区服</th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row"><code>workbuddy-cn</code></th><td>WorkBuddy</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>workbuddy-intl</code></th><td>WorkBuddy</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>zcode-cn</code></th><td>ZCode</td><td>单一客户端（多登录入口）</td></tr>
+                <tr><th scope="row"><code>qoder-cn</code></th><td>Qoder</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>qoder-intl</code></th><td>Qoder</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>minimax-cn</code></th><td>MiniMax Code</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>minimax-intl</code></th><td>MiniMax Code</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>codex-intl</code></th><td>Codex</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>antigravity-intl</code></th><td>Antigravity</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>claude-intl</code></th><td>Claude</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>zhipu-qingyan-cn</code></th><td>智谱清言</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>trae-cn</code></th><td>TRAE</td><td>中国版</td></tr>
+                <tr><th scope="row"><code>doubao-work-cn</code></th><td>豆包工作</td><td>国内版</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3 id="account-refs">账号定位</h3>
+          <p>命令行里指定一个账号有三种写法：序号（<code>list</code> 输出里的编号，从 1 开始）、别名全称、或能唯一匹配的别名前缀，大小写不敏感。前缀匹配到多个账号时会提示改用序号。只有客户端登录账号参与编号，CLI 独立配置不算在内。详见<a href="cli/#conventions">命令行 · 全局约定</a>。</p>
+        </section>
+
+        <section id="security" aria-labelledby="security-title">
+          <h2 id="security-title">数据与安全</h2>
+          <ul>
+            <li>账号库、设置与定时任务都保存在 <code>%USERPROFILE%\.cadt-perch</code>；凭据经 Windows DPAPI 加密，只有保存它的 Windows 账户能解开。</li>
+            <li>凭据不进日志、不进错误提示、不发往非授权地址。命令行 <code>--json</code> 只含平台、别名、按设置脱敏的联系方式与状态，不含账号内部标识。</li>
+            <li>所有第三方接口都是逆向得到的非官方协议：读不到时显示「暂不可用」或手动指引，<strong>账号切换不受影响</strong>。</li>
+          </ul>
+          <div class="callout callout-warn">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 20h18L12 4Z"/><path d="M12 10v4M12 17h.01"/></svg>
+            <div>
+              <p><strong>两类导出文件的区别。</strong>「导出账号（含凭据）」与命令行 <code>account export</code> 生成的是<strong>明文</strong>文件，拿到的人可以直接登录；设置页的整库备份 <code>.cadt-backup</code> 才是加密的，口令只由你保管，忘记无法解开。</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="resources" aria-labelledby="resources-title">
+          <h2 id="resources-title">更多资源</h2>
+          <ul>
+            <li><a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/README.md">README</a>：功能全貌、平台支持表、从源码构建与已知限制。</li>
+            <li><a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">更新日志</a>：每个版本改了什么。</li>
+            <li><a href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>与 <a href="https://gitee.com/candysweet-cdt/CaDt-Perch">Gitee 镜像</a>：源码、Issue 与 Releases。</li>
+            <li>首页的<a href="../#platforms">平台支持表</a>与<a href="../#faq">常见问题</a>。</li>
+          </ul>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-main">
+      <div class="footer-intro">
+        <a class="footer-brand" href="../">
+          <img alt="" src="../assets/perch-small.svg" width="32" height="32">
+          <span class="footer-name">栖木 <span>CaDt-Perch</span></span>
+        </a>
+        <p>多平台 AI 账号的栖木 · 单文件 Windows 桌面端</p>
+      </div>
+      <nav class="footer-nav" aria-label="页脚导航">
+        <div class="footer-col">
+          <span class="footer-heading">文档</span>
+          <a href="./" aria-current="page">概览</a>
+          <a href="gui/">桌面界面</a>
+          <a href="cli/">命令行</a>
+          <a href="tui/">终端界面</a>
+        </div>
+        <div class="footer-col">
+          <span class="footer-heading">站内</span>
+          <a href="../#features">功能</a>
+          <a href="../#platforms">平台支持</a>
+          <a href="../#download">下载</a>
+          <a href="../#faq">常见问题</a>
+        </div>
+        <div class="footer-col">
+          <span class="footer-heading">项目</span>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases">GitHub Releases</a>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">更新日志</a>
+        </div>
+        <div class="footer-col footer-col-main">
+          <span class="footer-heading">CandySweet</span>
+          <a class="back-main" href="https://www.candysweet.top/">
+            <span class="back-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></svg>
+            </span>
+            <span class="back-text">
+              <strong>返回主站</strong>
+              <small>www.candysweet.top</small>
+            </span>
+          </a>
+        </div>
+      </nav>
+    </div>
+    <div class="wrap footer-base">
+      <span>Copyright © 2026 OraSkyC · CandySweet</span>
+      <span>MITNC-1.1</span>
+      <a class="to-top" href="#top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6m0 0-5 5m5-5 5 5"/></svg>
+        返回顶部
+      </a>
+    </div>
+    <div class="footer-mark" aria-hidden="true">PERCH</div>
+  </footer>
+
+  <script src="../docs.js"></script>
+</body>
+</html>

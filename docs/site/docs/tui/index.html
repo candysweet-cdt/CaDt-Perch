@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>终端界面 · 栖木文档</title>
+  <meta name="description" content="栖木 CaDt-Perch 终端界面（tui）使用指南：按键、切换确认流程、领取、刷新、滚动与限制，以及改用命令行或主窗口的场景。">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" type="image/svg+xml" href="../../assets/perch-small.svg">
+  <link rel="stylesheet" href="../../site.css">
+  <link rel="stylesheet" href="../../docs.css">
+  <script>
+    // 在首帧前恢复上次选择的深浅主题，避免闪烁；默认浅色。
+    try {
+      var savedTheme = window.localStorage.getItem('perch-theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+
+  <header class="header">
+    <div class="wrap nav">
+      <a class="brand" href="../../">
+        <img alt="" src="../../assets/perch-small.svg" width="32" height="32">
+        <span class="brand-name">栖木<span class="brand-latin">CaDt-Perch</span></span>
+      </a>
+      <nav class="nav-links" aria-label="站内导航">
+        <a href="../../#features">功能</a>
+        <a href="../../#platforms">平台</a>
+        <a href="../" class="is-active">文档</a>
+        <a href="../../#download">下载</a>
+        <a href="../../#faq">常见问题</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="theme-toggle" type="button" aria-label="切换到深色模式" aria-pressed="false" title="切换到深色模式">
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg>
+        </button>
+        <a class="nav-repo" href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>
+        <a class="nav-download" href="../../#download">
+          下载
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero" id="top" aria-labelledby="page-title">
+      <div class="wrap">
+        <p class="pill-tag">文档 · 终端界面 · TUI</p>
+        <h1 id="page-title">终端界面<span class="latin">TUI</span></h1>
+        <p class="docs-deck"><code>cadt-perch.exe tui</code> 在终端里按平台分组列出全部桌面账号：方向键选择、<kbd>Enter</kbd> 两次确认切换、<kbd>c</kbd> 领取所在平台、<kbd>r</kbd> 刷新。额度与签到在后台边查边画。</p>
+        <p class="docs-meta"><span>对应 v0.3.5</span><span class="sep" aria-hidden="true">·</span><span>不支持 <code>--json</code></span><span class="sep" aria-hidden="true">·</span><span>需在真实终端中运行</span></p>
+      </div>
+    </section>
+
+    <div class="wrap docs-layout">
+      <details class="docs-nav" open>
+        <summary>文档导航</summary>
+        <nav aria-label="文档导航">
+          <p class="docs-nav-heading">文档</p>
+          <ul>
+            <li><a href="../">概览</a></li>
+            <li><a href="../gui/">桌面界面</a></li>
+            <li><a href="../cli/">命令行</a></li>
+            <li><a href="./" aria-current="page">终端界面</a></li>
+          </ul>
+          <p class="docs-nav-heading">本页</p>
+          <ul class="docs-nav-toc">
+            <li><a href="#start">启动</a></li>
+            <li><a href="#layout">界面一览</a></li>
+            <li><a href="#keys">按键</a></li>
+            <li><a href="#flow">操作流程</a></li>
+            <li><a href="#status">状态与刷新</a></li>
+            <li><a href="#scroll">滚动与小窗口</a></li>
+            <li><a href="#limits">限制与替代</a></li>
+            <li><a href="#faq">常见问题</a></li>
+          </ul>
+        </nav>
+      </details>
+
+      <article class="docs-prose prose">
+        <section id="start" aria-labelledby="start-title">
+          <h2 id="start-title">启动</h2>
+          <div class="code">
+            <div class="code-label">命令</div>
+            <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe tui</code></pre>
+          </div>
+          <ul>
+            <li>不接受任何选项，也不支持全局选项 <code>--json</code>：它是交互界面，不产出结果文档。</li>
+            <li>要在真实的控制台窗口里运行。栖木会切换控制台的输入模式来读取按键；标准输入不是控制台（比如接了管道）时提示「无法读取按键：请在终端里运行 tui。」并以退出码 1 结束。</li>
+            <li>启动后先读取全部平台的桌面账号、探测各客户端是否在运行，然后在后台逐个查询额度与签到。</li>
+            <li>按 <kbd>Esc</kbd> 或 <kbd>q</kbd> 退出；退出时清屏并恢复控制台原来的输入模式。</li>
+          </ul>
+        </section>
+
+        <section id="layout" aria-labelledby="layout-title">
+          <h2 id="layout-title">界面一览</h2>
+          <figure class="doc-figure">
+            <pre class="tui-shot" tabindex="0" role="region" aria-label="终端界面示意：按平台分组的账号列表，光标在第二个账号上，页脚显示切换确认提示"><span class="t-title">CaDt · 栖木</span>
+↑/↓ 选择 · Enter 切换并启动（再按一次确认） · c 领取所在平台 · r 刷新 · Esc/q 退出
+
+workbuddy-cn<span class="t-dim">（客户端运行中，切换时会先关闭）</span>
+    工作  <span class="t-dim">[当前]</span>
+    积分 1175.92；今日签到：已领取
+  <span class="t-cursor">›</span> 备用
+    积分 320.00；今日签到：<span class="t-ok">可领取</span>
+codex-intl
+    日常  <span class="t-warn">[已冻结]</span>
+    5 小时窗口：剩余 80%
+    周窗口：剩余 50%；今日签到：暂不可用
+
+
+再按一次 Enter 确认切换到「备用」（会先关闭正在运行的客户端，请先在客户端保存工作）；按 Esc 取消。</pre>
+            <figcaption>终端界面示意，账号与读数均为合成演示数据。</figcaption>
+          </figure>
+          <h3 id="layout-header">表头</h3>
+          <ul>
+            <li>第 1 行是标题「CaDt · 栖木」；列表比窗口高、正在滚动时变成「CaDt · 栖木 · 列表第 a–b 行，共 n 行」。</li>
+            <li>栖木主程序正在运行时多一行「提示：栖木主程序正在运行，切换后请在主窗口刷新。」</li>
+            <li>最后一行是快捷键提示。</li>
+          </ul>
+          <h3 id="layout-list">列表</h3>
+          <ul>
+            <li>按平台分组，每组第一行是平台取值（如 <code>workbuddy-cn</code>）；该客户端正在运行时后缀「（客户端运行中，切换时会先关闭）」。</li>
+            <li>每个账号占一行名字，后面跟若干行状态。<code>›</code> 是光标；<code>[当前]</code> 表示客户端此刻登录的就是它；<code>[已冻结]</code> 表示冻结账号（批量领取会跳过，但仍可手动切换）。</li>
+            <li>名字是别名；没有别名时是按设置脱敏后的联系方式。</li>
+            <li>状态行与主窗口同口径：积分型额度一行「积分 1175.92」；窗口型额度每个窗口单独一行；末尾是「今日签到：可领取 / 已领取 / 暂不可用 / 未查询」，有可领活动套餐时再附「可领活动套餐 N 个」。还没查完时显示「查询中…」。</li>
+            <li>一个桌面账号都没有时显示「还没有保存任何桌面账号。」。</li>
+          </ul>
+          <h3 id="layout-footer">页脚</h3>
+          <ul>
+            <li>账号库读取失败的平台，每个一行「平台：读取失败：原因」。</li>
+            <li>切换确认提示，以及最近一次操作的结果消息（领取结果逐行显示在这里）。</li>
+          </ul>
+        </section>
+
+        <section id="keys" aria-labelledby="keys-title">
+          <h2 id="keys-title">按键</h2>
+          <p>只认按键按下，不认松开；其余按键没有作用。</p>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="终端界面按键表">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">按键</th><th scope="col">作用</th><th scope="col">说明</th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row"><kbd>↑</kbd><span class="key-sep" aria-hidden="true">/</span><kbd>↓</kbd></th><td>移动光标</td><td>到头循环；移动时取消尚未确认的切换</td></tr>
+                <tr><th scope="row"><kbd>Enter</kbd></th><td>切换并启动</td><td>第一次进入确认，第二次执行。光标已在当前账号上时只提示「已经是当前账号」</td></tr>
+                <tr><th scope="row"><kbd>c</kbd></th><td>领取</td><td>领取光标所在平台的全部可领账号，口径同 <code>claim &lt;平台&gt; --all</code></td></tr>
+                <tr><th scope="row"><kbd>r</kbd></th><td>刷新</td><td>重新读取账号列表并再查一轮额度与签到</td></tr>
+                <tr><th scope="row"><kbd>Esc</kbd></th><td>取消 / 退出</td><td>有确认提示时取消确认，否则退出</td></tr>
+                <tr><th scope="row"><kbd>q</kbd></th><td>退出</td><td>立即退出</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="flow" aria-labelledby="flow-title">
+          <h2 id="flow-title">操作流程</h2>
+          <h3 id="flow-switch">切换账号</h3>
+          <ol>
+            <li>用 <kbd>↑</kbd><kbd>↓</kbd> 移到目标账号，按 <kbd>Enter</kbd>。页脚出现「再按一次 Enter 确认切换到「…」（请先在客户端保存工作）；按 Esc 取消。」</li>
+            <li>再按 <kbd>Enter</kbd> 执行。客户端正在运行时按「关闭并切换」处理——终端界面没有 <code>--close</code> 开关，确认提示里会写明「会先关闭正在运行的客户端」。</li>
+            <li>结果显示在页脚：「已为「…」请求启动，请在客户端核对登录。」或失败原因。切换后列表自动重新读取，「当前」标记随之更新，光标尽量停在同一个账号上。</li>
+          </ol>
+          <h3 id="flow-claim">领取积分</h3>
+          <ul>
+            <li>按 <kbd>c</kbd> 对光标所在平台执行批量领取：先查今日签到状态，只提交「可领取」的账号；冻结账号跳过；平台要求限流时停止该平台剩余账号。</li>
+            <li>结果逐行显示在页脚，例如「workbuddy-cn · 备用：已领取」「workbuddy-cn · 日常：已跳过（已冻结）」；随后自动重新读取列表。</li>
+            <li>ZCode 带验证码的活动套餐不在这里领取，请到主窗口。</li>
+          </ul>
+          <h3 id="flow-refresh">刷新</h3>
+          <p>按 <kbd>r</kbd> 重新读取账号列表并重新查询。页脚先显示「已重新读取，正在查询额度与签到…」，全部查完后自动撤掉。</p>
+        </section>
+
+        <section id="status" aria-labelledby="status-title">
+          <h2 id="status-title">状态与刷新</h2>
+          <ul>
+            <li>启动与每次刷新后，所有账号的状态在后台并行查询，查完一个画一个；没查完的显示「查询中…」。</li>
+            <li>每轮查询带批次号：切换或刷新之后，上一轮迟到的结果不会落到新列表上。</li>
+            <li>主程序在运行时顶部有提示。命令行与主程序之间只有各平台自己的文件锁，切换完成后请在主窗口刷新。</li>
+            <li>「暂不可用（原因）」「需重新登录」「待生效」「未查询」都是查到的状态，不是 0 分，也不是查询失败。</li>
+          </ul>
+        </section>
+
+        <section id="scroll" aria-labelledby="scroll-title">
+          <h2 id="scroll-title">滚动与小窗口</h2>
+          <ul>
+            <li>表头与页脚固定，列表随光标滚动；光标所在账号的名字行和状态行尽量整块留在窗口里。</li>
+            <li>窗口比表头加页脚还矮时，只保留标题和页脚里的实际内容，至少给列表留一行。</li>
+            <li>重绘只改内容变化的行，按方向键不会整屏闪烁；行太长折行或窗口宽度变化时自动整屏重画。</li>
+            <li>界面永远从第 0 行画起：用滚动条拖动过窗口后，下一次重绘会把它拉回左上角。</li>
+          </ul>
+        </section>
+
+        <section id="limits" aria-labelledby="limits-title">
+          <h2 id="limits-title">限制与替代</h2>
+          <p>终端界面只做浏览、切换和领取。下面这些事请改用主窗口或命令行子命令。</p>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="终端界面限制与替代方式">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">想做的事</th><th scope="col">终端界面</th><th scope="col">改用</th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row">收录当前登录 / 添加账号</th><td><span class="no">—</span></td><td>主窗口「导入当前账号」「添加账号」，或 <code>account import-current &lt;平台&gt;</code></td></tr>
+                <tr><th scope="row">重命名 / 解绑 / 冻结</th><td><span class="no">—</span></td><td>主窗口账号行「…」菜单，或 <code>account rename / remove / freeze / unfreeze</code></td></tr>
+                <tr><th scope="row">领取带验证码的 ZCode 活动套餐</th><td><span class="no">—</span></td><td>主窗口（独立验证码小窗）</td></tr>
+                <tr><th scope="row">只领取某一个账号</th><td><kbd>c</kbd> 领取整个平台</td><td><code>claim &lt;平台&gt; &lt;别名或序号&gt;</code></td></tr>
+                <tr><th scope="row">客户端在运行时不关闭</th><td>自动按关闭并切换</td><td><code>switch &lt;平台&gt; &lt;别名或序号&gt;</code>，客户端在运行时会被拒绝并给出提示</td></tr>
+                <tr><th scope="row">机器可读的额度数据</th><td><span class="no">—</span></td><td><code>status --json</code></td></tr>
+                <tr><th scope="row">定时任务、设置、整库备份</th><td><span class="no">—</span></td><td>主窗口</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>子命令的参数见<a href="../cli/">命令行参考</a>；账号行菜单位置见<a href="../gui/#workbench">桌面界面 · 工作台</a>。</p>
+        </section>
+
+        <section id="faq" aria-labelledby="faq-title">
+          <h2 id="faq-title">常见问题</h2>
+          <div class="faq">
+            <details>
+              <summary>按 c 之后，有的账号写着「未执行（本平台请求受限，已停止）」？</summary>
+              <p>平台返回限流时，栖木立刻停止该平台剩余账号的领取，避免连续触发风控。稍后按 <kbd>r</kbd> 刷新再试；其他平台不受影响。</p>
+            </details>
+            <details>
+              <summary>为什么客户端开着也能切换？</summary>
+              <p>终端界面里客户端运行中会自动按「关闭并切换」执行，确认提示里会写明。想自己先退出客户端，退出后按 <kbd>r</kbd> 刷新，提示文字消失后再切换。</p>
+            </details>
+            <details>
+              <summary>界面显示不全或错位怎么办？</summary>
+              <p>把窗口拉宽或拉高一点。行太长会折行，栖木会退回整段文本输出，内容仍然完整，但不再是固定表头。</p>
+            </details>
+            <details>
+              <summary>能把界面输出重定向到文件吗？</summary>
+              <p>不能。终端界面需要读按键，标准输入不是控制台时会直接退出。要保存结果请用 <code>list</code>、<code>status</code> 等子命令，只读查询可加 <code>--json</code>。</p>
+            </details>
+            <details>
+              <summary>不同终端里的表现都验证过吗？</summary>
+              <p>排版、按键与滚动逻辑有单元测试覆盖；Windows Terminal、传统控制台主机等不同终端下的真实屏幕表现尚未完整手测。遇到问题欢迎到仓库提 Issue，并附上终端名称与版本。</p>
+            </details>
+          </div>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-main">
+      <div class="footer-intro">
+        <a class="footer-brand" href="../../">
+          <img alt="" src="../../assets/perch-small.svg" width="32" height="32">
+          <span class="footer-name">栖木 <span>CaDt-Perch</span></span>
+        </a>
+        <p>多平台 AI 账号的栖木 · 单文件 Windows 桌面端</p>
+      </div>
+      <nav class="footer-nav" aria-label="页脚导航">
+        <div class="footer-col">
+          <span class="footer-heading">文档</span>
+          <a href="../">概览</a>
+          <a href="../gui/">桌面界面</a>
+          <a href="../cli/">命令行</a>
+          <a href="./" aria-current="page">终端界面</a>
+        </div>
+        <div class="footer-col">
+          <span class="footer-heading">站内</span>
+          <a href="../../#features">功能</a>
+          <a href="../../#platforms">平台支持</a>
+          <a href="../../#download">下载</a>
+          <a href="../../#faq">常见问题</a>
+        </div>
+        <div class="footer-col">
+          <span class="footer-heading">项目</span>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases">GitHub Releases</a>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">更新日志</a>
+        </div>
+        <div class="footer-col footer-col-main">
+          <span class="footer-heading">CandySweet</span>
+          <a class="back-main" href="https://www.candysweet.top/">
+            <span class="back-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></svg>
+            </span>
+            <span class="back-text">
+              <strong>返回主站</strong>
+              <small>www.candysweet.top</small>
+            </span>
+          </a>
+        </div>
+      </nav>
+    </div>
+    <div class="wrap footer-base">
+      <span>Copyright © 2026 OraSkyC · CandySweet</span>
+      <span>MITNC-1.1</span>
+      <a class="to-top" href="#top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6m0 0-5 5m5-5 5 5"/></svg>
+        返回顶部
+      </a>
+    </div>
+    <div class="footer-mark" aria-hidden="true">PERCH</div>
+  </footer>
+
+  <script src="../../docs.js"></script>
+</body>
+</html>

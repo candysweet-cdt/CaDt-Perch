@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>命令行 · 栖木文档</title>
+  <meta name="description" content="栖木 CaDt-Perch 命令行参考：list、status、claim、switch、detect、usage、history 与 account 分组的用法、选项、示例输出、--json 结构与退出码。">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" type="image/svg+xml" href="../../assets/perch-small.svg">
+  <link rel="stylesheet" href="../../site.css">
+  <link rel="stylesheet" href="../../docs.css">
+  <script>
+    // 在首帧前恢复上次选择的深浅主题，避免闪烁；默认浅色。
+    try {
+      var savedTheme = window.localStorage.getItem('perch-theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+
+  <header class="header">
+    <div class="wrap nav">
+      <a class="brand" href="../../">
+        <img alt="" src="../../assets/perch-small.svg" width="32" height="32">
+        <span class="brand-name">栖木<span class="brand-latin">CaDt-Perch</span></span>
+      </a>
+      <nav class="nav-links" aria-label="站内导航">
+        <a href="../../#features">功能</a>
+        <a href="../../#platforms">平台</a>
+        <a href="../" class="is-active">文档</a>
+        <a href="../../#download">下载</a>
+        <a href="../../#faq">常见问题</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="theme-toggle" type="button" aria-label="切换到深色模式" aria-pressed="false" title="切换到深色模式">
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg>
+        </button>
+        <a class="nav-repo" href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>
+        <a class="nav-download" href="../../#download">
+          下载
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero" id="top" aria-labelledby="page-title">
+      <div class="wrap">
+        <p class="pill-tag">文档 · 命令行 · CLI</p>
+        <h1 id="page-title">命令行<span class="latin">CLI</span></h1>
+        <p class="docs-deck"><code>cadt-perch.exe &lt;子命令&gt;</code> 直接调用平台适配器，不打开界面。结果走标准输出，提示走标准错误；只读查询支持 <code>--json</code>。参数严格解析：拼错的选项会报错，不会被悄悄忽略。</p>
+        <p class="docs-meta"><span>对应 v0.3.5</span><span class="sep" aria-hidden="true">·</span><span>8 个子命令 + account 分组</span><span class="sep" aria-hidden="true">·</span><span>退出码 0 / 1 / 2 / 3</span></p>
+      </div>
+    </section>
+
+    <div class="wrap docs-layout">
+      <details class="docs-nav" open>
+        <summary>文档导航</summary>
+        <nav aria-label="文档导航">
+          <p class="docs-nav-heading">文档</p>
+          <ul>
+            <li><a href="../">概览</a></li>
+            <li><a href="../gui/">桌面界面</a></li>
+            <li><a href="./" aria-current="page">命令行</a></li>
+            <li><a href="../tui/">终端界面</a></li>
+          </ul>
+          <p class="docs-nav-heading">本页</p>
+          <ul class="docs-nav-toc">
+            <li><a href="#start">入门</a></li>
+            <li><a href="#conventions">全局约定</a></li>
+            <li><a href="#query">查询</a></li>
+            <li><a href="#cmd-list">list</a></li>
+            <li><a href="#cmd-status">status</a></li>
+            <li><a href="#cmd-detect">detect</a></li>
+            <li><a href="#actions">领取与切换</a></li>
+            <li><a href="#cmd-claim">claim</a></li>
+            <li><a href="#cmd-switch">switch</a></li>
+            <li><a href="#reports">本机报表</a></li>
+            <li><a href="#cmd-usage">usage</a></li>
+            <li><a href="#cmd-history">history</a></li>
+            <li><a href="#account">account 账号管理</a></li>
+            <li><a href="#json">JSON 结构</a></li>
+            <li><a href="#recipes">常用组合</a></li>
+            <li><a href="#safety">安全提示</a></li>
+          </ul>
+        </nav>
+      </details>
+
+      <article class="docs-prose prose">
+        <section id="start" aria-labelledby="start-title">
+          <h2 id="start-title">入门</h2>
+          <div class="callout">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+            <div>
+              <p>本页以 <strong>v0.3.5</strong> 的命令行为准。v0.3.0 发行版只有 <code>list</code> / <code>status</code> / <code>claim</code> / <code>switch</code> / <code>tui</code>，参数也更简单。拿不准时以你手上的 <code>cadt-perch.exe --help</code> 为准。</p>
+            </div>
+          </div>
+          <div class="code">
+            <div class="code-label">命令</div>
+            <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe --help
+cadt-perch.exe list</code></pre>
+          </div>
+          <ul>
+            <li>在终端里运行。<code>cadt-perch.exe</code> 是图形子系统程序，带子命令从终端启动时会接入当前终端的控制台；从资源管理器带参数启动（比如快捷方式）时会新开一个控制台窗口，输出不至于丢失。</li>
+            <li><strong>结果走标准输出，提示、诊断与风险警告走标准错误。</strong><code>cadt-perch.exe list &gt; accounts.txt</code> 拿到的只有结果。输出被重定向到文件或管道时按 UTF-8 写入。</li>
+            <li><code>--help</code> / <code>-h</code> 看总览；<code>help &lt;子命令&gt;</code> 或 <code>&lt;子命令&gt; --help</code> 看单个子命令的用法；<code>cadt-perch.exe account</code> 不带动作会列出 <code>account</code> 全部动作。</li>
+            <li><code>--version</code> / <code>-V</code> 输出版本号，形如 <code>CaDt-Perch 0.3.5</code>。</li>
+            <li><code>--tray</code> 启动图形界面并直接收进托盘。它是启动参数，不是子命令。</li>
+            <li><code>list</code> 也可以写成 <code>ls</code>。</li>
+          </ul>
+          <h3 id="overview">子命令一览</h3>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="子命令一览表">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">子命令</th><th scope="col">说明</th><th scope="col">改变状态</th><th scope="col"><code>--json</code></th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row"><a href="#cmd-list"><code>list</code></a></th><td>列出已保存的账号</td><td><span class="no">否</span></td><td><span class="yes">支持</span></td></tr>
+                <tr><th scope="row"><a href="#cmd-status"><code>status</code></a></th><td>查询额度、今日签到与可领的活动套餐</td><td><span class="no">否</span></td><td><span class="yes">支持</span></td></tr>
+                <tr><th scope="row"><a href="#cmd-claim"><code>claim</code></a></th><td>领取今日积分 / 签到；不带 <code>--all</code> 只列出可领账号</td><td><span class="yes">是</span></td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row"><a href="#cmd-switch"><code>switch</code></a></th><td>切换并启动客户端</td><td><span class="yes">是</span></td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row"><a href="#cmd-detect"><code>detect</code></a></th><td>客户端是否安装、版本与是否在运行</td><td><span class="no">否</span></td><td><span class="yes">支持</span></td></tr>
+                <tr><th scope="row"><a href="#cmd-usage"><code>usage</code></a></th><td>Token 用量分析（只读本机会话日志）</td><td><span class="no">否</span></td><td><span class="yes">支持</span></td></tr>
+                <tr><th scope="row"><a href="#cmd-history"><code>history</code></a></th><td>最近几天的额度趋势与消耗速度</td><td><span class="no">否</span></td><td><span class="yes">支持</span></td></tr>
+                <tr><th scope="row"><a href="../tui/"><code>tui</code></a></th><td>简易终端界面</td><td>视操作</td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row"><a href="#account"><code>account</code></a></th><td>改名、解绑、收录当前登录、冻结、导出 / 导入</td><td><span class="yes">是</span></td><td><span class="no">—</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="conventions" aria-labelledby="conventions-title">
+          <h2 id="conventions-title">全局约定</h2>
+          <h3 id="strict">严格解析</h3>
+          <ul>
+            <li>每个子命令只接受它自己声明的选项。<strong>不认识的选项、重复的选项、多余的位置参数都报用法错误</strong>（退出码 2），不会被悄悄忽略——拼错的 <code>--al</code> 不会被当成普通参数，让批量领取无声地变成预演。</li>
+            <li>选项写在位置参数前后都行：<code>switch codex-intl 2 --close</code>。</li>
+            <li><code>--</code> 之后的内容全部当位置参数，别名以 <code>-</code> 开头时用它。</li>
+            <li>要值的选项（<code>--platform</code>、<code>--out</code>、<code>--file</code>、<code>--top</code>、<code>--days</code>）后面必须跟值，缺了报用法错误。</li>
+          </ul>
+          <h3 id="platform-keys">平台取值</h3>
+          <p><code>--platform &lt;平台&gt;</code>（短写 <code>-p</code>）与位置参数 <code>&lt;平台&gt;</code> 都用下表的值；顺序与 <code>--help</code> 输出一致。</p>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="平台取值表">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">取值</th><th scope="col">平台</th><th scope="col">区服</th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row"><code>workbuddy-cn</code></th><td>WorkBuddy</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>workbuddy-intl</code></th><td>WorkBuddy</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>zcode-cn</code></th><td>ZCode</td><td>单一客户端（多登录入口）</td></tr>
+                <tr><th scope="row"><code>qoder-cn</code></th><td>Qoder</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>qoder-intl</code></th><td>Qoder</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>minimax-cn</code></th><td>MiniMax Code</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>minimax-intl</code></th><td>MiniMax Code</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>codex-intl</code></th><td>Codex</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>antigravity-intl</code></th><td>Antigravity</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>claude-intl</code></th><td>Claude</td><td>国际版</td></tr>
+                <tr><th scope="row"><code>zhipu-qingyan-cn</code></th><td>智谱清言</td><td>国内版</td></tr>
+                <tr><th scope="row"><code>trae-cn</code></th><td>TRAE</td><td>中国版</td></tr>
+                <tr><th scope="row"><code>doubao-work-cn</code></th><td>豆包工作</td><td>国内版</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3 id="account-refs">账号定位</h3>
+          <p>参数里的 <code>&lt;别名或序号&gt;</code> 有三种写法，按顺序尝试：</p>
+          <ol>
+            <li><strong>序号</strong>：<code>list</code> 输出里的编号，从 1 开始，按平台各算各的。</li>
+            <li><strong>别名全称</strong>，大小写不敏感。</li>
+            <li><strong>唯一的别名前缀</strong>，大小写不敏感。</li>
+          </ol>
+          <p>前缀匹配到多个账号、或别名重复时，提示「有多个账号的别名是「…」或以它开头，请改用序号」。只在<strong>桌面登录账号</strong>里找；CLI 独立配置的登录留在官方终端里，栖木不读取，也不参与编号。</p>
+          <h3 id="json-option">全局选项 --json</h3>
+          <ul>
+            <li>写在子命令前后都算：<code>cadt-perch.exe --json list</code> 与 <code>cadt-perch.exe list --json</code> 等价。</li>
+            <li>只有只读查询支持：<code>list</code> / <code>status</code> / <code>detect</code> / <code>usage</code> / <code>history</code>。其他子命令带 <code>--json</code> 报用法错误。</li>
+            <li>标准输出<strong>只有一行 JSON</strong>（本页为了便于阅读做了格式化）；提示、诊断与用法说明仍走标准错误。</li>
+            <li>失败时标准输出依然是 JSON：<code>{"ok": false, "error": "…"}</code>；用法错误多一个 <code>"exit_code": 2</code>。适合脚本先看退出码、再读 <code>ok</code>。</li>
+            <li>只含平台、别名、按设置脱敏的联系方式和状态；<strong>不含账号内部 id，也不含任何凭据</strong>。字段见下文 <a href="#json">JSON 结构</a>。</li>
+          </ul>
+          <h3 id="exit-codes">退出码</h3>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="退出码表">
+            <table class="tbl">
+              <thead>
+                <tr><th scope="col">退出码</th><th scope="col">含义</th><th scope="col">典型情况</th></tr>
+              </thead>
+              <tbody>
+                <tr><th scope="row"><code>0</code></th><td>成功</td><td>命令执行完成</td></tr>
+                <tr><th scope="row"><code>1</code></th><td>命令没有执行成功</td><td>平台调用出错、切换被拒绝、操作中断、某平台账号库读取失败</td></tr>
+                <tr><th scope="row"><code>2</code></th><td>用法错误</td><td>不认识的子命令 / 选项、缺少或多余参数、<code>--json</code> 用在不支持的子命令上</td></tr>
+                <tr><th scope="row"><code>3</code></th><td>一个账号都没有</td><td><code>list</code> / <code>status</code> 在目标平台里找不到任何桌面账号</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>退出码只表示<strong>命令有没有执行成功</strong>。额度「不可用」「需重新登录」是查到的状态，退出码仍为 0，要区分请读 <code>--json</code> 里的 <code>credits.state</code>；<code>detect</code> 里的「未找到客户端」同理，也是正常结果。</p>
+          <h3 id="main-running">主程序运行时</h3>
+          <ul>
+            <li>主程序正在运行时，改变状态的命令会先提示一句「提示：栖木主程序正在运行。命令行与主程序之间只有各平台自己的文件锁，写操作完成后请在主窗口刷新。」然后照常执行。</li>
+            <li><code>account freeze</code> / <code>account unfreeze</code> 例外：它们改的是设置文件，主程序用内存里的设置，命令行的修改会被它下次保存时覆盖，也不会立即生效，所以主程序运行时<strong>直接拒绝</strong>（退出码 1）。</li>
+            <li>逐账号的网络出口设置（比如「跟随系统代理」）对命令行同样生效，不需要额外传参。</li>
+          </ul>
+        </section>
+
+        <section id="query" aria-labelledby="query-title">
+          <h2 id="query-title">查询</h2>
+          <p class="prose-lead">三个只读子命令都不改变任何账号或设置，都支持 <code>--json</code>。单个平台读不出来不影响其他平台。</p>
+
+          <section class="cmd" id="cmd-list" aria-labelledby="cmd-list-title">
+            <h3 id="cmd-list-title"><span class="cmd-name">list</span><span class="cmd-title">列出已保存的账号</span><span class="badge badge-json">支持 --json</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe list [--platform &lt;平台&gt;]</code></pre>
+            </div>
+            <p>按平台列出已保存的桌面账号：别名、<code>[当前]</code> 使用标记、<code>[已冻结]</code>。没有别名时显示按设置脱敏后的联系方式。序号就是其他子命令里 <code>&lt;别名或序号&gt;</code> 的序号。</p>
+            <h4>选项</h4>
+            <div class="tbl-wrap" tabindex="0" role="region" aria-label="list 的选项">
+              <table class="tbl">
+                <thead><tr><th scope="col">选项</th><th scope="col">说明</th></tr></thead>
+                <tbody><tr><th scope="row"><code>-p</code>, <code>--platform &lt;平台&gt;</code></th><td>只列这一个平台；不写就是全部平台</td></tr></tbody>
+              </table>
+            </div>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe list
+cadt-perch.exe list -p zcode-cn</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn    1. 工作 [当前]
+workbuddy-cn    2. 备用  a***e@example.com [已冻结]
+zcode-cn        1. 主号
+codex-intl      没有已保存的桌面账号</code></pre>
+            </div>
+            <div class="code">
+              <div class="code-label">JSON（格式化后）</div>
+              <pre tabindex="0"><code data-lang="json">{
+  "ok": true,
+  "command": "list",
+  "platforms": [
+    {
+      "platform": "workbuddy-cn",
+      "error": null,
+      "accounts": [
+        { "index": 1, "label": "工作", "detail": "", "current": true, "frozen": false },
+        { "index": 2, "label": "备用", "detail": "a***e@example.com", "current": false, "frozen": true }
+      ]
+    },
+    { "platform": "zcode-cn", "error": null, "accounts": [
+      { "index": 1, "label": "主号", "detail": "", "current": false, "frozen": false }
+    ] },
+    { "platform": "codex-intl", "error": null, "accounts": [] }
+  ]
+}</code></pre>
+            </div>
+            <p>退出码：<code>0</code> 有账号且全部读取成功；<code>3</code> 一个账号都没有；<code>1</code> 某个平台账号库读取失败（该平台一行「读取失败：原因」，JSON 里是该组的 <code>error</code>）。</p>
+          </section>
+
+          <section class="cmd" id="cmd-status" aria-labelledby="cmd-status-title">
+            <h3 id="cmd-status-title"><span class="cmd-name">status</span><span class="cmd-title">查询额度、今日签到与可领的活动套餐</span><span class="badge badge-json">支持 --json</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe status [--platform &lt;平台&gt;]</code></pre>
+            </div>
+            <p>与主窗口同序：活动套餐 → 额度 → 签到。每个账号各建一个平台实例<strong>并行</strong>请求，输出仍按平台与列表顺序。额度文字与主窗口同口径：「暂不可用（原因）」「需重新登录」「待生效」「未查询」都不是 0 分。</p>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe status
+cadt-perch.exe status --platform codex-intl</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">标准错误（提示）</div>
+              <pre tabindex="0"><code data-lang="text">正在查询 4 个账号的额度、签到与活动套餐…</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">标准输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn · 工作：积分 1175.92；今日签到：已领取
+workbuddy-cn · 备用 [已冻结]：需重新登录；今日签到：未查询
+codex-intl · 日常：5 小时窗口：剩余 80%；周窗口：剩余 50%；今日签到：暂不可用
+zcode-cn · 主号：暂不可用（额度接口暂时不可用，请稍后重试。）；今日签到：可领取；可领活动套餐 1 个</code></pre>
+            </div>
+            <div class="code">
+              <div class="code-label">JSON 里一个账号（格式化后）</div>
+              <pre tabindex="0"><code data-lang="json">{
+  "index": 1,
+  "label": "工作",
+  "detail": "",
+  "current": true,
+  "frozen": false,
+  "credits": { "state": "ready", "unlimited": false, "total": 1175.92 },
+  "checkin": "claimed",
+  "claimable_offers": null
+}</code></pre>
+            </div>
+            <p>退出码：<code>0</code>；<code>1</code> 某个账号的额度或签到查询返回错误，或某平台账号库读取失败；<code>3</code> 一个账号都没有。</p>
+          </section>
+
+          <section class="cmd" id="cmd-detect" aria-labelledby="cmd-detect-title">
+            <h3 id="cmd-detect-title"><span class="cmd-name">detect</span><span class="cmd-title">客户端是否安装、版本与是否在运行</span><span class="badge badge-json">支持 --json</span><span class="badge badge-new">0.3.5 新增</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe detect [--platform &lt;平台&gt;]</code></pre>
+            </div>
+            <p>逐个平台探测客户端程序：是否找到、版本号、是否正在运行。「未找到客户端」指栖木没找到可用的客户端程序（Codex 校验的是 CLI 可执行文件），不等于你一定没装。</p>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe detect</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-intl 已安装 5.13.4，运行中
+zcode-cn       已安装，未运行
+codex-intl     未找到客户端</code></pre>
+            </div>
+            <div class="code">
+              <div class="code-label">JSON 里的两种情况（格式化后）</div>
+              <pre tabindex="0"><code data-lang="json">{ "platform": "codex-intl", "installed": false, "version": "", "running": false, "error": null }
+{ "platform": "claude-intl", "installed": null, "version": "", "running": false, "error": "本机文件或进程操作没有完成，请检查权限和磁盘空间。" }</code></pre>
+            </div>
+            <p>退出码：<code>0</code>（包括「未找到客户端」）；<code>1</code> 某个平台探测出错（JSON 里 <code>installed</code> 为 <code>null</code>、<code>error</code> 有文字）。</p>
+          </section>
+        </section>
+
+        <section id="actions" aria-labelledby="actions-title">
+          <h2 id="actions-title">领取与切换</h2>
+          <p class="prose-lead">这两个子命令会改变账号状态，不支持 <code>--json</code>。</p>
+
+          <section class="cmd" id="cmd-claim" aria-labelledby="cmd-claim-title">
+            <h3 id="cmd-claim-title"><span class="cmd-name">claim</span><span class="cmd-title">领取今日积分 / 签到</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe claim [--platform &lt;平台&gt;] [--all] [&lt;平台&gt; [&lt;别名或序号&gt;]]</code></pre>
+            </div>
+            <p>三种写法，口径与主窗口一致：</p>
+            <ul>
+              <li><strong>预演</strong>（不带 <code>--all</code>）：先查一轮今日签到状态，列出可领取的账号，<strong>不领取</strong>。冻结账号单独标出「批量领取会跳过」。</li>
+              <li><strong>批量领取</strong> <code>--all</code>（短写 <code>-a</code>）：只提交「可领取」的账号，逐个串行；冻结账号跳过；平台要求限流时停止该平台剩余的账号，其他平台照常。<code>--platform</code> 限定一个平台。</li>
+              <li><strong>单账号</strong> <code>claim &lt;平台&gt; &lt;别名或序号&gt;</code>：只领这一个，冻结账号也照常执行（与主窗口账号行菜单一致）。不能再加 <code>--all</code> 或 <code>--platform</code>。</li>
+            </ul>
+            <p>带验证码的 ZCode 活动套餐不在这里领取，请在主窗口完成。</p>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe claim
+cadt-perch.exe claim --all
+cadt-perch.exe claim -p workbuddy-cn --all
+cadt-perch.exe claim zcode-cn 主号</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">预演的标准输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn · 备用：可领取
+zcode-cn · 主号：可领取（已冻结，批量领取会跳过）
+加 --all 执行领取。ZCode 的活动套餐带验证码，请在主窗口领取。</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">--all 的标准输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn · 备用：已领取
+zcode-cn · 主号：已跳过（已冻结）
+codex-intl · 日常：未执行（本平台请求受限，已停止）</code></pre>
+            </div>
+            <p>每个账号一行结果：<code>已领取</code> / <code>今日已领取</code> / <code>当前没有可领取的积分</code> / <code>领取未完成：原因</code> / <code>已跳过（已冻结）</code> / <code>未执行（本平台请求受限，已停止）</code>。没有可领账号时输出「当前没有可领取的账号。」</p>
+            <p>退出码：<code>0</code>；<code>1</code> 任一账号领取未完成、平台限流，或查询签到状态时出错。</p>
+          </section>
+
+          <section class="cmd" id="cmd-switch" aria-labelledby="cmd-switch-title">
+            <h3 id="cmd-switch-title"><span class="cmd-name">switch</span><span class="cmd-title">切换并启动客户端</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe switch [--close] [--next] &lt;平台&gt; [&lt;别名或序号&gt;]</code></pre>
+            </div>
+            <p>备份当前登录 → 写回目标账号的凭据 → 拉起客户端。命令行与终端界面共用同一个执行入口。</p>
+            <ul>
+              <li>默认要求客户端<strong>已经退出</strong>。客户端还在运行时会被拒绝，并提示「客户端正在运行：加 --close 可关闭并切换，或先手动退出后重试。」</li>
+              <li><code>--close</code>：先关闭正在运行的客户端再切换，对应主窗口的「关闭并切换」。平台不支持时提示先手动退出客户端、再去掉 <code>--close</code> 重试。</li>
+              <li><code>--next</code>：轮换到当前账号之后的下一个，到末尾回到第一个；只有一个账号时提示没有可轮换的目标。<code>--next</code> 自动选账号，不能再指定账号。</li>
+              <li>平台暂不支持在栖木里切换时，提示去官方客户端里切换。</li>
+            </ul>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe switch workbuddy-cn 2
+cadt-perch.exe switch workbuddy-cn 备用
+cadt-perch.exe switch codex-intl 1 --close
+cadt-perch.exe switch workbuddy-cn --next --close</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">标准错误（提示）</div>
+              <pre tabindex="0"><code data-lang="text">正在为「备用」切换并启动，请先确认客户端里已保存工作。会先关闭正在运行的客户端。</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">标准输出</div>
+              <pre tabindex="0"><code data-lang="text">已请求启动客户端，请在客户端核对登录。</code></pre>
+            </div>
+            <p>退出码：<code>0</code>；<code>1</code> 切换未完成或被拒绝；<code>2</code> 平台不认识、找不到账号、<code>--next</code> 与账号同时给了。</p>
+          </section>
+        </section>
+
+        <section id="reports" aria-labelledby="reports-title">
+          <h2 id="reports-title">本机报表</h2>
+          <p class="prose-lead">两个报表只读本机数据，不发网络请求，都支持 <code>--json</code>。</p>
+
+          <section class="cmd" id="cmd-usage" aria-labelledby="cmd-usage-title">
+            <h3 id="cmd-usage-title"><span class="cmd-name">usage</span><span class="cmd-title">Token 用量分析</span><span class="badge badge-json">支持 --json</span><span class="badge badge-new">0.3.5 新增</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe usage [--top &lt;数量&gt;]</code></pre>
+            </div>
+            <p>与主窗口「账号分析」同一次本机扫描（会更新分析缓存）：扫描本机 Codex / Claude / Antigravity 的会话日志，给出费用估算与按来源 / 项目 / 会话的汇总。不读取对话内容。费用按模型单价估算，未内置单价的模型只计 Token，计入「未计价」。</p>
+            <h4>选项</h4>
+            <div class="tbl-wrap" tabindex="0" role="region" aria-label="usage 的选项">
+              <table class="tbl">
+                <thead><tr><th scope="col">选项</th><th scope="col">说明</th></tr></thead>
+                <tbody><tr><th scope="row"><code>--top &lt;数量&gt;</code></th><td>项目与会话两段各取按费用排好序的前 N 项，1–1000，默认 10；来源段全部列出</td></tr></tbody>
+              </table>
+            </div>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe usage
+cadt-perch.exe usage --top 20
+cadt-perch.exe usage --json &gt; usage.json</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">Token 用量分析（2026-12-27 18:02 生成）
+费用估算 $1.50 · Token 1,234,567 · 会话 3（另有 12 条未计价）
+
+按来源
+  Codex               2 个会话         1,000,000 Token  $1.50
+  Claude              1 个会话           234,567 Token  $0.00
+
+项目（按费用估算，前 10）
+       $1.50           1,000,000 Token     2 个会话  项目甲
+       $0.00             234,567 Token     1 个会话  项目乙
+
+会话（按费用估算，前 10）
+       $1.50           1,000,000 Token  Codex · gpt-5  项目甲
+       $0.00             234,567 Token  Claude · sonnet  项目乙</code></pre>
+            </div>
+            <p>JSON 字段：<code>generated_at</code>（Unix 秒）、<code>total_cost_usd</code>、<code>total_tokens</code>、<code>session_count</code>、<code>unpriced_events</code>，以及 <code>sources</code> / <code>projects</code> / <code>sessions</code> 三个数组；会话内部标识不输出。退出码 <code>0</code>，分析异常时 <code>1</code>。</p>
+          </section>
+
+          <section class="cmd" id="cmd-history" aria-labelledby="cmd-history-title">
+            <h3 id="cmd-history-title"><span class="cmd-name">history</span><span class="cmd-title">最近几天的额度趋势与消耗速度</span><span class="badge badge-json">支持 --json</span><span class="badge badge-new">0.3.5 新增</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe history [--days &lt;天数&gt;] &lt;平台&gt; &lt;别名或序号&gt;</code></pre>
+            </div>
+            <p>读的是主窗口每次查询额度时落盘的样本（本机保留 90 天），不额外查询。还没有记录时提示「每查询一次额度会记一笔」。</p>
+            <h4>选项</h4>
+            <div class="tbl-wrap" tabindex="0" role="region" aria-label="history 的选项">
+              <table class="tbl">
+                <thead><tr><th scope="col">选项</th><th scope="col">说明</th></tr></thead>
+                <tbody><tr><th scope="row"><code>--days &lt;天数&gt;</code></th><td>时间范围，1–90，默认 7</td></tr></tbody>
+              </table>
+            </div>
+            <h4>示例</h4>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe history codex-intl 1
+cadt-perch.exe history zcode-cn 主号 --days 30</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出（合成数据）</div>
+              <pre tabindex="0"><code data-lang="text">codex-intl · 日常 最近 7 天的额度历史
+  5 小时窗口：80 → 60</code></pre>
+            </div>
+            <div class="code">
+              <div class="code-label">JSON（格式化后）</div>
+              <pre tabindex="0"><code data-lang="json">{
+  "ok": true,
+  "command": "history",
+  "platform": "codex-intl",
+  "from": 1797724800,
+  "to": 1798331400,
+  "dropped": 3,
+  "series": [
+    {
+      "label": "5 小时窗口",
+      "summary": "5 小时窗口：80 → 60",
+      "points": [[1797900000, 80.0], [1798000000, 72.5], [1798100000, 60.0]]
+    }
+  ]
+}</code></pre>
+            </div>
+            <p><code>points</code> 的每一项是 <code>[Unix 秒, 读数]</code>；<code>dropped</code> 是不在时间范围内或没有读数而被丢弃的记录数。退出码 <code>0</code>；平台或账号找不到时 <code>2</code>。</p>
+          </section>
+        </section>
+
+        <section id="account" aria-labelledby="account-title">
+          <h2 id="account-title">account 账号管理</h2>
+          <div class="code">
+            <div class="code-label">用法</div>
+            <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account &lt;动作&gt; [选项]</code></pre>
+          </div>
+          <p><code>account</code> 需要指定动作；不带动作会列出全部动作的用法（退出码 2）。写账号库的动作沿用各平台自己的文件锁，主程序运行时先提示再执行。</p>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="account 动作一览">
+            <table class="tbl">
+              <thead><tr><th scope="col">动作</th><th scope="col">说明</th><th scope="col">需确认</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><a href="#account-rename"><code>rename</code></a></th><td>修改账号别名</td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row"><a href="#account-remove"><code>remove</code></a></th><td>解绑账号</td><td><code>--yes</code></td></tr>
+                <tr><th scope="row"><a href="#account-import-current"><code>import-current</code></a></th><td>把客户端当前登录收录为账号</td><td><span class="no">—</span></td></tr>
+                <tr><th scope="row"><a href="#account-freeze"><code>freeze</code></a> / <a href="#account-freeze"><code>unfreeze</code></a></th><td>冻结 / 取消冻结</td><td>主程序运行时拒绝</td></tr>
+                <tr><th scope="row"><a href="#account-export"><code>export</code></a></th><td>导出账号库（含明文凭据）</td><td><code>--out</code> + <code>--yes</code></td></tr>
+                <tr><th scope="row"><a href="#account-import"><code>import</code></a></th><td>从导出文件导入账号</td><td><code>--file</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <section class="cmd" id="account-rename" aria-labelledby="account-rename-title">
+            <h3 id="account-rename-title"><span class="cmd-name">account rename</span><span class="cmd-title">修改账号别名</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account rename &lt;平台&gt; &lt;别名或序号&gt; &lt;新别名&gt;</code></pre>
+            </div>
+            <p>与主窗口同一条规则：1–80 个字符，前后空白会被去掉。</p>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account rename zcode-cn 1 工作主号</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出</div>
+              <pre tabindex="0"><code data-lang="text">已把「主号」改名为「工作主号」。</code></pre>
+            </div>
+          </section>
+
+          <section class="cmd" id="account-remove" aria-labelledby="account-remove-title">
+            <h3 id="account-remove-title"><span class="cmd-name">account remove</span><span class="cmd-title">解绑账号</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account remove [--yes] &lt;平台&gt; &lt;别名或序号&gt;</code></pre>
+            </div>
+            <p>只移除栖木里的账号快照与备份，客户端不会退出登录。不带 <code>--yes</code>（短写 <code>-y</code>）只列出将解绑的账号并提示，不执行。</p>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account remove workbuddy-cn 备用
+cadt-perch.exe account remove workbuddy-cn 备用 --yes</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">不带 --yes 的输出</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn · 「备用」
+只移除栖木里的账号快照与备份，客户端不会退出登录。
+加 --yes 确认解绑。</code></pre>
+            </div>
+          </section>
+
+          <section class="cmd" id="account-import-current" aria-labelledby="account-import-current-title">
+            <h3 id="account-import-current-title"><span class="cmd-name">account import-current</span><span class="cmd-title">收录当前登录</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account import-current &lt;平台&gt;</code></pre>
+            </div>
+            <p>把客户端当前的登录收录为账号，对应主窗口的「导入当前账号」。</p>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account import-current workbuddy-cn</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn：已收录当前登录「工作」。</code></pre>
+            </div>
+          </section>
+
+          <section class="cmd" id="account-freeze" aria-labelledby="account-freeze-title">
+            <h3 id="account-freeze-title"><span class="cmd-name">account freeze</span> / <span class="cmd-name">unfreeze</span><span class="cmd-title">冻结 / 取消冻结</span><span class="badge badge-write">改变状态</span><span class="badge badge-new">0.3.5 新增</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account freeze &lt;平台&gt; &lt;别名或序号&gt;
+cadt-perch.exe account unfreeze &lt;平台&gt; &lt;别名或序号&gt;</code></pre>
+            </div>
+            <p>冻结账号会跳过自动刷新、自动领取与定时任务，仍可手动单次刷新、领取和切换。<code>list</code> / <code>status</code> 里以 <code>[已冻结]</code> 标出。已经是目标状态时直接提示，不重复写设置。</p>
+            <div class="callout callout-warn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 20h18L12 4Z"/><path d="M12 10v4M12 17h.01"/></svg>
+              <div>
+                <p><strong>主程序运行时拒绝执行</strong>（退出码 1）。冻结状态存在设置文件里，主程序用的是内存里的设置，命令行的修改会被它下次保存时覆盖，也不会立即生效。先退出主程序再执行。</p>
+              </div>
+            </div>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account freeze zcode-cn 2
+cadt-perch.exe account unfreeze zcode-cn 2</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">unfreeze 的输出</div>
+              <pre tabindex="0"><code data-lang="text">已取消冻结「备用」。</code></pre>
+            </div>
+          </section>
+
+          <section class="cmd" id="account-export" aria-labelledby="account-export-title">
+            <h3 id="account-export-title"><span class="cmd-name">account export</span><span class="cmd-title">导出账号库（含明文凭据）</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account export [--out &lt;文件&gt;] [--yes] &lt;平台&gt;</code></pre>
+            </div>
+            <p>导出一个平台的账号库。必须用 <code>--out</code> 指定输出文件并加 <code>--yes</code>（短写 <code>-y</code>）；缺任何一个都只打印说明，不写文件。<strong>目标文件已存在时不覆盖</strong>，请换一个文件名。</p>
+            <div class="callout callout-warn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 20h18L12 4Z"/><path d="M12 10v4M12 17h.01"/></svg>
+              <div>
+                <p><strong>导出文件是明文 JSON，含登录凭据</strong>，拿到文件的人可以直接使用这些账号。请妥善保管，用完后及时删除。要加密的整库备份，用主窗口设置页的「导出整库备份…」。</p>
+              </div>
+            </div>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account export workbuddy-cn --out wb-accounts.json
+cadt-perch.exe account export workbuddy-cn --out wb-accounts.json --yes</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">不带 --yes 的输出</div>
+              <pre tabindex="0"><code data-lang="text">将把 workbuddy-cn 的账号库导出到：wb-accounts.json
+警告：导出文件是明文 JSON，含登录凭据，拿到文件的人可以直接使用这些账号。
+加 --yes 确认导出。</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">带 --yes 的输出</div>
+              <pre tabindex="0"><code data-lang="text">已导出到：wb-accounts.json
+文件含明文凭据，请妥善保管，用完后及时删除。</code></pre>
+            </div>
+          </section>
+
+          <section class="cmd" id="account-import" aria-labelledby="account-import-title">
+            <h3 id="account-import-title"><span class="cmd-name">account import</span><span class="cmd-title">从导出文件导入账号</span><span class="badge badge-write">改变状态</span></h3>
+            <div class="code">
+              <div class="code-label">用法</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account import [--file &lt;文件&gt;] &lt;平台&gt;</code></pre>
+            </div>
+            <p>读取 <code>account export</code> 生成的文件，新增或更新账号。文件必须是 UTF-8 文本，不超过 4 MB，与主窗口的导入上限相同。缺 <code>--file</code> 报用法错误。</p>
+            <div class="code">
+              <div class="code-label">命令</div>
+              <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe account import workbuddy-cn --file wb-accounts.json</code></pre>
+            </div>
+            <div class="code code-out">
+              <div class="code-label">输出</div>
+              <pre tabindex="0"><code data-lang="text">workbuddy-cn：已导入，新增或更新 2 个账号。</code></pre>
+            </div>
+          </section>
+        </section>
+
+        <section id="json" aria-labelledby="json-title">
+          <h2 id="json-title">JSON 结构</h2>
+          <p>所有 <code>--json</code> 输出共用一个外壳：<code>{"ok": true, "command": "…", …}</code>。失败时是 <code>{"ok": false, "error": "…"}</code>，用法错误再加 <code>"exit_code": 2</code>。下面只列外壳里面的部分。</p>
+          <h3 id="json-list">list · status</h3>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="list 与 status 的 JSON 字段">
+            <table class="tbl">
+              <thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">说明</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>platforms[]</code></th><td>数组</td><td>按 <code>list</code> 顺序，每个平台一组</td></tr>
+                <tr><th scope="row"><code>platforms[].platform</code></th><td>字符串</td><td>平台取值</td></tr>
+                <tr><th scope="row"><code>platforms[].error</code></th><td>null / 字符串</td><td>该平台账号库读取失败的原因</td></tr>
+                <tr><th scope="row"><code>platforms[].accounts[]</code></th><td>数组</td><td>该平台的桌面账号</td></tr>
+                <tr><th scope="row"><code>accounts[].index</code></th><td>数字</td><td>序号，从 1 开始</td></tr>
+                <tr><th scope="row"><code>accounts[].label</code></th><td>字符串</td><td>别名，可能为空</td></tr>
+                <tr><th scope="row"><code>accounts[].detail</code></th><td>字符串</td><td>按设置脱敏的联系方式，可能为空</td></tr>
+                <tr><th scope="row"><code>accounts[].current</code></th><td>布尔</td><td>是否当前使用</td></tr>
+                <tr><th scope="row"><code>accounts[].frozen</code></th><td>布尔</td><td>是否已冻结</td></tr>
+                <tr><th scope="row"><code>accounts[].credits</code></th><td>对象</td><td>仅 <code>status</code>。见下表</td></tr>
+                <tr><th scope="row"><code>accounts[].checkin</code></th><td>字符串 / 对象</td><td>仅 <code>status</code>。<code>available</code> / <code>claimed</code> / <code>unavailable</code> / <code>unknown</code>，查询出错时是 <code>{"error": "…"}</code></td></tr>
+                <tr><th scope="row"><code>accounts[].claimable_offers</code></th><td>数字 / null</td><td>仅 <code>status</code>。当前可领的活动套餐数；平台不支持时为 <code>null</code>，与「0 个」区分</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3 id="json-credits">credits.state</h3>
+          <div class="tbl-wrap" tabindex="0" role="region" aria-label="credits.state 取值表">
+            <table class="tbl">
+              <thead><tr><th scope="col">state</th><th scope="col">伴随字段</th><th scope="col">含义</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>ready</code></th><td><code>unlimited</code>、<code>total</code></td><td>积分型额度，读数可用</td></tr>
+                <tr><th scope="row"><code>usage</code></th><td><code>lines</code>、<code>exhausted</code>、<code>windows[]</code></td><td>窗口型额度。<code>windows[]</code> 每项有 <code>label</code>、<code>remaining_percent</code>、<code>unlimited</code>、<code>show_used</code>、<code>resets_at</code>（Unix 秒或 null）</td></tr>
+                <tr><th scope="row"><code>pending</code></th><td><code>until</code></td><td>待生效</td></tr>
+                <tr><th scope="row"><code>needs_login</code></th><td>—</td><td>需重新登录</td></tr>
+                <tr><th scope="row"><code>unknown</code></th><td>—</td><td>未查询</td></tr>
+                <tr><th scope="row"><code>unavailable</code></th><td><code>reason</code></td><td>暂不可用，原因可能是平台不支持或接口暂时失败</td></tr>
+                <tr><th scope="row"><code>error</code></th><td><code>error</code></td><td>额度查询本身出错（此时退出码为 1）</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3 id="json-others">detect · usage · history</h3>
+          <ul>
+            <li><code>detect</code>：<code>platforms[]</code> 每项有 <code>platform</code>、<code>installed</code>（true / false / null）、<code>version</code>、<code>running</code>、<code>error</code>。</li>
+            <li><code>usage</code>：<code>generated_at</code>、<code>total_cost_usd</code>、<code>total_tokens</code>、<code>session_count</code>、<code>unpriced_events</code>，以及 <code>sources[]</code>（<code>source</code>、<code>sessions</code>、<code>tokens</code>、<code>cost_usd</code>）、<code>projects[]</code>（多一个 <code>project</code>）、<code>sessions[]</code>（<code>source</code>、<code>project</code>、<code>model</code>、<code>tokens</code>、<code>cost_usd</code>）。</li>
+            <li><code>history</code>：<code>platform</code>、<code>from</code>、<code>to</code>（Unix 秒）、<code>dropped</code>、<code>series[]</code>（<code>label</code>、<code>summary</code>、<code>points</code>，每点 <code>[Unix 秒, 读数]</code>）。</li>
+          </ul>
+        </section>
+
+        <section id="recipes" aria-labelledby="recipes-title">
+          <h2 id="recipes-title">常用组合</h2>
+          <h3 id="recipes-daily">每天自动领取</h3>
+          <p>在 Windows 任务计划程序里每天运行一次下面的命令，或在主窗口「定时任务」页加规则（后者还能处理 ZCode 的验证码套餐）。命令行领取遇到验证码会跳过，不会卡住。</p>
+          <div class="code">
+            <div class="code-label">命令</div>
+            <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe claim --all</code></pre>
+          </div>
+          <h3 id="recipes-rotate">轮换到下一个账号</h3>
+          <div class="code">
+            <div class="code-label">命令</div>
+            <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe switch workbuddy-cn --next --close</code></pre>
+          </div>
+          <h3 id="recipes-needs-login">找出需要重新登录的账号</h3>
+          <div class="code">
+            <div class="code-label">PowerShell</div>
+            <pre tabindex="0"><code data-lang="text">(cadt-perch.exe --json status | ConvertFrom-Json).platforms.accounts |
+  Where-Object { $_.credits.state -eq 'needs_login' } |
+  Select-Object label, detail</code></pre>
+          </div>
+          <h3 id="recipes-snapshot">把今天的额度存档</h3>
+          <div class="code">
+            <div class="code-label">命令</div>
+            <pre tabindex="0"><code data-lang="cmd">cadt-perch.exe --json status &gt; status.json</code></pre>
+          </div>
+          <p>提示走标准错误，不会混进文件。</p>
+        </section>
+
+        <section id="safety" aria-labelledby="safety-title">
+          <h2 id="safety-title">安全提示</h2>
+          <ul>
+            <li><code>account export</code> 生成<strong>明文</strong>文件；拿到文件的人可以直接登录。用完及时删除，不要放进同步盘或仓库。</li>
+            <li><code>--json</code> 输出不含凭据与内部 id，但含联系方式：设置里关闭「隐藏账号联系方式」后是完整联系方式。把输出贴到 Issue 或聊天之前先看一眼。</li>
+            <li>栖木的命令行<strong>不需要也不接受</strong>任何 Token、Cookie 或密码；别把它们写进脚本或计划任务参数。</li>
+            <li>批量领取跳过冻结账号、限流即停；显式指定账号的单次领取不受冻结影响，适合偶尔手动收一个冻结账号的积分。</li>
+          </ul>
+          <p>交互式浏览与切换见<a href="../tui/">终端界面</a>；图形界面的操作位置见<a href="../gui/">桌面界面</a>。</p>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-main">
+      <div class="footer-intro">
+        <a class="footer-brand" href="../../">
+          <img alt="" src="../../assets/perch-small.svg" width="32" height="32">
+          <span class="footer-name">栖木 <span>CaDt-Perch</span></span>
+        </a>
+        <p>多平台 AI 账号的栖木 · 单文件 Windows 桌面端</p>
+      </div>
+      <nav class="footer-nav" aria-label="页脚导航">
+        <div class="footer-col">
+          <span class="footer-heading">文档</span>
+          <a href="../">概览</a>
+          <a href="../gui/">桌面界面</a>
+          <a href="./" aria-current="page">命令行</a>
+          <a href="../tui/">终端界面</a>
+        </div>
+        <div class="footer-col">
+          <span class="footer-heading">站内</span>
+          <a href="../../#features">功能</a>
+          <a href="../../#platforms">平台支持</a>
+          <a href="../../#download">下载</a>
+          <a href="../../#faq">常见问题</a>
+        </div>
+        <div class="footer-col">
+          <span class="footer-heading">项目</span>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases">GitHub Releases</a>
+          <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">更新日志</a>
+        </div>
+        <div class="footer-col footer-col-main">
+          <span class="footer-heading">CandySweet</span>
+          <a class="back-main" href="https://www.candysweet.top/">
+            <span class="back-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></svg>
+            </span>
+            <span class="back-text">
+              <strong>返回主站</strong>
+              <small>www.candysweet.top</small>
+            </span>
+          </a>
+        </div>
+      </nav>
+    </div>
+    <div class="wrap footer-base">
+      <span>Copyright © 2026 OraSkyC · CandySweet</span>
+      <span>MITNC-1.1</span>
+      <a class="to-top" href="#top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6m0 0-5 5m5-5 5 5"/></svg>
+        返回顶部
+      </a>
+    </div>
+    <div class="footer-mark" aria-hidden="true">PERCH</div>
+  </footer>
+
+  <script src="../../docs.js"></script>
+</body>
+</html>
