@@ -11,7 +11,7 @@ use crate::core::{
     clock,
     crypto::{self, base64url_encode},
     http::{self, form_encode},
-    model::{Account, CreditsState, ResetCredit, Usage, UsageWindow},
+    model::{Account, CreditsState, ResetCredit, ResetProbe, Usage, UsageWindow, WeeklyReading},
     platform::OAuthPrompt,
 };
 use serde_json::{Value, json};
@@ -241,17 +241,71 @@ fn parse_usage(value: &Value) -> Result<UsageSummary, FetchError> {
     })
 }
 
-fn query_usage_raw(auth: &Value) -> Result<UsageSummary, FetchError> {
-    let headers = json_headers(auth);
-    let response = request("GET", USAGE_URL, &headers, None)?;
+fn query_json(auth: &Value, url: &str) -> Result<Value, FetchError> {
+    let response = request("GET", url, &json_headers(auth), None)?;
     match response.status {
-        200..=299 => {
-            let value: Value =
-                serde_json::from_slice(&response.body).map_err(|_| FetchError::Format)?;
-            parse_usage(&value)
-        }
+        200..=299 => serde_json::from_slice(&response.body).map_err(|_| FetchError::Format),
         401 | 403 => Err(FetchError::Unauthorized),
         status => Err(FetchError::Status(status)),
+    }
+}
+
+fn query_usage_raw(auth: &Value) -> Result<UsageSummary, FetchError> {
+    parse_usage(&query_json(auth, USAGE_URL)?)
+}
+
+/// 不复用展示用的近似窗口匹配、附加限额或百分比截断。
+fn parse_week(value: &Value) -> Option<WeeklyReading> {
+    let limits = value.get("rate_limit")?;
+    let mut weeks = ["primary_window", "secondary_window"]
+        .into_iter()
+        .filter_map(|key| limits.get(key))
+        .filter(|w| w["limit_window_seconds"].as_u64() == Some(super::WEEK_WINDOW_SECS));
+    let week = weeks.next()?;
+    if weeks.next().is_some() {
+        return None;
+    }
+    let used = week.get("used_percent")?.as_f64()?;
+    let reset = sanitize_reset_at(week.get("reset_at")?.as_u64()?);
+    let plan = value.get("plan_type")?.as_str()?.trim();
+    if !(0.0..=100.0).contains(&used) || reset == 0 || plan.is_empty() {
+        return None;
+    }
+    Some(WeeklyReading {
+        plan: plan.to_owned(),
+        remaining: 100.0 - used,
+        reset,
+    })
+}
+
+fn probe_with(weekly_only: bool, get: impl Fn(&str) -> Result<Value, FetchError>) -> ResetProbe {
+    let usage = get(USAGE_URL);
+    let mut probe = ResetProbe {
+        week: usage.as_ref().ok().and_then(parse_week),
+        needs_login: matches!(usage, Err(FetchError::Unauthorized)),
+        cards: None,
+    };
+    if !weekly_only {
+        match get(RESET_URL) {
+            Ok(value) => probe.cards = parse_probe_cards(&value),
+            Err(FetchError::Unauthorized) => probe.needs_login = true,
+            Err(_) => {}
+        }
+    }
+    probe
+}
+
+/// 复用已有登录态维护；检测本身只查额度和卡列表，从不提交消费。
+pub(crate) fn reset_probe(store: &AccountStore, id: &str, weekly_only: bool) -> ResetProbe {
+    match fresh_auth(store, id) {
+        Ok(auth) if !auth_json::access_token(&auth).is_empty() => {
+            probe_with(weekly_only, |url| query_json(&auth, url))
+        }
+        Ok(_) | Err(PlatformError::NotLoggedIn) => ResetProbe {
+            needs_login: true,
+            ..ResetProbe::default()
+        },
+        Err(_) => ResetProbe::default(),
     }
 }
 
@@ -392,16 +446,41 @@ fn parse_expiry(value: Option<&Value>) -> Option<SystemTime> {
     }
 }
 
-fn parse_reset_list(value: &Value) -> Result<Vec<ResetCredit>, FetchError> {
-    let Some(credits) = value
+fn card_items(value: &Value) -> Option<&Vec<Value>> {
+    value
         .get("credits")
-        .or_else(|| {
-            value
-                .get("rate_limit_reset_credits")
-                .and_then(|v| v.get("credits"))
-        })
-        .and_then(Value::as_array)
-    else {
+        .or_else(|| value.pointer("/rate_limit_reset_credits/credits"))?
+        .as_array()
+}
+
+/// 展示列表可跳过失效条目；检测不能把残缺响应当作卡已消失。
+fn parse_probe_cards(value: &Value) -> Option<Vec<ResetCredit>> {
+    let items = card_items(value)?;
+    const EXPIRY_KEYS: [&str; 5] = [
+        "expires_at",
+        "expiresAt",
+        "expiration",
+        "expire_at",
+        "expireAt",
+    ];
+    for item in items {
+        if EXPIRY_KEYS
+            .iter()
+            .filter_map(|key| item.get(*key))
+            .any(|v| !v.is_null() && parse_expiry(Some(v)).is_none())
+        {
+            return None;
+        }
+        if item.get("status")?.as_str()?.trim().is_empty() {
+            return None;
+        }
+    }
+    let cards = parse_reset_list(value).ok()?;
+    (cards.len() == items.len()).then_some(cards)
+}
+
+fn parse_reset_list(value: &Value) -> Result<Vec<ResetCredit>, FetchError> {
+    let Some(credits) = card_items(value) else {
         return Ok(Vec::new());
     };
     Ok(credits
@@ -434,17 +513,7 @@ fn parse_reset_list(value: &Value) -> Result<Vec<ResetCredit>, FetchError> {
 }
 
 fn query_reset_list_raw(auth: &Value) -> Result<Vec<ResetCredit>, FetchError> {
-    let headers = json_headers(auth);
-    let response = request("GET", RESET_URL, &headers, None)?;
-    match response.status {
-        200..=299 => {
-            let value: Value =
-                serde_json::from_slice(&response.body).map_err(|_| FetchError::Format)?;
-            parse_reset_list(&value)
-        }
-        401 | 403 => Err(FetchError::Unauthorized),
-        status => Err(FetchError::Status(status)),
-    }
+    parse_reset_list(&query_json(auth, RESET_URL)?)
 }
 
 pub(crate) fn list_reset_credits(
@@ -517,14 +586,14 @@ pub(crate) fn consume_reset_credit(
     let response = match request("POST", CONSUME_URL, &headers, Some(body.as_bytes())) {
         Ok(response) => response,
         Err(_) => {
-            return Err(PlatformError::Message(
-                "重置卡消费结果未知，请刷新用量确认；不会自动重试。".into(),
+            return Err(PlatformError::ResetUncertain(
+                "重置卡消费结果未知，请刷新用量确认；不会自动重试。",
             ));
         }
     };
     if !(200..300).contains(&response.status) {
-        return Err(PlatformError::Message(
-            "重置卡请求没有成功，请刷新用量确认是否生效。".into(),
+        return Err(PlatformError::ResetUncertain(
+            "重置卡请求没有成功，请刷新用量确认是否生效。",
         ));
     }
     let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
@@ -537,8 +606,8 @@ pub(crate) fn consume_reset_credit(
             store.clear_reset_request_id(id, credit_id);
             Ok("当前没有需要重置的窗口，未消耗重置卡。".into())
         }
-        _ => Err(PlatformError::Message(
-            "重置卡结果未知，请刷新用量确认是否生效。".into(),
+        _ => Err(PlatformError::ResetUncertain(
+            "重置卡结果未知，请刷新用量确认是否生效。",
         )),
     }
 }
@@ -912,6 +981,78 @@ mod tests {
         .unwrap();
         assert!(near.five_hour.is_some());
         assert_eq!(window_label(18_060), "5 小时窗口");
+    }
+
+    fn weekly_fixture() -> Value {
+        json!({
+            "plan_type": "plus",
+            "rate_limit": {"secondary_window": {
+                "limit_window_seconds": 604800, "used_percent": 98.5, "reset_at": 2_000_000_000
+            }}
+        })
+    }
+
+    #[test]
+    fn probe_requires_one_exact_top_level_week() {
+        let mut usage = weekly_fixture();
+        let week = parse_week(&usage).unwrap();
+        assert_eq!(week.plan, "plus");
+        assert_eq!(week.remaining, 1.5);
+        assert_eq!(week.reset, 2_000_000_000);
+        usage["additional_rate_limits"] = json!([weekly_fixture()]);
+        assert!(parse_week(&usage).is_some());
+        usage["rate_limit"]["primary_window"] = json!({"limit_window_seconds": 604800});
+        assert!(parse_week(&usage).is_none());
+        usage["rate_limit"]["primary_window"] = Value::Null;
+        let window = &mut usage["rate_limit"]["secondary_window"];
+        window["limit_window_seconds"] = json!(604799);
+        assert!(parse_week(&usage).is_none());
+        for (key, invalid) in [
+            ("used_percent", json!(101)),
+            ("used_percent", Value::Null),
+            ("reset_at", json!(0)),
+            ("reset_at", json!(u64::MAX)),
+        ] {
+            let mut usage = weekly_fixture();
+            usage["rate_limit"]["secondary_window"][key] = invalid;
+            assert!(parse_week(&usage).is_none());
+        }
+    }
+
+    #[test]
+    fn probe_distinguishes_missing_cards_from_empty_list() {
+        for value in [
+            json!({}),
+            json!({"credits":null}),
+            json!({"credits":[{"status":"available"}]}),
+            json!({"credits":[{"id":"c"}]}),
+        ] {
+            assert!(parse_probe_cards(&value).is_none());
+        }
+        let empty = json!({"rate_limit_reset_credits":{"credits":[]}});
+        assert_eq!(parse_probe_cards(&empty), Some(vec![]));
+    }
+
+    #[test]
+    fn probe_keeps_partial_results_and_skips_cards_in_weekly_mode() {
+        let probe = probe_with(false, |url| match url {
+            USAGE_URL => Err(FetchError::Transport),
+            RESET_URL => Ok(json!({"credits":[]})),
+            _ => unreachable!(),
+        });
+        assert!(probe.week.is_none() && !probe.needs_login);
+        assert_eq!(probe.cards, Some(vec![]));
+        let probe = probe_with(false, |url| match url {
+            USAGE_URL => Ok(weekly_fixture()),
+            RESET_URL => Err(FetchError::Unauthorized),
+            _ => unreachable!(),
+        });
+        assert!(probe.week.is_some() && probe.cards.is_none() && probe.needs_login);
+        let probe = probe_with(true, |url| {
+            assert_eq!(url, USAGE_URL);
+            Ok(weekly_fixture())
+        });
+        assert!(probe.week.is_some() && probe.cards.is_none() && !probe.needs_login);
     }
 
     #[test]

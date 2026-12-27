@@ -95,6 +95,13 @@ pub struct Settings {
     /// 定时自动预热 Codex 桌面账号；会发送真实请求，默认关闭。
     #[serde(default)]
     pub codex_auto_warmup: bool,
+    /// 检测与预热相互独立；只有显式勾选才会发起查询。
+    #[serde(default)]
+    pub reset_enabled: bool,
+    #[serde(default = "default_reset_minutes")]
+    pub reset_minutes: u64,
+    #[serde(default)]
+    pub reset_accounts: BTreeSet<String>,
     /// 自动预热的检查间隔（分钟），范围 5–1440。
     #[serde(default = "default_warmup_interval")]
     pub codex_auto_warmup_interval_minutes: u64,
@@ -150,8 +157,15 @@ pub fn parse_clock(text: &str) -> Option<(u8, u8)> {
     (hour < 24 && minute < 60).then_some((hour, minute))
 }
 
+fn default_reset_minutes() -> u64 {
+    30
+}
+
 impl Settings {
     pub fn normalized(mut self) -> Self {
+        self.reset_minutes = self.reset_minutes.clamp(5, 1440);
+        self.reset_accounts
+            .retain(|id| id.starts_with("cxa-") && id.len() > 4 && id.len() <= 256);
         self.codex_auto_warmup_interval_minutes =
             self.codex_auto_warmup_interval_minutes.clamp(5, 1440);
         if self.background_refresh_minutes != 0 {
@@ -222,6 +236,9 @@ impl Default for Settings {
             mask_contacts: true,
             theme: ThemeChoice::System,
             codex_preserve_sessions: true,
+            reset_enabled: false,
+            reset_minutes: default_reset_minutes(),
+            reset_accounts: BTreeSet::new(),
             codex_auto_warmup: false,
             codex_auto_warmup_interval_minutes: default_warmup_interval(),
             codex_auto_warmup_schedule: false,
@@ -262,6 +279,170 @@ pub fn save(settings: &Settings) -> Result<(), secret::SecretError> {
     let path = path()?;
     let bytes = serde_json::to_vec_pretty(settings).map_err(|_| secret::SecretError::Write)?;
     secret::write_atomic(&path, &bytes)
+}
+
+/// 账号是否已冻结；供没有工作台快照的调用方（命令行）使用。
+pub fn is_frozen(settings: &Settings, platform: PlatformId, account_id: &str) -> bool {
+    settings
+        .frozen_accounts
+        .contains(&frozen_account_key(platform, account_id))
+}
+
+/// 在主程序之外修改设置失败的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    /// 找不到当前用户的主目录。
+    NoHome,
+    /// 设置文件存在却读不懂：不能用默认值把它覆盖掉。
+    Unreadable,
+    /// 写入失败。
+    Write,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoHome => "找不到当前用户的主目录，无法保存设置。",
+            Self::Unreadable => "设置文件读不懂，为避免覆盖其他设置，本次修改没有保存。",
+            Self::Write => "设置没有写入，请检查目录权限和磁盘空间。",
+        })
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+/// 在现有设置上做一处修改并保存，供主程序之外的进程（命令行）使用。
+/// 与 [`load`] 不同：文件存在却读不懂时返回错误而不是退回默认值，
+/// 否则“默认值加一处改动”会把其余设置全部冲掉。写入前保留一份备份；
+/// `change` 返回 false 表示没有变化，不写文件。
+pub fn update(change: impl FnOnce(&mut Settings) -> bool) -> Result<Settings, UpdateError> {
+    update_at(path().map_err(|_| UpdateError::NoHome)?, change)
+}
+
+fn update_at(
+    path: PathBuf,
+    change: impl FnOnce(&mut Settings) -> bool,
+) -> Result<Settings, UpdateError> {
+    let mut settings = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
+            .ok()
+            .filter(|settings| settings.version == VERSION)
+            .map(Settings::normalized)
+            .ok_or(UpdateError::Unreadable)?,
+        // 文件还不存在时从默认值开始，等同于主程序第一次保存。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(_) => return Err(UpdateError::Unreadable),
+    };
+    if !change(&mut settings) {
+        return Ok(settings);
+    }
+    let bytes = serde_json::to_vec_pretty(&settings).map_err(|_| UpdateError::Write)?;
+    secret::write_with_backup(&path, &bytes, 1).map_err(|_| UpdateError::Write)?;
+    Ok(settings)
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    /// 每个用例独占的临时目录，离开作用域时删除。
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("cadt-perch-settings-{name}-{}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn update_creates_missing_file_and_keeps_other_settings() {
+        let scratch = Scratch::new("update-create");
+        let path = scratch.0.join("settings.json");
+        let settings = update_at(path.clone(), |settings| {
+            settings.mask_contacts = false;
+            true
+        })
+        .unwrap();
+        assert!(!settings.mask_contacts);
+        // 已有文件：在原设置上改一处，其余保持。
+        let settings = update_at(path.clone(), |settings| {
+            settings.frozen_accounts.insert("zcode-cn|a".to_owned());
+            true
+        })
+        .unwrap();
+        assert!(!settings.mask_contacts, "改冻结不应把脱敏设置冲回默认值");
+        assert!(settings.frozen_accounts.contains("zcode-cn|a"));
+        assert!(
+            path.with_file_name("settings.json.1.bak").is_file(),
+            "写前留一份备份"
+        );
+    }
+
+    #[test]
+    fn update_refuses_to_overwrite_unreadable_file() {
+        let scratch = Scratch::new("update-corrupt");
+        let path = scratch.0.join("settings.json");
+        fs::write(&path, b"{not json").unwrap();
+        let error = update_at(path.clone(), |settings| {
+            settings.mask_contacts = false;
+            true
+        })
+        .unwrap_err();
+        assert_eq!(error, UpdateError::Unreadable);
+        assert_eq!(fs::read(&path).unwrap(), b"{not json", "损坏的文件原样保留");
+    }
+
+    #[test]
+    fn update_skips_write_when_nothing_changes() {
+        let scratch = Scratch::new("update-noop");
+        let path = scratch.0.join("settings.json");
+        update_at(path.clone(), |settings| {
+            settings.reminders = true;
+            true
+        })
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        update_at(path.clone(), |settings| {
+            settings.frozen_accounts.insert("x|a".to_owned());
+            settings.frozen_accounts.remove("x|a");
+            false
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before, "没有变化时不写文件");
+        assert!(!path.with_file_name("settings.json.1.bak").is_file());
+    }
+
+    #[test]
+    fn is_frozen_matches_platform_and_account() {
+        let platform = PlatformId::new(
+            crate::core::model::PlatformKind::Codex,
+            crate::core::model::Edition::International,
+        );
+        let mut settings = Settings::default();
+        settings
+            .frozen_accounts
+            .insert(frozen_account_key(platform, "a"));
+        assert!(is_frozen(&settings, platform, "a"));
+        // 平台或账号不同都不算冻结。
+        assert!(!is_frozen(&settings, platform, "b"));
+        assert!(!is_frozen(
+            &settings,
+            PlatformId::new(
+                crate::core::model::PlatformKind::ZCode,
+                crate::core::model::Edition::China
+            ),
+            "a"
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -355,6 +355,23 @@ impl AutoClaimSettings {
     }
 }
 
+/// 周窗口和重置卡独立读取；只有明确返回空列表时 cards 才是 Some(vec![])。
+#[derive(Default)]
+pub struct ResetProbe {
+    pub week: Option<WeeklyReading>,
+    pub cards: Option<Vec<ResetCredit>>,
+    pub needs_login: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct WeeklyReading {
+    pub plan: String,
+    /// 剩余百分比（0–100）。
+    pub remaining: f64,
+    /// 服务端窗口重置时间（Unix 秒）。
+    pub reset: u64,
+}
+
 /// 可用的重置卡（只读视图）。`id` 用于提交消费，不展示给用户。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResetCredit {

@@ -321,7 +321,7 @@ fn classify_daily_error(error: PlatformError) -> AccountOutcome {
             reason: error.to_string(),
             needs_login: false,
         },
-        PlatformError::System => AccountOutcome::Failed {
+        PlatformError::ResetUncertain(_) | PlatformError::System => AccountOutcome::Failed {
             reason: error.to_string(),
             retryable: false,
             rate_limited: false,

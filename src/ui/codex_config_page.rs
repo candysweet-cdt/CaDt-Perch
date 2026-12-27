@@ -1,4 +1,4 @@
-//! Codex 专用配置页：自动预热卡片（总开关、限定时段、参与账号）与切号保留本地会话。
+//! Codex 专用配置页：自动预热、重置检测与切号保留本地会话。
 //! 渲染帧只发出 UiEvent，读写设置与调度由应用层完成。
 
 use super::{
@@ -22,6 +22,11 @@ pub(crate) struct View {
     /// (账号 id, 展示名, 是否参与自动预热)；只含已保存的 Codex 桌面账号。
     pub accounts: Vec<(String, String, bool)>,
     pub status: Option<String>,
+    pub reset_enabled: bool,
+    pub reset_minutes: u64,
+    pub reset_accounts: Vec<(String, String, bool)>,
+    pub reset_status: Vec<String>,
+    pub reset_history: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -147,20 +152,50 @@ fn schedule_fields(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: 
     );
 }
 
-fn chip_list(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mut Vec<UiEvent>) {
-    for (id, label, checked) in &view.accounts {
-        let chip = widgets::check_chip(ui, p, fonts, *checked, label);
-        if widgets::activated(ui, &chip) {
-            chip.request_focus();
-            events.push(UiEvent::ToggleCodexAutoWarmupAccount(id.clone()));
-        }
-    }
+struct AccountGroup<'a> {
+    title: &'static str,
+    note: &'static str,
+    accounts: &'a [(String, String, bool)],
+    toggle: fn(String) -> UiEvent,
 }
 
-/// 「自动预热账号」：左侧标题与说明，右侧竖排账号胶囊；太窄时胶囊换行放到说明下方。
-fn accounts_row(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mut Vec<UiEvent>) {
+/// 宽窗分两列，窄窗把账号放在说明下方；预热和检测独立取值、分发。
+fn accounts_row(
+    ui: &mut Ui,
+    p: &Palette,
+    fonts: Fonts,
+    group: AccountGroup<'_>,
+    events: &mut Vec<UiEvent>,
+) {
     let row_width = ui.available_width();
-    let widest = view
+    let description = |ui: &mut Ui| {
+        ui.label(widgets::rich(
+            group.title,
+            fonts.regular(t::BODY.size),
+            p.text.color32(),
+        ));
+        ui.add_space(t::SPACE[1]);
+        caption(ui, p, fonts, group.note);
+    };
+    let mut chips = |ui: &mut Ui| {
+        for (id, label, checked) in group.accounts {
+            // 超长别名用原生复选框换行，避免裁掉名称或扩大横向布局。
+            let chip = if widgets::check_chip_size(ui, fonts, label).x > row_width {
+                let mut selected = *checked;
+                ui.checkbox(
+                    &mut selected,
+                    widgets::rich(label, fonts.regular(t::BODY.size), p.text.color32()),
+                )
+            } else {
+                widgets::check_chip(ui, p, fonts, *checked, label)
+            };
+            if widgets::activated(ui, &chip) {
+                chip.request_focus();
+                events.push((group.toggle)(id.clone()));
+            }
+        }
+    };
+    let widest = group
         .accounts
         .iter()
         .map(|(_, label, _)| widgets::check_chip_size(ui, fonts, label).x)
@@ -170,78 +205,170 @@ fn accounts_row(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mu
             let left = row_width - widest - t::SPACE[4];
             ui.vertical(|ui| {
                 ui.set_width(left);
-                ui.label(widgets::rich(
-                    "自动预热账号",
-                    fonts.regular(t::BODY.size),
-                    p.text.color32(),
-                ));
-                ui.add_space(t::SPACE[1]);
-                caption(ui, p, fonts, ACCOUNT_NOTE);
+                description(ui);
             });
             ui.add_space(t::SPACE[4]);
             ui.vertical(|ui| {
                 ui.set_width(widest);
                 ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                    chip_list(ui, p, fonts, view, events);
+                    chips(ui);
                 });
             });
         });
     } else {
-        ui.label(widgets::rich(
-            "自动预热账号",
-            fonts.regular(t::BODY.size),
-            p.text.color32(),
-        ));
-        ui.add_space(t::SPACE[1]);
-        caption(ui, p, fonts, ACCOUNT_NOTE);
+        description(ui);
         ui.add_space(t::SPACE[2]);
-        if view.accounts.is_empty() {
-            caption(ui, p, fonts, "还没有已保存的 Codex 桌面账号。");
+        if group.accounts.is_empty() {
+            caption(ui, p, fonts, "暂无可选的 Codex 桌面账号。");
+        } else if widest > row_width {
+            chips(ui);
         } else {
-            ui.horizontal_wrapped(|ui| {
-                chip_list(ui, p, fonts, view, events);
-            });
+            ui.horizontal_wrapped(chips);
         }
     }
 }
 
-/// 自动预热卡片：总开关、限定时段、参与账号，行间用细分隔线隔开。
-fn warmup_card(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mut Vec<UiEvent>) {
+fn card(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.surface.color32())
         .stroke(Stroke::new(1.0, p.divider.color32()))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(20, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+}
+
+/// 自动预热卡片：总开关、限定时段、参与账号，行间用细分隔线隔开。
+fn warmup_card(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mut Vec<UiEvent>) {
+    card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add_space(t::SPACE[2]);
+        if switch_row(ui, p, fonts, "自动预热 5h 窗口", view.auto_warmup, true) {
+            events.push(UiEvent::SetCodexAutoWarmup(!view.auto_warmup));
+        }
+        ui.add_space(t::SPACE[4]);
+        widgets::rule(ui, p, ui.available_width());
+        ui.add_space(t::SPACE[4]);
+        // 限定时段依附于自动预热：总开关关闭时整行禁用，不响应点击。
+        if switch_row(
+            ui,
+            p,
+            fonts,
+            "限定自动预热时段",
+            view.schedule,
+            view.auto_warmup,
+        ) {
+            events.push(UiEvent::SetCodexAutoWarmupSchedule(!view.schedule));
+        }
+        if view.auto_warmup && view.schedule {
             ui.add_space(t::SPACE[2]);
-            if switch_row(ui, p, fonts, "自动预热 5h 窗口", view.auto_warmup, true) {
-                events.push(UiEvent::SetCodexAutoWarmup(!view.auto_warmup));
-            }
-            ui.add_space(t::SPACE[4]);
-            widgets::rule(ui, p, ui.available_width());
-            ui.add_space(t::SPACE[4]);
-            // 限定时段依附于自动预热：总开关关闭时整行禁用，不响应点击。
-            if switch_row(
-                ui,
-                p,
-                fonts,
-                "限定自动预热时段",
-                view.schedule,
-                view.auto_warmup,
-            ) {
-                events.push(UiEvent::SetCodexAutoWarmupSchedule(!view.schedule));
-            }
-            if view.auto_warmup && view.schedule {
-                ui.add_space(t::SPACE[2]);
-                schedule_fields(ui, p, fonts, view, events);
-            }
-            ui.add_space(t::SPACE[4]);
-            widgets::rule(ui, p, ui.available_width());
-            ui.add_space(t::SPACE[4]);
-            accounts_row(ui, p, fonts, view, events);
-            ui.add_space(t::SPACE[2]);
-        });
+            schedule_fields(ui, p, fonts, view, events);
+        }
+        ui.add_space(t::SPACE[4]);
+        widgets::rule(ui, p, ui.available_width());
+        ui.add_space(t::SPACE[4]);
+        accounts_row(
+            ui,
+            p,
+            fonts,
+            AccountGroup {
+                title: "自动预热账号",
+                note: ACCOUNT_NOTE,
+                accounts: &view.accounts,
+                toggle: UiEvent::ToggleCodexAutoWarmupAccount,
+            },
+            events,
+        );
+        ui.add_space(t::SPACE[2]);
+    });
+}
+
+fn parse_minutes(text: &str) -> Option<u64> {
+    text.trim().parse().ok().filter(|n| (5..=1440).contains(n))
+}
+
+fn interval_field(ui: &mut Ui, p: &Palette, fonts: Fonts, saved: u64, events: &mut Vec<UiEvent>) {
+    let id = ui.make_persistent_id("codex-reset-minutes");
+    let mut draft = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| saved.to_string());
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let response = ui
+        .horizontal_wrapped(|ui| {
+            let label = ui.label(widgets::rich(
+                "检测间隔（分钟）",
+                fonts.regular(t::BODY.size),
+                p.text.color32(),
+            ));
+            ui.add(
+                TextEdit::singleline(&mut draft)
+                    .id(id)
+                    .font(fonts.regular(t::BODY.size))
+                    .text_color(p.text.color32())
+                    .desired_width(64.0),
+            )
+            .labelled_by(label.id)
+        })
+        .inner;
+    let minutes = parse_minutes(&draft);
+    if minutes.is_none() {
+        ui.label(widgets::rich(
+            "请输入 5–1440 的整数，未保存。",
+            fonts.regular(t::CAPTION.size),
+            p.warning.color32(),
+        ));
+    } else {
+        caption(ui, p, fonts, "5–1440 分钟，按回车或离开输入框保存。");
+    }
+    // 避免键入 600 时先按 6、60 两次重新调度。
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+        if response.lost_focus()
+            && !escape
+            && let Some(n) = minutes.filter(|&n| n != saved)
+        {
+            events.push(UiEvent::SetCodexResetMinutes(n));
+        }
+    }
+}
+
+fn reset_card(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mut Vec<UiEvent>) {
+    card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if switch_row(ui, p, fonts, "重置检测与通知", view.reset_enabled, true) {
+            events.push(UiEvent::SetCodexResetEnabled(!view.reset_enabled));
+        }
+        caption(ui, p, fonts, "仅提醒新可用重置卡和周额度提前恢复至少 5 个百分点。首次检测只记录现状，不监听 5h，不自动用卡。");
+        ui.add_space(t::SPACE[3]);
+        interval_field(ui, p, fonts, view.reset_minutes, events);
+        ui.add_space(t::SPACE[3]);
+        widgets::rule(ui, p, ui.available_width());
+        ui.add_space(t::SPACE[3]);
+        accounts_row(ui, p, fonts, AccountGroup {
+            title: "检测账号",
+            note: "只检测勾选的桌面订阅账号，与自动预热无关。栖木在托盘运行时仍会检测，退出后停止。",
+            accounts: &view.reset_accounts,
+            toggle: UiEvent::ToggleCodexResetAccount,
+        }, events);
+        heading(ui, p, fonts, "检测状态");
+        if !view.reset_accounts.iter().any(|(_, _, checked)| *checked) {
+            caption(ui, p, fonts, "请勾选要检测的账号");
+        } else if !view.reset_enabled {
+            caption(ui, p, fonts, "检测已关闭");
+        } else if view.reset_status.is_empty() {
+            caption(ui, p, fonts, "等待首次检测");
+        }
+        for line in &view.reset_status {
+            caption(ui, p, fonts, line);
+        }
+        heading(ui, p, fonts, "最近记录");
+        if view.reset_history.is_empty() {
+            caption(ui, p, fonts, "暂无重置通知记录");
+        }
+        for line in &view.reset_history {
+            caption(ui, p, fonts, line);
+        }
+    });
 }
 
 pub(crate) fn show(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: &mut Vec<UiEvent>) {
@@ -282,6 +409,8 @@ pub(crate) fn show(ui: &mut Ui, p: &Palette, fonts: Fonts, view: &View, events: 
             ui.add_space(t::SPACE[1]);
             caption(ui, p, fonts, PRESERVE_NOTE);
             ui.add_space(t::SPACE[4]);
+            reset_card(ui, p, fonts, view, events);
+            ui.add_space(t::SPACE[4]);
         });
 }
 
@@ -308,6 +437,11 @@ mod tests {
                 ("cxa-1".to_owned(), "oraskyc@hotmail.com".to_owned(), true),
                 ("cxa-2".to_owned(), "1213hzc@gmail.com".to_owned(), true),
             ],
+            reset_enabled: false,
+            reset_minutes: 30,
+            reset_accounts: vec![("cxa-1".into(), "测试甲".into(), false)],
+            reset_status: vec![],
+            reset_history: vec![],
             status: None,
             error: None,
         }
@@ -364,7 +498,7 @@ mod tests {
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(width, 720.0),
+                    egui::vec2(width, 1400.0),
                 )),
                 ..Default::default()
             },
@@ -417,6 +551,109 @@ mod tests {
         assert!(
             right <= 360.0,
             "窄窗下文字不应溢出：right={right}，texts={texts:?}"
+        );
+    }
+
+    #[test]
+    fn reset_interval_rejects_incomplete_and_out_of_range_values() {
+        for text in ["", "4", "1441", "5.5", "-30", "30x"] {
+            assert_eq!(parse_minutes(text), None);
+        }
+        for n in [5, 30, 1440] {
+            assert_eq!(parse_minutes(&n.to_string()), Some(n));
+        }
+    }
+
+    #[test]
+    fn reset_status_and_history_wrap_in_both_themes() {
+        let mut v = view(true, false);
+        let (empty, _) = render(&v, 900.0);
+        assert!(empty.iter().any(|s| s == "请勾选要检测的账号"));
+        v.reset_enabled = true;
+        v.reset_accounts[0].2 = true;
+        v.reset_status
+            .push("测试甲 · 上次成功 09:30 · 可用卡数未知 · 查询失败".into());
+        v.reset_history = vec![
+            "09:30 测试甲 新增 1 张重置卡".into(),
+            "09:00 测试甲 周额度提前恢复：20% → 25%".into(),
+        ];
+        for palette in [t::LIGHT, t::DARK] {
+            let mut events = Vec::new();
+            let mut out = Context::default().run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| reset_card(ui, &palette, fonts(), &v, &mut events),
+            );
+            out.textures_delta.clear();
+            let lines = texts(&out);
+            assert!(events.is_empty());
+            assert!(text_right(&out) <= 320.0);
+            assert!(lines.contains(&v.reset_status[0]));
+            assert!(
+                lines
+                    .windows(2)
+                    .any(|pair| pair == v.reset_history.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_routes_the_same_account_to_independent_controls() {
+        let ctx = Context::default();
+        let v = view(false, false);
+        let mut events = vec![];
+        let mut frame = |key: Option<egui::Key>| {
+            let mut raw = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 1400.0),
+                )),
+                ..Default::default()
+            };
+            if let Some(key) = key {
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            ctx.run_ui(raw, |ui| show(ui, &t::LIGHT, fonts(), &v, &mut events))
+                .textures_delta
+                .clear();
+        };
+        frame(None);
+        for _ in 0..16 {
+            frame(Some(egui::Key::Tab));
+            frame(Some(egui::Key::Space));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::SetCodexResetEnabled(true)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::ToggleCodexResetAccount(id) if id == "cxa-1"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::ToggleCodexAutoWarmupAccount(id) if id == "cxa-1"))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, UiEvent::ToggleCodexResetAccount(id) if id == "cxa-2"))
         );
     }
 

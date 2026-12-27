@@ -74,8 +74,8 @@ impl Workbench {
         }
     }
 }
-const MAX_LABEL_CHARS: usize = 80;
-const LABEL_ERROR: &str = "别名应为 1–80 个字符。";
+pub(crate) const MAX_LABEL_CHARS: usize = 80;
+pub(crate) const LABEL_ERROR: &str = "别名应为 1–80 个字符。";
 const SPAWN_ERROR: &str = "后台任务没有启动，请稍后重试。";
 
 pub struct Workbench {

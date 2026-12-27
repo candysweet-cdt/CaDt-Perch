@@ -19,7 +19,7 @@ pub(crate) mod transport;
 use crate::core::{
     model::{
         Account, CheckinState, ClaimOutcome, CreditsState, Edition, PlatformId, PlatformKind,
-        ResetCredit,
+        ResetCredit, ResetProbe,
     },
     platform::{Installation, OAuthPrompt, Platform, PlatformError},
     secret,
@@ -333,6 +333,15 @@ impl Platform for Codex {
         })?;
         let store = self.store()?;
         desktop_api::oauth_complete(&store, pending, code)
+    }
+
+    fn reset_probe(&mut self, account_id: &str, weekly_only: bool) -> ResetProbe {
+        if !self.desktop_id(account_id) {
+            return ResetProbe::default();
+        }
+        self.store()
+            .map(|store| desktop_api::reset_probe(&store, account_id, weekly_only))
+            .unwrap_or_default()
     }
 
     fn list_reset_credits(&mut self, account_id: &str) -> Result<Vec<ResetCredit>, PlatformError> {

@@ -63,6 +63,10 @@ CaDt-Perch（栖木）用一个本地绿色程序解决这些：**账号在这�
 
 ### Codex / Claude / Antigravity
 
+**Codex → 配置 → 重置检测与通知**：默认关闭，独立勾选桌面订阅账号，每 30 分钟检查一次（可设 5–1440 分钟）。栖木运行时生效，隐藏到托盘仍可检测。首次只记录现状；以后新出现可用重置卡，或原定周重置前剩余额度增加至少 5 个百分点（如 20% 到 25%）并在约一分钟后复查确认，会发送 Windows 托盘提醒。配置页保留最近 100 条本地记录，系统拦截通知时仍可查看。
+
+不监听 5h，不提醒正常跨周，不自动用卡。在栖木内主动用卡成功或提交结果不确定后，下一次有效周读数只重建基线。其他客户端用卡无法与平台恢复区分。轮询只能看到采样间净变化，期间已被消耗的额度可能无法发现。关闭或取消勾选后重新启用，不补报停用期间变化。
+
 - **Codex**：桌面账号快照切换（含关闭并切换）、5 小时 / 一周窗口额度、重置卡列表与消费、手动与自动预热（5 小时窗口重置后触发，可限定时段与账号）、OAuth 粘贴回调、账号导入导出；CLI 独立配置与桌面账号同页管理。
 - **Claude**：OAuth 凭据切换、API Key 账户（别名 / Base URL / Key / 模型，密钥掩码）、额度查询、OAuth 添加、导入导出。
 - **Antigravity**：Google 账号凭据读写（凭据管理器 + 回退文件）、OAuth 添加、额度查询、快照切换、导入导出。
@@ -146,16 +150,30 @@ CaDt-Perch（栖木）用一个本地绿色程序解决这些：**账号在这�
 ## 命令行
 
 ```text
-cadt-perch.exe list   [--platform <平台>]        列出各平台账号（别名、当前使用标记）
-cadt-perch.exe status [--platform <平台>]        查询额度与签到状态
-cadt-perch.exe claim  [--platform <平台>] --all  领取今日可领积分 / 签到（需 --all 确认）
-cadt-perch.exe switch <平台> <别名或序号>        切换账号（序号来自 list）
-cadt-perch.exe tui                               简易交互界面：↑/↓ 选择，Enter 确认，Esc 退出
-cadt-perch.exe --tray                            启动后直接收进托盘
+cadt-perch.exe list    [-p <平台>]                        列出账号（别名、当前使用标记、已冻结）
+cadt-perch.exe status  [-p <平台>]                        查询额度、今日签到与可领的活动套餐
+cadt-perch.exe claim   [-p <平台>] [--all]                领取今日积分 / 签到（不带 --all 只列出可领取的账号）
+cadt-perch.exe claim   <平台> <别名或序号>                 只领取这一个账号
+cadt-perch.exe switch  <平台> <别名或序号> [--close]       切换账号（序号来自 list；--close 先关闭运行中的客户端）
+cadt-perch.exe switch  <平台> --next [--close]            轮换到下一个账号
+cadt-perch.exe detect  [-p <平台>]                        客户端是否安装、版本与是否在运行
+cadt-perch.exe usage   [--top <数量>]                     Token 用量分析（只读本机会话日志）
+cadt-perch.exe history <平台> <别名或序号> [--days <天数>]  最近几天的额度趋势与消耗速度
+cadt-perch.exe account rename|remove|import-current|freeze|unfreeze <平台> <别名或序号>
+cadt-perch.exe account export <平台> --out <文件> --yes    导出账号库（含明文凭据）
+cadt-perch.exe account import <平台> --file <文件>         从导出文件导入
+cadt-perch.exe tui                                        简易交互界面：↑/↓ 选择，Enter 确认，c 领取，r 刷新，Esc 退出
+cadt-perch.exe --tray                                     启动 GUI 并直接收进托盘
 cadt-perch.exe --version / --help
 ```
 
-平台取值：`workbuddy-cn` `workbuddy-intl` `zcode-cn` `qoder-cn` `qoder-intl` `minimax-cn` `minimax-intl` `antigravity-intl` `codex-intl` `claude-intl` `zhipu-qingyan-cn` `trae-cn` `doubao-work-cn`。子命令直接调用平台适配器，不打开界面；主程序已在运行时只提示并退出。
+平台取值：`workbuddy-cn` `workbuddy-intl` `zcode-cn` `qoder-cn` `qoder-intl` `minimax-cn` `minimax-intl` `antigravity-intl` `codex-intl` `claude-intl` `zhipu-qingyan-cn` `trae-cn` `doubao-work-cn`。子命令直接调用平台适配器，不打开界面；主程序已在运行时提示后照常执行，账号库的写操作沿用各平台自己的文件锁，完成后请在主窗口刷新。`help <子命令>` 查看单个子命令的用法。
+
+- `--json`：`list` / `status` / `detect` / `usage` / `history` 以 JSON 输出，只含平台、别名、按设置脱敏的联系方式和状态，不含账号内部标识与凭据；提示与诊断走标准错误。
+- 退出码：`0` 成功；`1` 命令没有执行成功（平台调用出错、被拒绝、操作中断）；`2` 用法错误；`3` 一个账号都没有。额度「不可用」「需重新登录」是查到的状态，不算查询失败，需要区分时读 `--json` 里的 `state` 与 `reason`。
+- 批量领取跳过已冻结的账号，平台要求限流时停止该平台剩余的账号；显式指定账号的单次领取不受冻结影响。
+- `account freeze` / `account unfreeze` 在主程序运行时拒绝执行：主程序使用内存里的设置，命令行的修改会被它下次保存时覆盖，也不会立即生效。
+- `account export` 必须显式指定输出文件并加 `--yes`，目标文件已存在时不覆盖。
 
 ## 数据位置
 

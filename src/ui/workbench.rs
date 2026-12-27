@@ -111,6 +111,9 @@ pub(crate) enum UiEvent {
     SetCodexAutoWarmupSchedule(bool),
     SetCodexAutoWarmupTime(bool, String),
     ToggleCodexAutoWarmupAccount(String),
+    SetCodexResetEnabled(bool),
+    SetCodexResetMinutes(u64),
+    ToggleCodexResetAccount(String),
     RefreshAnalysis,
     ProxyStart,
     ProxyStop,
@@ -394,6 +397,11 @@ impl UiState {
                                     start: app.codex_auto_warmup_window().0.to_owned(),
                                     end: app.codex_auto_warmup_window().1.to_owned(),
                                     accounts: app.codex_warmup_accounts(),
+                                    reset_enabled: app.reset_enabled(),
+                                    reset_minutes: app.reset_minutes(),
+                                    reset_accounts: app.reset_accounts(),
+                                    reset_status: app.reset_status(),
+                                    reset_history: app.reset_history(),
                                     status: app.codex_auto_warmup_status().map(str::to_owned),
                                     error: app.settings_error().map(str::to_owned),
                                 };
@@ -1006,6 +1014,9 @@ impl UiState {
                 app.set_codex_auto_warmup_time(start, &text)
             }
             UiEvent::ToggleCodexAutoWarmupAccount(id) => app.toggle_codex_auto_warmup_account(&id),
+            UiEvent::SetCodexResetEnabled(on) => app.set_reset_enabled(on),
+            UiEvent::SetCodexResetMinutes(minutes) => app.set_reset_minutes(minutes),
+            UiEvent::ToggleCodexResetAccount(id) => app.toggle_reset_account(&id),
             UiEvent::RefreshAnalysis => app.request_analysis(),
             UiEvent::CloseHistory => app.close_history(),
             UiEvent::BackupExportBegin => app.backup_export_begin(),

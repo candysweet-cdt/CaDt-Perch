@@ -11,6 +11,7 @@ pub(crate) mod bindings;
 pub(crate) mod browser;
 mod claims;
 mod codex_desktop;
+mod codex_reset;
 mod codex_warmup;
 mod file_dialog;
 pub(crate) mod fonts;
@@ -82,6 +83,7 @@ pub const PLATFORMS: [PlatformId; 13] = [
 ];
 
 enum AppEvent {
+    Reset(Box<codex_reset::Event>),
     CodexDesktop(codex_desktop::Event),
     MiniMax(minimax::Event),
     Browser(browser::Event),
@@ -208,6 +210,7 @@ pub struct App {
     codex_warmup_anchors: BTreeMap<String, crate::platforms::codex::WarmupAnchor>,
     /// 预热兜底加载账号列表失败后的下次重试时刻。
     codex_warmup_accounts_retry_at: Option<std::time::Instant>,
+    reset: codex_reset::Monitor,
     preserve_status: Option<String>,
     history: Option<history::Session>,
     background: background::State,
@@ -281,6 +284,7 @@ impl App {
             codex_auto_warmup_failures: BTreeMap::new(),
             codex_auto_warmup_refresh_pending: None,
             codex_warmup_anchors: BTreeMap::new(),
+            reset: Default::default(),
             codex_warmup_accounts_retry_at: None,
             preserve_status: None,
             history: None,
@@ -732,12 +736,22 @@ impl App {
                 }
                 AppEvent::OfficialGuide(id, opened) => self.workbench.finish_guide(id, opened),
                 AppEvent::MiniMax(event) => self.minimax_event(event),
+                AppEvent::Reset(event) => self.reset_event(*event),
                 AppEvent::CodexDesktop(event) => self.codex_desktop_event(event),
                 AppEvent::Captcha(request, outcome) => {
                     self.handle_captcha_outcome(request, outcome);
                 }
                 AppEvent::Platform(event) => {
                     let platform = event.platform;
+                    if platform == codex_warmup::CODEX
+                        && let JobResult::ResetCreditUsed {
+                            account_id,
+                            result: Ok(_) | Err(PlatformError::ResetUncertain(_)),
+                            ..
+                        } = &event.result
+                    {
+                        self.reset.manual(account_id);
+                    }
                     match event.result {
                         JobResult::ClaimPrepared {
                             request,
@@ -769,6 +783,11 @@ impl App {
                             } = &result
                             {
                                 self.record_history(platform, account_id, state);
+                                if platform == codex_warmup::CODEX
+                                    && matches!(state, CreditsState::Usage(_))
+                                {
+                                    self.resume_reset(account_id);
+                                }
                                 // 额度恢复可读（并非登录失效）时，解除自动预热的需登录暂停。
                                 if platform == codex_warmup::CODEX
                                     && !matches!(state, CreditsState::NeedsLogin)
@@ -901,6 +920,7 @@ impl App {
         }
         self.tick_auto_claim();
         self.tick_codex_auto_warmup();
+        self.tick_reset();
         self.tick_schedules();
         self.tick_background();
         had_events
@@ -1381,6 +1401,9 @@ impl App {
         let commands = self
             .workbench
             .begin_consume_reset_credit(account_id, credit_id);
+        if !commands.is_empty() {
+            self.reset.generation += 1;
+        }
         self.dispatch(commands);
     }
 

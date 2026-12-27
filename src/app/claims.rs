@@ -682,7 +682,10 @@ impl App {
             PlatformError::AccountNotFound => {
                 self.finish_current_claim(Tally::Skipped, None);
             }
-            PlatformError::NotInstalled | PlatformError::System | PlatformError::Message(_) => {
+            PlatformError::ResetUncertain(_)
+            | PlatformError::NotInstalled
+            | PlatformError::System
+            | PlatformError::Message(_) => {
                 let message = error.to_string();
                 let single_message = message.clone();
                 self.finish_current_claim(tally, Some((NoticeKind::Warning, single_message)));
@@ -1016,6 +1019,7 @@ mod tests {
             codex_auto_warmup_failures: BTreeMap::new(),
             codex_auto_warmup_refresh_pending: None,
             codex_warmup_anchors: BTreeMap::new(),
+            reset: Default::default(),
             codex_warmup_accounts_retry_at: None,
             preserve_status: None,
             history: None,

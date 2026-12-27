@@ -4,7 +4,7 @@
 use super::{
     model::{
         Account, AutoClaimSettings, CheckinState, ClaimDecision, ClaimOffer, ClaimOutcome,
-        ClaimPreparation, CreditsState, PlatformId, ResetCredit,
+        ClaimPreparation, CreditsState, PlatformId, ResetCredit, ResetProbe,
     },
     process::ProcessError,
     secret::SecretError,
@@ -39,6 +39,8 @@ pub enum PlatformError {
     RateLimited,
     /// 本机文件或进程操作失败。
     System,
+    /// 重置卡已尝试提交，结果无法确认；不得自动重试。
+    ResetUncertain(&'static str),
     /// 需要附带具体下一步的短句。
     Message(String),
 }
@@ -54,6 +56,7 @@ impl fmt::Display for PlatformError {
             Self::Unavailable => f.write_str("平台接口暂时不可用，稍后再试；切换账号不受影响。"),
             Self::RateLimited => f.write_str("请求受限，请稍后再试。"),
             Self::System => f.write_str("本机文件或进程操作没有完成，请检查权限和磁盘空间。"),
+            Self::ResetUncertain(message) => f.write_str(message),
             Self::Message(message) => f.write_str(message),
         }
     }
@@ -187,6 +190,11 @@ pub trait Platform {
         _model: &str,
     ) -> Result<Account, PlatformError> {
         Err(PlatformError::Unavailable)
+    }
+
+    /// 只读检测周窗口和重置卡；weekly_only 时不请求卡列表。
+    fn reset_probe(&mut self, _account_id: &str, _weekly_only: bool) -> ResetProbe {
+        ResetProbe::default()
     }
 
     /// 可选：查询该账号可用的重置卡。

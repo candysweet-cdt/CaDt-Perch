@@ -1118,6 +1118,18 @@ impl Translator {
         self.chat_delta(delta, finish, None)
     }
 
+    /// OpenAI `stream_options.include_usage` 的官方形态：独立块，`choices` 为空、只带 `usage`。
+    /// 与终态块上附带的 `usage` 同时发送，兼顾两类下游客户端的解析方式。
+    fn chat_usage_chunk(&self, usage: &Value) -> String {
+        let chunk = json!({
+            "id": self.id, "object": "chat.completion.chunk",
+            "created": self.created, "model": self.model,
+            "choices": [],
+            "usage": chat_usage(usage),
+        });
+        format!("data: {chunk}\n\n")
+    }
+
     fn stop_anthropic_text_block(&mut self) -> String {
         self.open_text_block
             .take()
@@ -1493,10 +1505,12 @@ impl Translator {
                         // 下游用量统计依赖流里带 usage；上游把它放在 response.completed 的 response 对象里，
                         // 终态块不带就会让客户端把这条记录当成 usage=null（codex-tools 同样在终态块带 usage）。
                         let usage = response.get("usage").filter(|value| value.is_object());
-                        format!(
-                            "{}data: [DONE]\n\n",
-                            self.chat_delta(json!({}), Some(finish), usage)
-                        )
+                        let mut out = self.chat_delta(json!({}), Some(finish), usage);
+                        if let Some(usage) = usage {
+                            out.push_str(&self.chat_usage_chunk(usage));
+                        }
+                        out.push_str("data: [DONE]\n\n");
+                        out
                     }
                     Downstream::Anthropic => self.anthropic_terminal(response, None),
                     Downstream::Responses => String::new(),
@@ -1525,10 +1539,12 @@ impl Translator {
                 match self.kind {
                     Downstream::Chat => {
                         let usage = response.get("usage").filter(|value| value.is_object());
-                        format!(
-                            "{}data: [DONE]\n\n",
-                            self.chat_delta(json!({}), Some("length"), usage)
-                        )
+                        let mut out = self.chat_delta(json!({}), Some("length"), usage);
+                        if let Some(usage) = usage {
+                            out.push_str(&self.chat_usage_chunk(usage));
+                        }
+                        out.push_str("data: [DONE]\n\n");
+                        out
                     }
                     Downstream::Anthropic => self.anthropic_terminal(response, Some("max_tokens")),
                     Downstream::Responses => String::new(),
@@ -1795,6 +1811,29 @@ mod tests {
             terminal["usage"]["prompt_tokens_details"]["cached_tokens"],
             5
         );
+        // 同时发送 OpenAI 官方 include_usage 形态：独立块，choices 为空、只带 usage。
+        let chunks: Vec<Value> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+        let usage_chunk = chunks
+            .iter()
+            .find(|chunk| chunk["choices"] == json!([]))
+            .expect("独立 usage 块");
+        assert_eq!(usage_chunk["usage"]["prompt_tokens"], 12);
+        assert_eq!(usage_chunk["usage"]["completion_tokens"], 3);
+        assert_eq!(usage_chunk["usage"]["total_tokens"], 15);
+        assert_eq!(
+            usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"],
+            5
+        );
+        let terminal_at = chunks.iter().position(|chunk| *chunk == terminal).unwrap();
+        let usage_at = chunks
+            .iter()
+            .position(|chunk| *chunk == *usage_chunk)
+            .unwrap();
+        assert!(terminal_at < usage_at, "独立 usage 块应在终态块之后");
         let completed = translator.completed.as_ref().unwrap();
         assert_eq!((completed.input_tokens, completed.output_tokens), (12, 3));
 
@@ -2157,6 +2196,15 @@ mod tests {
         let mut chat = Translator::new(Downstream::Chat, "gpt-6.3-astra", true);
         let out = chat.on_event(&incomplete);
         assert!(out.contains("\"finish_reason\":\"length\""), "{out}");
+        assert!(
+            out.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .any(|chunk| chunk["choices"] == json!([])
+                    && chunk["usage"]["prompt_tokens"] == 1
+                    && chunk["usage"]["completion_tokens"] == 2),
+            "incomplete 也应发独立 usage 块：{out}"
+        );
         let mut anthropic = Translator::new(Downstream::Anthropic, "gpt-6.3-astra", true);
         anthropic.start_stream();
         let out = anthropic.on_event(&incomplete);
