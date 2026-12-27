@@ -22,7 +22,7 @@
   <div class="notice">
     <div class="wrap notice-inner">
       <span class="notice-dot" aria-hidden="true"></span>
-      <span>v0.3.0 已发布：新增 智谱清言 / TRAE / 豆包工作 接入</span>
+      <span>v0.3.5 已发布：外观主题切换、账号冻结、Codex 重置检测与通知、命令行补全</span>
       <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">查看更新日志 <span aria-hidden="true">→</span></a>
       <button class="notice-close" type="button" aria-label="关闭公告" title="关闭">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
@@ -41,6 +41,7 @@
         <a href="#preview">界面</a>
         <a href="#platforms">平台</a>
         <a href="#download">下载</a>
+        <a href="/docs/">文档</a>
         <a href="#faq">常见问题</a>
       </nav>
       <div class="nav-actions">
@@ -129,7 +130,7 @@
                 <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="18" cy="17" r="2"/></svg>
               </span>
               <h3>Codex · Claude · Antigravity</h3>
-              <p>桌面账号额度窗口、重置卡、手动与自动预热、OAuth 设备码与 API Key 账户、账号导入导出，CLI 独立配置同页管理。</p>
+              <p>桌面账号额度窗口、重置卡、手动与自动预热、重置检测与通知、OAuth 设备码与 API Key 账户、账号导入导出，CLI 独立配置同页管理。</p>
             </li>
             <li class="feature">
               <span class="feature-icon" aria-hidden="true">
@@ -143,7 +144,7 @@
                 <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5"/></svg>
               </span>
               <h3>通知区域常驻</h3>
-              <p>关闭窗口收进系统托盘，后台排期与额度刷新照常运行；托盘摘要汇总可领数量与各平台窗口剩余，支持活动提醒与开机自启。</p>
+              <p>关闭窗口收进系统托盘，后台排期与额度刷新照常运行；托盘摘要汇总可领数量与各平台窗口剩余，支持活动提醒与开机自启。界面主题可跟随系统或固定浅色 / 深色，账号可冻结以跳过自动刷新与领取。</p>
             </li>
             <li class="feature">
               <span class="feature-icon" aria-hidden="true">
@@ -257,7 +258,7 @@
               <span aria-hidden="true">·</span>
               <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/README.md">使用说明</a>
               <span aria-hidden="true">·</span>
-              <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.0">v0.3.0 发行版</a>
+              <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.5">v0.3.5 发行版</a>
             </p>
           </div>
           <div class="download-side">
@@ -285,7 +286,7 @@
         <div class="faq-intro">
           <p class="pill-tag">常见问题 · FAQ</p>
           <h2 id="faq-title">用之前，<br class="desktop-break">可能想知道。</h2>
-          <p>更多细节见仓库里的 <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/README.md">README</a> 与 <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">更新日志</a>。</p>
+          <p>更多细节见 <a href="/docs/">在线文档</a>、仓库里的 <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/README.md">README</a> 与 <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">更新日志</a>。</p>
         </div>
         <div class="faq">
           <details open>
@@ -324,6 +325,7 @@
               <ul class="channels" aria-label="项目渠道">
                 <li><a href="https://github.com/candysweet-cdt/CaDt-Perch">GitHub 仓库</a></li>
                 <li><a href="https://github.com/candysweet-cdt/CaDt-Perch/releases">GitHub Releases</a></li>
+                <li><a href="/docs/">在线文档</a></li>
                 <li><a href="https://www.candysweet.top/">主站</a></li>
               </ul>
               <figure class="brand-banner">
@@ -336,7 +338,7 @@
             <div class="project-notes">
               <h3>版本与许可</h3>
               <ul class="facts">
-                <li><strong>当前版本</strong> v0.3.0（2026-12-22）</li>
+                <li><strong>当前版本</strong> v0.3.5（2026-12-27）</li>
                 <li><strong>运行环境</strong> Windows 10 / 11（x64）</li>
                 <li><strong>许可协议</strong> MIT + No Capture License（MITNC-1.1）</li>
                 <li><strong>维护</strong> OraSkyC · CandySweet</li>
@@ -366,6 +368,7 @@
           <a href="#preview">界面预览</a>
           <a href="#platforms">平台支持</a>
           <a href="#download">下载</a>
+          <a href="/docs/">文档</a>
         </div>
         <div class="footer-col">
           <span class="footer-heading">项目</span>
@@ -389,7 +392,7 @@
     </div>
     <div class="wrap footer-base">
       <span>Copyright © 2026 OraSkyC · CandySweet</span>
-      <span>MITNC-1.1 · v0.3.0</span>
+      <span>MITNC-1.1 · v0.3.5</span>
       <a class="to-top" href="#top">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6m0 0-5 5m5-5 5 5"/></svg>
         返回顶部
@@ -540,7 +543,7 @@
       const notice = document.querySelector('.notice');
       const close = document.querySelector('.notice-close');
       if (!notice || !close) return;
-      const key = 'perch-notice-v0.3.0';
+      const key = 'perch-notice-v0.3.5';
       try { if (window.localStorage.getItem(key) === '1') notice.hidden = true; } catch (e) {}
       close.addEventListener('click', () => {
         notice.hidden = true;
