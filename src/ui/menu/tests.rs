@@ -21,6 +21,19 @@ fn fonts() -> Fonts {
 }
 
 #[test]
+fn focus_loss_does_not_dismiss_while_submenu_popup_holds_focus() {
+    use super::dismiss_on_focus_loss;
+    // 点到二级菜单弹窗：主弹窗失焦、二级菜单有焦点，不能收起菜单，否则二级菜单项的点击会在按下时被吞掉。
+    assert!(!dismiss_on_focus_loss(true, Some(false), true));
+    // 点到别的程序：两个弹窗都没有焦点，才收起。
+    assert!(dismiss_on_focus_loss(true, Some(false), false));
+    // 主弹窗仍有焦点（主菜单内悬停/点击）或从未聚焦过：不因失焦收起。
+    assert!(!dismiss_on_focus_loss(true, Some(true), false));
+    assert!(!dismiss_on_focus_loss(false, Some(false), false));
+    assert!(!dismiss_on_focus_loss(true, None, false));
+}
+
+#[test]
 fn menu_origin_stays_inside_the_smallest_window() {
     let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 340.0));
     let anchors = [

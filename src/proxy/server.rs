@@ -469,31 +469,13 @@ fn pool_update<T>(cfg: &Config, update: impl FnOnce(&mut PoolState) -> T) -> T {
 }
 
 /// 把秒 / 毫秒时间戳或“多少秒后”换算成时刻；已经过去的时间不采纳。
-/// 从上游错误响应中提取简短原因（只读 JSON 的 message/detail 一类文本字段，限长压成单行）。
-/// 读不到就返回 None，不回显原始 HTML、整段正文或凭据；供用户判断是哪个参数被拒。
 fn upstream_error_detail(mut response: StreamingResponse) -> Option<String> {
     error_detail_from_body(&response.drain(RATE_LIMIT_BODY_BYTES))
 }
 
+/// 与预热等平台层共用同一套上游错误原因提取（实现见 `core::http`）。
 fn error_detail_from_body(body: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let raw = value
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .or_else(|| value.get("message").and_then(Value::as_str))
-        .or_else(|| value.get("detail").and_then(Value::as_str))
-        .or_else(|| value.get("error").and_then(Value::as_str))
-        .or_else(|| value.pointer("/error/detail").and_then(Value::as_str))
-        .or_else(|| value.get("msg").and_then(Value::as_str))?;
-    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.is_empty() {
-        return None;
-    }
-    let mut text: String = cleaned.chars().take(160).collect();
-    if cleaned.chars().count() > 160 {
-        text.push('…');
-    }
-    Some(text)
+    crate::core::http::error_detail(body)
 }
 
 fn parse_reset(raw: &str) -> Option<Instant> {

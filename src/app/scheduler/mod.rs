@@ -42,6 +42,7 @@ pub struct TaskDraft {
     pub account_ids: Option<Vec<String>>,
     pub enabled: bool,
     pub rule: TriggerRule,
+    pub catch_up: bool,
     pub jitter: JitterPolicy,
     pub retry: RetryPolicy,
 }
@@ -147,6 +148,17 @@ impl Scheduler {
             .and_then(|id| self.data.tasks.iter_mut().find(|t| t.id == id))
         {
             let rule_changed = existing.rule != draft.rule;
+            existing.catch_up_since = draft.catch_up.then(|| {
+                if rule_changed
+                    || !existing.enabled
+                    || existing.platform_key != draft.platform.key()
+                    || existing.account_ids != account_ids
+                {
+                    now_secs
+                } else {
+                    existing.catch_up_since.unwrap_or(now_secs)
+                }
+            });
             existing.name = draft.name.trim().chars().take(60).collect();
             existing.platform_key = draft.platform.key().to_owned();
             existing.account_ids = account_ids;
@@ -175,6 +187,7 @@ impl Scheduler {
                 rule: draft.rule.normalized(),
                 jitter: draft.jitter.normalized(),
                 retry: draft.retry.normalized(),
+                catch_up_since: draft.catch_up.then_some(now_secs),
                 created_at: now_secs,
                 last_scheduled_at: None,
                 last_run_at: None,
@@ -194,6 +207,9 @@ impl Scheduler {
         let Some(task) = self.data.tasks.iter_mut().find(|t| t.id == id) else {
             return Ok(());
         };
+        if enabled && !task.enabled && task.catch_up_since.is_some() {
+            task.catch_up_since = Some(clock::unix_secs(SystemTime::now()));
+        }
         task.enabled = enabled;
         if !enabled {
             task.pending_run = None;
@@ -243,7 +259,7 @@ impl Scheduler {
         queue: &super::JobQueue<AppEvent>,
     ) {
         self.tick_zcode_tray(workbench, queue);
-        self.tick_active(queue);
+        self.tick_active(workbench, queue);
         self.tick_pending_retries(now_secs, workbench, platforms, queue);
         self.tick_deferred(now_secs, workbench, platforms, queue);
 
@@ -252,7 +268,7 @@ impl Scheduler {
         }
         let mut dirty = false;
         let mut missed_records: Vec<RunRecord> = Vec::new();
-        let mut launch: Option<(ScheduleTask, u64)> = None;
+        let mut launch: Option<(ScheduleTask, RunTrigger)> = None;
         for task in &mut self.data.tasks {
             if !task.enabled || task.completed || task.pending_retry.is_some() {
                 continue;
@@ -318,7 +334,9 @@ impl Scheduler {
                         dirty = true;
                         continue;
                     }
-                    if task.pending_run.is_none() && task.jitter.enabled {
+                    // 已过宽限期的计划直接补核，不再抽一次延迟把它推到次日。
+                    let late = now_secs.saturating_sub(effective_at) > schedule::GRACE_WINDOW_SECS;
+                    if !late && task.pending_run.is_none() && task.jitter.enabled {
                         let delay = task.jitter.pick_delay_secs();
                         if delay > 0 {
                             let target = effective_at.saturating_add(u64::from(delay));
@@ -333,7 +351,14 @@ impl Scheduler {
                     task.pending_run = None;
                     task.last_scheduled_at = Some(scheduled_at);
                     dirty = true;
-                    launch = Some((task.clone(), scheduled_at));
+                    launch = Some((
+                        task.clone(),
+                        if late {
+                            RunTrigger::CatchUp
+                        } else {
+                            RunTrigger::Scheduled
+                        },
+                    ));
                     break;
                 }
             }
@@ -341,16 +366,17 @@ impl Scheduler {
         for record in missed_records {
             self.data.push_record(record);
         }
-        if dirty {
-            let _ = self.persist();
+        if dirty && let Err(reason) = self.persist() {
+            self.load_error = Some(format!("无法保存计划进度，已暂停本轮执行。{reason}"));
+            return;
         }
-        if let Some((task, _scheduled_at)) = launch
+        if let Some((task, trigger)) = launch
             && let Some(platform) = task.platform_id()
         {
             if !platform_is_idle(workbench, platform) {
                 self.deferred = Some(DeferredStart {
                     task_id: task.id.clone(),
-                    trigger: RunTrigger::Scheduled,
+                    trigger,
                     since: Instant::now(),
                     next_check: Instant::now() + DEFER_POLL,
                 });
@@ -360,7 +386,7 @@ impl Scheduler {
                     platforms,
                     queue,
                     &task,
-                    RunTrigger::Scheduled,
+                    trigger,
                     0,
                     None,
                     (0, 0, 0),
@@ -436,7 +462,17 @@ impl Scheduler {
         let Some(retry) = task.pending_retry.clone() else {
             return;
         };
-        if now_secs.saturating_sub(retry.next_retry_at) > schedule::GRACE_WINDOW_SECS {
+        let trigger = if retry.catch_up {
+            RunTrigger::CatchUp
+        } else {
+            RunTrigger::Scheduled
+        };
+        if now_secs.saturating_sub(retry.next_retry_at) > schedule::GRACE_WINDOW_SECS
+            || (retry.catch_up
+                && !task
+                    .last_scheduled_at
+                    .is_some_and(|ts| schedule::same_day(ts, now_secs)))
+        {
             let now_str = clock::unix_secs(SystemTime::now());
             let failed_count = retry.account_ids.len().max(1);
             let (status, summary) = runner::summarize_run(
@@ -448,7 +484,7 @@ impl Scheduler {
             );
             self.record_final(
                 &task,
-                RunTrigger::Scheduled,
+                trigger,
                 now_str,
                 status,
                 retry.claimed,
@@ -466,7 +502,7 @@ impl Scheduler {
         if !platform_is_idle(workbench, platform) {
             self.deferred = Some(DeferredStart {
                 task_id: task.id.clone(),
-                trigger: RunTrigger::Scheduled,
+                trigger,
                 since: Instant::now(),
                 next_check: Instant::now() + DEFER_POLL,
             });
@@ -488,7 +524,7 @@ impl Scheduler {
             platforms,
             queue,
             &task,
-            RunTrigger::Scheduled,
+            trigger,
             retry.attempt,
             Some(retry.account_ids),
             (retry.claimed, retry.already, retry.skipped),
@@ -545,10 +581,30 @@ impl Scheduler {
             self.deferred = None;
             return;
         };
+        if trigger == RunTrigger::CatchUp
+            && !task
+                .last_scheduled_at
+                .is_some_and(|ts| schedule::same_day(ts, now_secs))
+        {
+            self.deferred = None;
+            self.record_final(
+                &task,
+                trigger,
+                now_secs,
+                RunStatus::Skipped,
+                0,
+                0,
+                0,
+                0,
+                "已跨日，跳过补执行".into(),
+                false,
+            );
+            return;
+        }
         if platform_is_idle(workbench, platform) {
             self.deferred = None;
             let (attempt, forced, prior, uncertain) = match (&trigger, &task.pending_retry) {
-                (&RunTrigger::Scheduled, Some(retry)) => (
+                (&RunTrigger::Scheduled | &RunTrigger::CatchUp, Some(retry)) => (
                     retry.attempt,
                     Some(retry.account_ids.clone()),
                     (retry.claimed, retry.already, retry.skipped),
@@ -581,7 +637,7 @@ impl Scheduler {
             stored.last_status = Some(status);
             stored.last_summary = Some(summary.clone());
             stored.pending_retry = None;
-            if trigger == RunTrigger::Scheduled && matches!(stored.rule, TriggerRule::Once { .. }) {
+            if trigger != RunTrigger::Manual && matches!(stored.rule, TriggerRule::Once { .. }) {
                 stored.completed = true;
             }
         }
@@ -688,7 +744,8 @@ impl App {
     fn flush_schedule_refreshes(&mut self) {
         for (platform, accounts) in self.scheduler.take_refreshes() {
             for account_id in accounts {
-                let commands = self.workbench.auto_refresh_status(platform, &account_id);
+                // 领取/执行之后必须拿到最新读数，因此不受在途查询去重影响。
+                let commands = self.workbench.replace_status(platform, &account_id);
                 if !commands.is_empty() {
                     self.dispatch(commands);
                 }
@@ -779,6 +836,7 @@ mod tests {
             account_ids: None,
             enabled: true,
             rule: TriggerRule::Daily { hour: 9, minute: 0 },
+            catch_up: false,
             jitter: JitterPolicy::default(),
             retry: RetryPolicy::default(),
         };
@@ -796,6 +854,7 @@ mod tests {
                 hour: 21,
                 minute: 0,
             },
+            catch_up: false,
             jitter: JitterPolicy::default(),
             retry: RetryPolicy::default(),
         };

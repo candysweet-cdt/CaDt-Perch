@@ -190,6 +190,12 @@ pub(crate) fn usage(snapshot: &Snapshot, top: usize) -> Value {
         "total_tokens": snapshot.total_tokens,
         "session_count": snapshot.session_count,
         "unpriced_events": snapshot.unpriced_events,
+        "cache_hit_percent":snapshot.report.totals.hit_rate(),
+        "cache_saved_usd":snapshot.report.totals.saved_usd,
+        "days":snapshot.report.days,
+        "weeks":snapshot.report.weeks,
+        "months":snapshot.report.months,
+        "models":snapshot.report.models.iter().take(top).collect::<Vec<_>>(),
         "sources": snapshot
             .sources
             .iter()

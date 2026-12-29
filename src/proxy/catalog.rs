@@ -2,8 +2,8 @@
 
 use super::discovery;
 
-/// 请求未指定模型时的默认值。
-pub(crate) const DEFAULT_MODEL: &str = "gpt-5.6-sol";
+/// 请求未指定模型时的默认值（用最便宜的 Luna 档，避免无意中按旗舰模型计费）。
+pub(crate) const DEFAULT_MODEL: &str = "gpt-5.6-luna";
 /// 内置离线模型目录（对齐 OpenAI Codex 0.177.4）：官方目录首次拉取前或拉取/缓存失败时使用。
 /// 不含 `gpt-image-*`：栖木反代尚未实现图片接口，列出来也无法调用。
 pub(crate) const MODELS: &[&str] = &[
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn normalizes_aliases_and_validates_options() {
-        assert_eq!(normalize_model(None), "gpt-5.6-sol");
+        assert_eq!(normalize_model(None), "gpt-5.6-luna");
         assert_eq!(normalize_model(Some("gpt-6.1")), "gpt-6.1-sol");
         assert_eq!(normalize_model(Some("gpt5.6")), "gpt-5.6-sol");
         assert_eq!(normalize_model(Some("custom-model")), "custom-model");

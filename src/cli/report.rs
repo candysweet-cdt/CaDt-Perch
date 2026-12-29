@@ -48,7 +48,13 @@ pub(crate) fn usage(sink: Sink, parsed: &Parsed) -> i32 {
         return output::fail(sink, "找不到当前用户目录，无法扫描会话日志。");
     };
     output::note("正在扫描本机会话日志…");
-    let scanned = std::panic::catch_unwind(|| analysis::collect(&home, SystemTime::now()));
+    let scanned = std::panic::catch_unwind(|| {
+        analysis::collect(
+            &home,
+            SystemTime::now(),
+            &crate::core::settings::load().model_prices,
+        )
+    });
     let snapshot = match scanned {
         Ok(snapshot) => snapshot,
         Err(_) => return output::fail(sink, "分析任务异常结束。"),
@@ -123,6 +129,25 @@ fn usage_text(snapshot: &Snapshot, top: usize) -> String {
     if snapshot.sources.is_empty() {
         text.push_str("没有在本机找到可分析的会话记录。\n");
         return text;
+    }
+    if let Some(rate) = snapshot.report.totals.hit_rate() {
+        text.push_str(&format!(
+            "缓存命中率 {rate:.1}% · 估算节省 {}\n",
+            money(snapshot.report.totals.saved_usd)
+        ));
+    }
+    for (title, period) in [
+        ("今日", &snapshot.report.days),
+        ("本周", &snapshot.report.weeks),
+        ("本月", &snapshot.report.months),
+    ] {
+        if let Some((_, v)) = period.first() {
+            text.push_str(&format!(
+                "{title} {} Token · {}\n",
+                thousands(v.tokens),
+                money(v.cost_usd)
+            ));
+        }
     }
     text.push_str("\n按来源\n");
     for source in &snapshot.sources {

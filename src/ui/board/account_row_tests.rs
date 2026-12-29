@@ -47,7 +47,7 @@ fn current_account_badge_shows_next_to_name_and_falls_back_when_narrow() {
                 false,
                 false,
                 true,
-                false,
+                None,
                 false,
             );
         });
@@ -159,7 +159,7 @@ fn usage_meter_row_shows_bars_plan_and_hides_duplicate_email() {
                 false,
                 false,
                 false,
-                false,
+                None,
                 false,
             );
         });
@@ -260,7 +260,7 @@ fn auth_platform_badge_shows_next_to_name_and_falls_back_when_narrow() {
                 false,
                 false,
                 true,
-                false,
+                None,
                 false,
             );
         });
@@ -310,6 +310,23 @@ fn auth_platform_badge_shows_next_to_name_and_falls_back_when_narrow() {
 }
 
 #[test]
+fn proxy_badge_marks_only_non_default_route() {
+    use crate::core::settings::ProxyRoute;
+    // 境外平台（Codex / Claude / Antigravity）缺省跟随系统代理：默认不标，改成直连才标「直连」。
+    assert_eq!(proxy_badge(ProxyRoute::System, ProxyRoute::System), None);
+    assert_eq!(
+        proxy_badge(ProxyRoute::Direct, ProxyRoute::System),
+        Some("直连")
+    );
+    // 其余平台缺省直连：默认不标，改成系统代理才标「系统代理」。
+    assert_eq!(proxy_badge(ProxyRoute::Direct, ProxyRoute::Direct), None);
+    assert_eq!(
+        proxy_badge(ProxyRoute::System, ProxyRoute::Direct),
+        Some("系统代理")
+    );
+}
+
+#[test]
 fn frozen_badge_shows_next_to_name_and_falls_back_when_narrow() {
     let state = PlatformState::default();
     let account = Account {
@@ -343,7 +360,7 @@ fn frozen_badge_shows_next_to_name_and_falls_back_when_narrow() {
                 false,
                 false,
                 true,
-                false,
+                None,
                 true,
             );
         });

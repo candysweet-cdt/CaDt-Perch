@@ -30,6 +30,7 @@ pub(super) struct ActiveRun {
     pub(super) task_name: String,
     pub(super) platform: PlatformId,
     pub(super) trigger: RunTrigger,
+    pub(super) verify_first: bool,
     pub(super) started_at: u64,
     pub(super) attempt: u8,
     pub(super) max_attempts: u8,
@@ -102,6 +103,9 @@ impl Scheduler {
             task_name: task.display_name(),
             platform,
             trigger,
+            // 短暂休眠落在原有宽限期内，也要先核实启用了补执行的任务。
+            verify_first: trigger == RunTrigger::CatchUp
+                || (trigger == RunTrigger::Scheduled && task.catch_up_since.is_some()),
             started_at: clock::unix_secs(SystemTime::now()),
             attempt,
             max_attempts: if retry_cfg.enabled {
@@ -165,15 +169,35 @@ impl Scheduler {
     }
 
     /// 帧内推进账号间隔等待（不阻塞主线程）。
-    pub(super) fn tick_active(&mut self, queue: &JobQueue<AppEvent>) {
+    pub(super) fn tick_active(&mut self, workbench: &Workbench, queue: &JobQueue<AppEvent>) {
         let ready = self.active.as_ref().is_some_and(|run| {
             !run.in_flight
                 && run.zcode.is_none()
                 && run.gap_until.is_some_and(|at| Instant::now() >= at)
         });
         if ready {
+            if self.close_expired_catch_up(workbench) {
+                return;
+            }
             self.dispatch_next_account(queue);
         }
+    }
+
+    fn close_expired_catch_up(&mut self, workbench: &Workbench) -> bool {
+        let Some(run) = &mut self.active else {
+            return false;
+        };
+        if run.trigger != RunTrigger::CatchUp
+            || crate::core::schedule::same_day(run.started_at, clock::unix_secs(SystemTime::now()))
+        {
+            return false;
+        }
+        run.skipped += run.pending.len();
+        run.pending.clear();
+        run.retry_accounts.clear();
+        run.notes.push("已跨日，剩余账号跳过补执行".into());
+        self.finish_run(workbench);
+        true
     }
 
     pub(super) fn on_accounts_loaded(
@@ -202,7 +226,7 @@ impl Scheduler {
                 run.pending = VecDeque::from(ids);
                 if run.pending.is_empty() {
                     self.finish_run(workbench);
-                } else {
+                } else if !self.close_expired_catch_up(workbench) {
                     self.dispatch_next_account(queue);
                 }
             }
@@ -240,8 +264,9 @@ impl Scheduler {
         run.in_flight = true;
         run.gap_until = None;
 
+        let check_first =
+            run.verify_first || run.attempt > 0 || run.uncertain_accounts.contains(&account_id);
         if runner::platform_is_zcode(run.platform) {
-            let check_first = run.attempt > 0 || run.uncertain_accounts.contains(&account_id);
             let session = ZCodeSession::new(run.slot.clone(), account_id, check_first);
             if session.start_offers(step_request, queue) {
                 run.zcode = Some(session);
@@ -254,7 +279,6 @@ impl Scheduler {
             return;
         }
 
-        let check_first = run.attempt > 0 || run.uncertain_accounts.contains(&account_id);
         let slot = run.slot.clone();
         let platform = run.platform;
         let id_for_job = account_id.clone();
@@ -451,6 +475,7 @@ impl Scheduler {
             accounts.sort();
             accounts.dedup();
             task.pending_retry = Some(PendingRetry {
+                catch_up: run.trigger == RunTrigger::CatchUp,
                 scheduled_at: now_secs,
                 account_ids: accounts,
                 attempt: next_attempt,
@@ -490,8 +515,7 @@ impl Scheduler {
             task.last_status = Some(status);
             task.last_summary = Some(summary.clone());
             task.pending_retry = None;
-            if run.trigger == RunTrigger::Scheduled && matches!(task.rule, TriggerRule::Once { .. })
-            {
+            if run.trigger != RunTrigger::Manual && matches!(task.rule, TriggerRule::Once { .. }) {
                 task.completed = true;
             }
         }

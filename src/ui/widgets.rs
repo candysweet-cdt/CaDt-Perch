@@ -527,7 +527,7 @@ pub(crate) fn caption_button(
     );
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     if resp.hovered() || resp.is_pointer_button_down_on() {
-        // 命中区是整条标题栏高（72 DIP），高亮只取中间扁条：铺满会变成竖长方形，
+        // 命中区是整条标题栏高（t::TITLEBAR），高亮只取中间扁条：铺满会变成竖长方形，
         // 与 Windows 窗控按钮的观感不一致。
         let pad_y = ((rect.height() - t::CAPTION_HIGHLIGHT) / 2.0).max(0.0);
         ui.painter().rect_filled(

@@ -237,7 +237,8 @@ pub(crate) fn complete(
         && state != pending.state
     {
         return Err(PlatformError::Message(
-            "授权状态不匹配，请重新开始添加账号。".into(),
+            "授权状态不匹配：这个回调地址来自更早一次的授权页。请用当前弹窗里的链接重新登录后再粘贴。"
+                .into(),
         ));
     }
     let code = code.ok_or_else(|| PlatformError::Message("没有找到授权码。".into()))?;

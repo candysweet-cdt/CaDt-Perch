@@ -123,7 +123,7 @@ pub(crate) fn routed<T>(
         .account_proxy
         .get(&settings::account_proxy_key(platform, account_id))
         .copied()
-        .unwrap_or_default();
+        .unwrap_or_else(|| settings::default_proxy_route(platform));
     http::with_proxy_route(route, run)
 }
 

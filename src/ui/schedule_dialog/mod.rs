@@ -453,6 +453,20 @@ fn resilience_section(ui: &mut Ui, p: &Palette, fonts: Fonts, form: &mut FormSta
     ));
     ui.add_space(t::SPACE[2]);
 
+    let catch_up = widgets::checkbox(ui, p, fonts, form.catch_up, "错过计划时当天补执行");
+    if widgets::activated(ui, &catch_up) {
+        catch_up.request_focus();
+        form.catch_up = !form.catch_up;
+    }
+    if form.catch_up {
+        caption(
+            ui,
+            fonts,
+            "超过 15 分钟仍可补执行。只核对今天最近一次计划，已领取的账号会跳过。",
+            p.secondary.color32(),
+        );
+    }
+    ui.add_space(t::SPACE[2]);
     let jitter_toggle = widgets::checkbox(
         ui,
         p,

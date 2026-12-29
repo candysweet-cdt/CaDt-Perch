@@ -209,6 +209,143 @@ fn refresh_loads_list_then_starts_status_for_each_account() {
 }
 
 #[test]
+fn transient_credit_failure_keeps_last_reading_and_records_reason() {
+    let mut wb = workbench();
+    let followups = load(&mut wb, vec![account("a1", "甲", true)]);
+    let request = status_request(&followups, "a1");
+    let ready = CreditsState::Ready(Credits {
+        total: 12.5,
+        unlimited: false,
+        updated_at: SystemTime::UNIX_EPOCH,
+    });
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request,
+            account_id: "a1".into(),
+            credits: Ok(ready.clone()),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    // 一次瞬时失败不能把上一次可用的积分读数擦成「暂不可用」，只记下原因。
+    let again = wb.auto_refresh_status(cn(), "a1");
+    let request = status_request(&again, "a1");
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request,
+            account_id: "a1".into(),
+            credits: Ok(CreditsState::Unavailable("额度接口暂时不可用".into())),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    let status = &wb.active_state().unwrap().statuses["a1"];
+    assert_eq!(status.credits, ready);
+    assert_eq!(status.credits_error.as_deref(), Some("额度接口暂时不可用"));
+
+    // 成功查询后清空失败原因。
+    let again = wb.auto_refresh_status(cn(), "a1");
+    let request = status_request(&again, "a1");
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request,
+            account_id: "a1".into(),
+            credits: Ok(ready.clone()),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    let status = &wb.active_state().unwrap().statuses["a1"];
+    assert_eq!(status.credits, ready);
+    assert!(status.credits_error.is_none());
+
+    // 明确的「需重新登录」照常覆盖旧读数并清掉失败原因。
+    let again = wb.auto_refresh_status(cn(), "a1");
+    let request = status_request(&again, "a1");
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request,
+            account_id: "a1".into(),
+            credits: Ok(CreditsState::NeedsLogin),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    let status = &wb.active_state().unwrap().statuses["a1"];
+    assert_eq!(status.credits, CreditsState::NeedsLogin);
+    assert!(status.credits_error.is_none());
+}
+
+#[test]
+fn first_credit_failure_without_reading_stays_unavailable_with_reason() {
+    let mut wb = workbench();
+    let followups = load(&mut wb, vec![account("a1", "甲", true)]);
+    let request = status_request(&followups, "a1");
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request,
+            account_id: "a1".into(),
+            credits: Err(PlatformError::RateLimited),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    let status = &wb.active_state().unwrap().statuses["a1"];
+    assert!(matches!(status.credits, CreditsState::Unavailable(_)));
+    assert_eq!(
+        status.credits_error.as_deref(),
+        Some("请求受限，请稍后再试。")
+    );
+}
+
+#[test]
+fn in_flight_status_is_not_duplicated_but_replace_status_restarts_it() {
+    let mut wb = workbench();
+    let first = status_request(&load(&mut wb, vec![account("a1", "甲", true)]), "a1");
+    assert!(
+        wb.auto_refresh_status(cn(), "a1").is_empty(),
+        "同一账号已有在途查询时不再重复发"
+    );
+    assert_eq!(wb.active_state().unwrap().status_requests.len(), 1);
+
+    // 网络出口改变等必须立即生效的刷新会重新发起，旧回执因请求号不匹配被丢弃。
+    let replaced = wb.replace_status(cn(), "a1");
+    let second = status_request(&replaced, "a1");
+    assert_ne!(first, second);
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request: first,
+            account_id: "a1".into(),
+            credits: Ok(CreditsState::NeedsLogin),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    let state = wb.active_state().unwrap();
+    assert!(state.statuses["a1"].loading, "旧回执不得结束新查询的加载态");
+    assert_eq!(state.statuses["a1"].credits, CreditsState::Unknown);
+    wb.apply(
+        cn(),
+        JobResult::Status {
+            request: second,
+            account_id: "a1".into(),
+            credits: Ok(CreditsState::NeedsLogin),
+            checkin: Ok(CheckinState::Unavailable),
+            offers: Ok(Vec::new()),
+        },
+    );
+    assert!(!wb.active_state().unwrap().statuses["a1"].loading);
+    // 查询结束后可以再次发起。
+    assert_eq!(wb.auto_refresh_status(cn(), "a1").len(), 1);
+}
+
+#[test]
 fn stale_refresh_and_status_results_are_ignored() {
     let mut wb = workbench();
     let first = wb.refresh();
@@ -1237,4 +1374,32 @@ fn freezing_does_not_change_account_order() {
     wb.set_frozen_account(cn(), "b", false);
     wb.arrange(cn());
     assert_eq!(ids(&wb), ["b", "a"], "解冻也不改变排序");
+}
+
+#[test]
+fn overview_preload_stays_local_until_selected_and_does_not_repeat() {
+    for during_load in [false, true] {
+        let mut wb = workbench();
+        let id = intl();
+        let commands = wb.preload_overview(id);
+        if during_load {
+            assert!(wb.select_platform(id).is_empty());
+        }
+        let result = wb.apply(
+            id,
+            JobResult::Refreshed {
+                request: commands[0].request(),
+                installation: Ok(installation(false)),
+                accounts: Ok(vec![account("one", "示例", true)]),
+            },
+        );
+        let after = wb.select_platform(id);
+        assert_eq!(result.len(), usize::from(during_load));
+        assert_eq!(after.len(), usize::from(!during_load));
+        assert!(matches!(
+            result.first().or(after.first()),
+            Some(Command::Status { .. })
+        ));
+        assert!(wb.select_platform(id).is_empty());
+    }
 }

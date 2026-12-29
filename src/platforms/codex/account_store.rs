@@ -556,31 +556,29 @@ impl AccountStore {
         }
     }
 
-    pub(crate) fn record_warmup(
+    pub(crate) fn save_warmup(
         &self,
-        account_id: &str,
-        succeeded: bool,
-        opened_reset_at: Option<u64>,
-    ) {
-        if let Ok(mut manifest) = self.load()
-            && manifest.accounts.iter().any(|m| m.id == account_id)
-        {
-            manifest.warmups.insert(
-                account_id.to_owned(),
-                WarmupRecord {
-                    attempted_ms: now_ms(),
-                    succeeded,
-                    opened_reset_at,
-                },
-            );
-            let _ = self.save(&manifest);
+        id: &str,
+        record: Option<WarmupRecord>,
+    ) -> Result<(), PlatformError> {
+        let mut manifest = self.load()?;
+        if !manifest.accounts.iter().any(|m| m.id == id) {
+            return Err(PlatformError::AccountNotFound);
         }
+        if let Some(record) = record {
+            manifest.warmups.insert(id.to_owned(), record);
+        } else {
+            manifest.warmups.remove(id);
+        }
+        self.save(&manifest)
     }
 
-    pub(crate) fn warmup_record(&self, account_id: &str) -> Option<WarmupRecord> {
-        self.load()
-            .ok()
-            .and_then(|m| m.warmups.get(account_id).cloned())
+    pub(crate) fn read_warmup(&self, id: &str) -> Result<Option<WarmupRecord>, PlatformError> {
+        Ok(self.load()?.warmups.remove(id))
+    }
+
+    pub(crate) fn warmup_record(&self, id: &str) -> Option<WarmupRecord> {
+        self.read_warmup(id).ok().flatten()
     }
 
     /// 全部最近一次预热成功的记录（账号 id → 记录）；供自动预热在后台线程加载排期缓存。
@@ -777,7 +775,16 @@ mod tests {
             store.reset_request_id(&account.id, "credit-1").unwrap(),
             request
         );
-        store.record_warmup(&account.id, true, Some(4_000_000_000));
+        store
+            .save_warmup(
+                &account.id,
+                Some(WarmupRecord {
+                    attempted_ms: now_ms(),
+                    succeeded: true,
+                    opened_reset_at: Some(4_000_000_000),
+                }),
+            )
+            .unwrap();
         assert_eq!(
             store
                 .warmup_record(&account.id)

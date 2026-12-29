@@ -195,6 +195,7 @@ impl Workbench {
             && let Some(status) = state.statuses.get_mut(account_id)
         {
             status.offers.retain(|offer| offer.plan_id != plan_id);
+            status.checkin_at = Some(std::time::SystemTime::now());
             status.checkin = CheckinState::Claimed;
             status.offers_error = None;
             let _ = already;
@@ -206,6 +207,7 @@ impl Workbench {
             && let Some(status) = state.statuses.get_mut(account_id)
         {
             status.credits = crate::core::model::CreditsState::NeedsLogin;
+            status.credits_error = None;
             status.offers_error = Some("登录状态已失效，请在客户端重新登录。".into());
         }
     }

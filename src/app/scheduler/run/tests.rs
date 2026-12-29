@@ -38,8 +38,13 @@ impl Platform for Fake {
     fn refresh_credits(&mut self, _account_id: &str) -> Result<CreditsState, PlatformError> {
         Ok(CreditsState::Unknown)
     }
-    fn refresh_checkin(&mut self, _account_id: &str) -> Result<CheckinState, PlatformError> {
-        Ok(CheckinState::Available)
+    fn refresh_checkin(&mut self, account_id: &str) -> Result<CheckinState, PlatformError> {
+        match account_id {
+            "unknown" => Ok(CheckinState::Unknown),
+            "already" => Ok(CheckinState::Claimed),
+            "limited" => Err(PlatformError::RateLimited),
+            _ => Ok(CheckinState::Available),
+        }
     }
     fn claim_daily(&mut self, _account_id: &str) -> Result<ClaimOutcome, PlatformError> {
         Ok(ClaimOutcome::Claimed)
@@ -70,6 +75,7 @@ fn scheduler_with_task() -> (Scheduler, ScheduleTask, std::path::PathBuf) {
             account_ids: None,
             enabled: true,
             rule: TriggerRule::Daily { hour: 9, minute: 0 },
+            catch_up: false,
             jitter: JitterPolicy::default(),
             retry: RetryPolicy {
                 enabled: true,
@@ -88,6 +94,7 @@ fn active_run(task: &ScheduleTask) -> ActiveRun {
         task_name: task.display_name(),
         platform: ID,
         trigger: RunTrigger::Scheduled,
+        verify_first: false,
         started_at: 0,
         attempt: 0,
         max_attempts: 3,
@@ -199,6 +206,7 @@ fn frozen_accounts_are_skipped_and_counted_in_scheduled_runs() {
         account_ids: None,
         enabled: true,
         rule: TriggerRule::Daily { hour: 9, minute: 0 },
+        catch_up: false,
         jitter: JitterPolicy::default(),
         retry: RetryPolicy {
             enabled: true,
@@ -304,4 +312,89 @@ fn account_filter_uses_the_running_task_not_the_first_one() {
         vec!["keep".to_string()]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missed_claim_only_submits_after_confirmed_availability() {
+    let slot = PlatformSlot {
+        id: ID,
+        shared: Arc::new(Mutex::new(Box::new(Fake))),
+        gate: Arc::new(RwLock::new(())),
+    };
+    let run = |id| runner::run_daily_account(&slot, ID, id, true);
+    assert!(matches!(run("unknown"), AccountOutcome::Skipped { .. }));
+    assert!(matches!(
+        run("limited"),
+        AccountOutcome::Failed {
+            rate_limited: true,
+            ..
+        }
+    ));
+    assert!(matches!(run("already"), AccountOutcome::Already));
+    assert!(matches!(run("ready"), AccountOutcome::Claimed));
+}
+
+#[test]
+fn delayed_run_commits_one_slot_before_dispatch_and_survives_restart() {
+    use crate::core::{
+        clock::{self, LocalDateTime},
+        schedule::RunTrigger,
+    };
+    let at = |hour| {
+        clock::local_to_unix_secs(LocalDateTime {
+            year: 2027,
+            month: 1,
+            day: 8,
+            weekday: 4,
+            hour,
+            minute: 0,
+            second: 0,
+        })
+        .unwrap()
+    };
+    let (mut scheduler, task, dir) = scheduler_with_task();
+    scheduler.data.tasks[0].created_at = at(7);
+    scheduler.data.tasks[0].catch_up_since = Some(at(7));
+    let mut wb = Workbench::new([ID]);
+    let request = wb.refresh()[0].request();
+    wb.apply(
+        ID,
+        crate::app::types::JobResult::Refreshed {
+            request,
+            installation: Err(PlatformError::NotInstalled),
+            accounts: Ok(vec![Account {
+                id: "held".into(),
+                label: "示例".into(),
+                detail: String::new(),
+                current: false,
+                last_started_at: None,
+                source: AccountSource::Desktop,
+                auth_platform: None,
+            }]),
+        },
+    );
+    wb.set_frozen_account(ID, "held", true);
+    // 冻结后清掉测试中已发出的查询回执，平台空闲时只应记录跳过。
+    let pending = wb.state(ID).unwrap().status_requests["held"];
+    wb.apply(
+        ID,
+        crate::app::types::JobResult::Status {
+            request: pending,
+            account_id: "held".into(),
+            credits: Ok(CreditsState::Unknown),
+            checkin: Ok(CheckinState::Unknown),
+            offers: Ok(vec![]),
+        },
+    );
+    let slots = std::collections::BTreeMap::from([(ID, active_run(&task).slot)]);
+    let queue = JobQueue::new();
+    scheduler.tick(at(11), &wb, &slots, &queue);
+    let mut restarted = Scheduler::new(Some(dir.clone()));
+    assert_eq!(restarted.data.tasks[0].last_scheduled_at, Some(at(9)));
+    assert_eq!(restarted.data.history.len(), 1);
+    assert_eq!(restarted.data.history[0].trigger, RunTrigger::CatchUp);
+    assert_eq!(restarted.data.history[0].skipped, 1);
+    restarted.tick(at(12), &wb, &slots, &queue);
+    assert_eq!(restarted.data.history.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

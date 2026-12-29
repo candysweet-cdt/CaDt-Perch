@@ -266,10 +266,9 @@ impl Workbench {
         state.status_requests.remove(&account_id);
         let status = state.statuses.entry(account_id).or_default();
         status.loading = false;
-        status.credits = match credits {
-            Ok(value) => value,
-            Err(error) => CreditsState::Unavailable(error.to_string()),
-        };
+        // 瞬时失败保留上一次可用读数，只记下原因；详见 StatusView::apply_credits。
+        status.apply_credits(credits);
+        status.checkin_at = Some(std::time::SystemTime::now());
         status.checkin = match checkin {
             Ok(value) => value,
             Err(_) => CheckinState::Unavailable,
@@ -428,6 +427,7 @@ impl Workbench {
                         ClaimOutcome::Claimed | ClaimOutcome::AlreadyClaimed
                     ) && let Some(status) = state.statuses.get_mut(&account_id)
                     {
+                        status.checkin_at = Some(std::time::SystemTime::now());
                         status.checkin = CheckinState::Claimed;
                     }
                     refresh_status = true;

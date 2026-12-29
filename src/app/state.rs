@@ -89,7 +89,7 @@ pub struct Workbench {
     pub(crate) browser: super::browser::Book,
     opening_guides: std::collections::BTreeSet<PlatformId>,
     batch: Option<claim_all::Batch>,
-    /// 界面读取用的逐账号网络出口快照；只含显式设为系统代理的账号，默认直连。
+    /// 界面读取用的逐账号网络出口快照；只含与平台缺省不同的显式设置。
     account_proxy: BTreeMap<String, ProxyRoute>,
     /// 已冻结账号键（`"<平台键>|<账号 id>"`）快照；由应用层从设置同步。
     frozen: BTreeSet<String>,
@@ -191,24 +191,21 @@ impl Workbench {
 
     /// 同步逐账号网络出口快照（来自设置）。
     pub(crate) fn sync_account_proxy(&mut self, routes: &BTreeMap<String, ProxyRoute>) {
-        self.account_proxy = routes
-            .iter()
-            .filter(|(_, route)| **route != ProxyRoute::Direct)
-            .map(|(key, route)| (key.clone(), *route))
-            .collect();
+        self.account_proxy = routes.clone();
     }
 
-    /// 指定账号的网络出口；未显式配置时默认直连。
+    /// 指定账号的网络出口；未显式配置时按平台缺省（境外平台跟随系统代理）。
     pub(crate) fn account_proxy_route(&self, platform: PlatformId, account_id: &str) -> ProxyRoute {
         self.account_proxy
             .get(&crate::core::settings::account_proxy_key(
                 platform, account_id,
             ))
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_else(|| crate::core::settings::default_proxy_route(platform))
     }
 
     /// 更新单个账号的网络出口快照（持久化由应用层负责）。
+    /// 与平台缺省相同的选择不留在快照里，和设置文件的存法一致。
     pub(crate) fn set_account_proxy_route(
         &mut self,
         platform: PlatformId,
@@ -216,7 +213,7 @@ impl Workbench {
         route: ProxyRoute,
     ) {
         let key = crate::core::settings::account_proxy_key(platform, account_id);
-        if route == ProxyRoute::Direct {
+        if route == crate::core::settings::default_proxy_route(platform) {
             self.account_proxy.remove(&key);
         } else {
             self.account_proxy.insert(key, route);
@@ -354,15 +351,35 @@ impl Workbench {
         }
         self.active = platform;
         self.destinations.insert(platform.kind, platform);
-        let needs_refresh = self
-            .platforms
-            .get(&platform)
-            .is_some_and(|state| state.list_request == 0 && !state.accounts_loading);
-        if needs_refresh {
+        let Some(state) = self.platforms.get_mut(&platform) else {
+            return Vec::new();
+        };
+        if state.overview_only {
+            state.overview_only = false;
+            if state.accounts_loading {
+                state.relist_only = false;
+                return Vec::new();
+            }
+            if state.accounts_error.is_none() {
+                return self.refresh_in_background(platform);
+            }
+        }
+        if state.list_request == 0 && !state.accounts_loading {
             self.refresh_platform(platform)
         } else {
             Vec::new()
         }
+    }
+
+    /// 后台刷新关闭时，总览只预读本机列表；首次进入平台仍按原约定查询状态。
+    pub(super) fn preload_overview(&mut self, platform: PlatformId) -> Vec<Command> {
+        let commands = self.ensure_warmup_accounts(platform);
+        if !commands.is_empty()
+            && let Some(state) = self.platforms.get_mut(&platform)
+        {
+            state.overview_only = true;
+        }
+        commands
     }
 
     fn refresh_platform(&mut self, platform: PlatformId) -> Vec<Command> {
@@ -373,6 +390,7 @@ impl Workbench {
         let Some(state) = self.platforms.get_mut(&platform) else {
             return Vec::new();
         };
+        state.overview_only = false;
         state.list_request = request;
         state.accounts_loading = true;
         state.accounts_error = None;
@@ -412,6 +430,7 @@ impl Workbench {
             if *id != self.active {
                 // 复位为“尚未加载”，让 select_platform 下次进入时重新读取列表；
                 // 在途结果因请求号不匹配会被丢弃，同时清掉加载标记避免卡在“加载中”。
+                state.overview_only = false;
                 state.list_request = 0;
                 state.accounts_loading = false;
             }
@@ -667,8 +686,21 @@ impl Workbench {
         }
         command.into_iter().collect()
     }
-    /// 后台自动预热结束后只刷新该账号的额度显示，不改变选择或发起写操作。
+    /// 定时/手动发起的单账号额度刷新；同一账号已有在途查询时跳过这次，
+    /// 避免连点刷新叠出多个并发请求（更容易触发上游限流或令牌刷新竞态）。
     pub(crate) fn auto_refresh_status(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+    ) -> Vec<Command> {
+        self.start_status_with(platform, account_id, false)
+            .into_iter()
+            .collect()
+    }
+
+    /// 写操作完成后、网络出口改变后等必须拿到最新读数的刷新：
+    /// 即使已有在途查询也重新发起，旧回执因请求号不匹配被丢弃。
+    pub(crate) fn replace_status(
         &mut self,
         platform: PlatformId,
         account_id: &str,
@@ -679,9 +711,23 @@ impl Workbench {
     }
 
     fn start_status(&mut self, platform: PlatformId, account_id: &str) -> Option<Command> {
+        self.start_status_with(platform, account_id, true)
+    }
+
+    fn start_status_with(
+        &mut self,
+        platform: PlatformId,
+        account_id: &str,
+        replace: bool,
+    ) -> Option<Command> {
         {
             let state = self.platforms.get(&platform)?;
             if state.global_busy.is_some() || state.busy.contains_key(account_id) {
+                return None;
+            }
+            // 同一账号已有在途查询时不再重复发：连点刷新会叠出多个并发请求，
+            // 更容易触发上游限流或令牌刷新竞态，随后又显示成「暂不可用」。
+            if !replace && state.status_requests.contains_key(account_id) {
                 return None;
             }
             if !state

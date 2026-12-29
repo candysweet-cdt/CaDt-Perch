@@ -16,16 +16,20 @@ mod codex_warmup;
 mod file_dialog;
 pub(crate) mod fonts;
 pub(crate) mod history;
+mod memtrace;
 pub(crate) mod minimax;
 #[cfg(test)]
 mod minimax_picker_tests;
 pub(crate) mod official;
+pub(crate) mod overview;
 mod proxy_pool;
+pub(crate) mod reports;
 pub(crate) mod scheduler;
 pub(crate) mod settings_more;
 pub(crate) mod tunnel;
 pub(crate) mod update;
 pub(crate) use account_order::Place;
+pub(crate) use memtrace::MemTrace;
 pub mod state;
 pub mod types;
 
@@ -99,8 +103,9 @@ enum AppEvent {
         Result<account_order::Order, account_order::OrderError>,
     ),
     Analysis(Result<Box<crate::analysis::Snapshot>, String>),
+    UsageExported(bool),
     CodexAutoWarmup {
-        platform: PlatformId,
+        since: std::time::Instant,
         account_id: String,
         result: Result<String, PlatformError>,
         /// 预热结束时该账号最近一次成功预热的锚点（在后台线程读取，界面帧不再读盘）。
@@ -202,12 +207,13 @@ pub struct App {
     codex_auto_warmup_status: Option<String>,
     /// 已确认需要重新登录的账号：暂停自动预热，直到额度可读或手动预热成功。
     codex_auto_warmup_needs_login: BTreeSet<String>,
-    /// 各账号连续失败次数，用于指数退避。
-    codex_auto_warmup_failures: BTreeMap<String, u32>,
+    /// 各账号的快速重试、断网恢复与常规退避状态。
+    codex_auto_warmup_failures: BTreeMap<String, codex_warmup::RetryState>,
     /// 预热成功后待补发的额度刷新（发起时平台正忙则下一帧重试）。
     codex_auto_warmup_refresh_pending: Option<String>,
     /// 各账号最近一次成功预热的锚点缓存；由后台线程读取、预热完成后更新。
     codex_warmup_anchors: BTreeMap<String, crate::platforms::codex::WarmupAnchor>,
+    codex_warmup_last_tick: Option<std::time::SystemTime>,
     /// 预热兜底加载账号列表失败后的下次重试时刻。
     codex_warmup_accounts_retry_at: Option<std::time::Instant>,
     reset: codex_reset::Monitor,
@@ -285,6 +291,7 @@ impl App {
             codex_auto_warmup_refresh_pending: None,
             codex_warmup_anchors: BTreeMap::new(),
             reset: Default::default(),
+            codex_warmup_last_tick: None,
             codex_warmup_accounts_retry_at: None,
             preserve_status: None,
             history: None,
@@ -612,6 +619,8 @@ impl App {
         if self.analysis_loading {
             return;
         }
+        self.background.next_analysis =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
         let home = std::env::var_os("USERPROFILE")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from);
@@ -620,10 +629,11 @@ impl App {
             return;
         };
         self.analysis_loading = true;
+        let prices = self.settings.model_prices.clone();
         self.analysis_error = None;
         let spawned = self.queue.spawn(move |sink| {
             let result = std::panic::catch_unwind(|| {
-                crate::analysis::collect(&home, std::time::SystemTime::now())
+                crate::analysis::collect(&home, std::time::SystemTime::now(), &prices)
             })
             .map(Box::new)
             .map_err(|_| "分析任务异常结束。".to_string());
@@ -637,6 +647,26 @@ impl App {
 
     pub(crate) fn analysis_snapshot(&self) -> Option<&crate::analysis::Snapshot> {
         self.analysis.as_ref()
+    }
+
+    /// 临时内存诊断（见 `memtrace.rs`）：各状态表的规模计数，与进程提交量对照用。
+    pub(crate) fn trace_counts(&self) -> String {
+        let (mut accounts, mut statuses, mut requests) = (0usize, 0usize, 0usize);
+        for id in PLATFORMS {
+            if let Some(state) = self.workbench.state(id) {
+                accounts += state.accounts.len();
+                statuses += state.statuses.len();
+                requests += state.status_requests.len();
+            }
+        }
+        let sessions = self
+            .analysis
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.sessions.len());
+        format!(
+            "{accounts},{statuses},{requests},{sessions},{}",
+            self.proxy_pool.len()
+        )
     }
 
     pub(crate) fn analysis_loading(&self) -> bool {
@@ -696,6 +726,13 @@ impl App {
         }
         let commands = self.workbench.refresh();
         self.dispatch(commands);
+        if self.settings.background_refresh_minutes == 0 {
+            let commands = PLATFORMS
+                .into_iter()
+                .flat_map(|id| self.workbench.preload_overview(id))
+                .collect();
+            self.dispatch(commands);
+        }
         // 启动时核对一次开机自启的实际状态：快捷方式可能被手动删除，或 exe 被移动过。
         self.request_autostart_status();
         // 自动预热的排期锚点在后台线程读取一次，界面帧不再同步读账号库。
@@ -777,32 +814,48 @@ impl App {
                         result => {
                             // 成功的额度读数顺手记入历史；状态机本身仍不做 I/O。
                             if let JobResult::Status {
+                                request,
                                 account_id,
                                 credits: Ok(state),
                                 ..
                             } = &result
+                                && self.workbench.state(platform).is_some_and(|s| {
+                                    s.status_requests.get(account_id) == Some(request)
+                                })
                             {
                                 self.record_history(platform, account_id, state);
+                                self.observe_quota(platform, account_id, state);
                                 if platform == codex_warmup::CODEX
-                                    && matches!(state, CreditsState::Usage(_))
+                                    && let CreditsState::Usage(usage) = state
                                 {
                                     self.resume_reset(account_id);
-                                }
-                                // 额度恢复可读（并非登录失效）时，解除自动预热的需登录暂停。
-                                if platform == codex_warmup::CODEX
-                                    && !matches!(state, CreditsState::NeedsLogin)
-                                {
-                                    self.codex_auto_warmup_needs_login.remove(account_id);
-                                    self.codex_auto_warmup_failures.remove(account_id);
+                                    if self.codex_auto_warmup_needs_login.remove(account_id) {
+                                        self.codex_auto_warmup_next.remove(account_id);
+                                        self.codex_auto_warmup_failures.remove(account_id);
+                                    } else if self
+                                        .codex_auto_warmup_failures
+                                        .get_mut(account_id)
+                                        .is_some_and(|retry| retry.recovered(usage.observed_at))
+                                        && !self
+                                            .codex_auto_warmup_inflight
+                                            .as_ref()
+                                            .is_some_and(|job| job.for_account(account_id))
+                                    {
+                                        self.codex_auto_warmup_next.remove(account_id);
+                                    }
                                 }
                             }
                             // 手动预热成功后同样解除暂停，并在后台线程重读该账号的排期锚点：
                             // 记录由预热命令的线程写入，界面帧不做账号文件 I/O。
                             if let JobResult::WarmedUp {
+                                request,
                                 account_id,
                                 result: Ok(_),
-                                ..
                             } = &result
+                                && self
+                                    .workbench
+                                    .state(platform)
+                                    .is_some_and(|s| s.op_requests.get(account_id) == Some(request))
                                 && platform == codex_warmup::CODEX
                             {
                                 self.codex_auto_warmup_needs_login.remove(account_id);
@@ -845,22 +898,24 @@ impl App {
                 }
                 AppEvent::OrderLoaded(id, result) => self.workbench.load_order(id, result),
                 AppEvent::OrderSaved(id, result) => self.workbench.finish_order(id, result),
+                AppEvent::UsageExported(ok) => self.export_finished(ok),
                 AppEvent::Analysis(result) => {
                     self.analysis_loading = false;
                     match result {
                         Ok(snapshot) => {
                             self.analysis = Some(*snapshot);
+                            self.check_budget();
                             self.analysis_error = None;
                         }
                         Err(error) => self.analysis_error = Some(error),
                     }
                 }
                 AppEvent::CodexAutoWarmup {
-                    platform,
+                    since,
                     account_id,
                     result,
                     anchor,
-                } => self.codex_auto_warmup_finished(platform, account_id, result, anchor),
+                } => self.codex_auto_warmup_finished(since, account_id, result, anchor),
                 AppEvent::CodexWarmupAnchors(anchors) => self.codex_warmup_anchors = anchors,
                 AppEvent::CodexWarmupAnchor { account_id, anchor } => match anchor {
                     Some(anchor) => {
@@ -923,6 +978,7 @@ impl App {
         self.tick_reset();
         self.tick_schedules();
         self.tick_background();
+        self.tick_update();
         had_events
     }
 
@@ -948,7 +1004,8 @@ impl App {
         self.dispatch(commands);
     }
 
-    /// 设置单个账号的网络出口（默认直连 / 跟随系统代理），立即保存并按新出口刷新该账号。
+    /// 设置单个账号的网络出口（直连 / 跟随系统代理），立即保存并按新出口刷新该账号。
+    /// 与平台缺省（境外三平台缺省跟随系统代理）相同的选择不写入设置文件。
     pub(crate) fn set_account_proxy_route(
         &mut self,
         platform: PlatformId,
@@ -959,7 +1016,7 @@ impl App {
             return;
         }
         let key = settings::account_proxy_key(platform, account_id);
-        if route == settings::ProxyRoute::Direct {
+        if route == settings::default_proxy_route(platform) {
             self.settings.account_proxy.remove(&key);
         } else {
             self.settings.account_proxy.insert(key, route);
@@ -967,7 +1024,8 @@ impl App {
         self.save_settings();
         self.workbench
             .set_account_proxy_route(platform, account_id, route);
-        let commands = self.workbench.auto_refresh_status(platform, account_id);
+        // 在途查询用的是旧出口，必须用新出口重新发起而不是被去重跳过。
+        let commands = self.workbench.replace_status(platform, account_id);
         self.dispatch(commands);
     }
 
@@ -1576,10 +1634,19 @@ fn run_status(
 /// 在后台线程里执行一条命令；按账号设置选择直连或系统代理，所有阻塞操作都在这里发生。
 /// 调用方负责取得平台访问权（见 `run_shared` 与 `run_status`）。
 fn run_command(platform: &mut dyn Platform, command: &Command) -> JobResult {
-    let route = command
-        .account_id()
-        .map(|account_id| settings::account_proxy_route(platform.id(), account_id))
-        .unwrap_or_default();
+    let route = match command.account_id() {
+        Some(account_id) => settings::account_proxy_route(platform.id(), account_id),
+        // 添加账号（OAuth）还没有账号可查：沿用该平台已配置的系统代理，
+        // 否则直连被拒的网络里浏览器能完成登录，换取令牌这一步却会被上游拒绝。
+        None if matches!(
+            command,
+            Command::StartOAuth { .. } | Command::CompleteOAuth { .. }
+        ) =>
+        {
+            settings::platform_oauth_route(platform.id())
+        }
+        None => settings::ProxyRoute::default(),
+    };
     crate::core::http::with_proxy_route(route, || execute_command(platform, command))
 }
 

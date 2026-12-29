@@ -24,6 +24,14 @@ pub struct Installation {
     pub running: bool,
 }
 
+/// 调度只按失败原因决定复查时机，是否允许发送仍由平台核实。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryReason {
+    Network,
+    WarmupIdle,
+    WarmupUncertain,
+}
+
 /// 平台层失败分类；`Display` 给用户看，不携带凭据、完整账号或原始响应。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -41,6 +49,7 @@ pub enum PlatformError {
     System,
     /// 重置卡已尝试提交，结果无法确认；不得自动重试。
     ResetUncertain(&'static str),
+    Retry(RetryReason, String),
     /// 需要附带具体下一步的短句。
     Message(String),
 }
@@ -57,7 +66,7 @@ impl fmt::Display for PlatformError {
             Self::RateLimited => f.write_str("请求受限，请稍后再试。"),
             Self::System => f.write_str("本机文件或进程操作没有完成，请检查权限和磁盘空间。"),
             Self::ResetUncertain(message) => f.write_str(message),
-            Self::Message(message) => f.write_str(message),
+            Self::Retry(_, message) | Self::Message(message) => f.write_str(message),
         }
     }
 }

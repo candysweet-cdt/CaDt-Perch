@@ -53,6 +53,8 @@ struct PerchApp {
     tray: Option<core::tray::Tray>,
     /// 以 `--tray` 启动：窗口创建时就不显示。托盘没建起来时首帧改为显示，避免藏到找不回。
     started_hidden: bool,
+    /// 临时内存诊断：只有设置 `CADT_PERCH_MEMTRACE` 环境变量时存在（定位完成后删除）。
+    memtrace: Option<app::MemTrace>,
 }
 
 impl Drop for PerchApp {
@@ -107,6 +109,9 @@ impl eframe::App for PerchApp {
         // 收进托盘或最小化后 eframe 只调用 logic、不再调用 ui：自动预热、定时领取与后台刷新
         // 全靠 drain 的帧 tick，放在这里才不会随窗口隐藏停摆（托盘「显示主窗口」也由这里恢复）。
         let _ = self.app.drain();
+        if let Some(trace) = &mut self.memtrace {
+            trace.tick(ctx, &self.app);
+        }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 
@@ -202,11 +207,13 @@ fn main() -> eframe::Result {
             let tray = hwnd.and_then(|hwnd| {
                 core::tray::install(hwnd, Box::new(move || wake_ctx.request_repaint()), badge)
             });
+            let memtrace = app::MemTrace::from_env();
             Ok(Box::new(PerchApp {
                 app,
                 ui,
                 tray,
                 started_hidden: hidden,
+                memtrace,
             }))
         }),
     )

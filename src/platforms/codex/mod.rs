@@ -328,11 +328,15 @@ impl Platform for Codex {
     }
 
     fn complete_oauth_login(&mut self, code: &str) -> Result<Account, PlatformError> {
-        let pending = self.pending_oauth.take().ok_or_else(|| {
+        let pending = self.pending_oauth.clone().ok_or_else(|| {
             PlatformError::Message("没有正在进行的登录，请重新开始添加账号。".into())
         })?;
         let store = self.store()?;
-        desktop_api::oauth_complete(&store, pending, code)
+        let account = desktop_api::oauth_complete(&store, pending, code)?;
+        // 只有兑换成功才结束这次登录：失败时保留 state 与 verifier，
+        // 同一弹窗里还能用当前授权页重新登录，不会一失败就变成“没有正在进行的登录”。
+        self.pending_oauth = None;
+        Ok(account)
     }
 
     fn reset_probe(&mut self, account_id: &str, weekly_only: bool) -> ResetProbe {

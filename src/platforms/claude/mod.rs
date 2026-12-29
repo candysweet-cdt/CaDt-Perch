@@ -136,10 +136,13 @@ impl Platform for Claude {
     }
 
     fn complete_oauth_login(&mut self, code: &str) -> Result<Account, PlatformError> {
-        let pending = self.pending_oauth.take().ok_or_else(|| {
+        let pending = self.pending_oauth.clone().ok_or_else(|| {
             PlatformError::Message("没有正在进行的登录，请重新开始添加账号。".into())
         })?;
-        oauth::complete(&self.store()?, pending, code)
+        let account = oauth::complete(&self.store()?, pending, code)?;
+        // 只有兑换成功才结束这次登录：失败时保留 state 与 verifier，同一弹窗可以继续重试。
+        self.pending_oauth = None;
+        Ok(account)
     }
 
     fn add_api_account(

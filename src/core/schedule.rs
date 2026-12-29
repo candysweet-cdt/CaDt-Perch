@@ -19,7 +19,7 @@ use std::{
 
 pub const FILE_VERSION: u32 = 1;
 pub const MAX_HISTORY: usize = 100;
-/// 休眠或短暂卡顿唤醒后的宽限窗口；超过该窗口不补跑过时计划点。
+/// 休眠或短暂卡顿唤醒后的宽限窗口；未开启当天补执行时超过该窗口即跳过。
 pub const GRACE_WINDOW_SECS: u64 = 15 * 60;
 /// Cron 最小冷却时间，防止误写 `* * * * *` 连续打接口触发风控。
 pub const CRON_MIN_COOLDOWN_SECS: u64 = 5 * 60;
@@ -191,6 +191,7 @@ pub enum RunStatus {
 #[serde(rename_all = "snake_case")]
 pub enum RunTrigger {
     Scheduled,
+    CatchUp,
     Manual,
 }
 
@@ -206,6 +207,8 @@ pub struct PendingRun {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingRetry {
+    #[serde(default)]
+    pub catch_up: bool,
     pub scheduled_at: u64,
     pub account_ids: Vec<String>,
     pub attempt: u8,
@@ -234,6 +237,9 @@ pub struct ScheduleTask {
     pub jitter: JitterPolicy,
     #[serde(default)]
     pub retry: RetryPolicy,
+    /// 启用补执行的起点，编辑排期或重新启用后不回溯之前的计划。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up_since: Option<u64>,
     pub created_at: u64,
     #[serde(default)]
     pub last_scheduled_at: Option<u64>,
@@ -387,6 +393,38 @@ pub enum TriggerDecision {
     },
 }
 
+pub fn same_day(a: u64, b: u64) -> bool {
+    let date = |ts| super::clock::unix_to_local_parts(ts).map(|d| (d.year, d.month, d.day));
+    date(a).is_some_and(|day| Some(day) == date(b))
+}
+
+fn latest_today(rule: &TriggerRule, now_secs: u64) -> Option<u64> {
+    use super::{clock, cron::CronExpr};
+    let now = clock::unix_to_local_parts(now_secs)?;
+    let latest = match rule {
+        TriggerRule::Cron { expr } => {
+            clock::local_to_unix_secs(CronExpr::parse(expr).ok()?.latest_today(now)?)?
+        }
+        TriggerRule::Interval {
+            minutes,
+            anchor_secs,
+        } => {
+            let step = u64::from((*minutes).max(INTERVAL_MIN_MINUTES)) * 60;
+            now_secs - (now_secs.checked_sub(*anchor_secs)? % step)
+        }
+        _ => {
+            let start = clock::local_to_unix_secs(LocalDateTime {
+                hour: 0,
+                minute: 0,
+                second: 0,
+                ..now
+            })?;
+            rule.next_occurrences(start, 1, true).into_iter().next()?
+        }
+    };
+    (latest <= now_secs && same_day(latest, now_secs)).then_some(latest)
+}
+
 /// 计算单条任务当前在 `now_secs` 时刻的调度动作（纯函数，便于单测）。
 pub fn evaluate_trigger(task: &ScheduleTask, now_secs: u64) -> TriggerDecision {
     if !task.enabled {
@@ -403,7 +441,7 @@ pub fn evaluate_trigger(task: &ScheduleTask, now_secs: u64) -> TriggerDecision {
                     effective_at: pending.effective_at,
                 };
             }
-            if matches!(task.rule, TriggerRule::Once { .. }) {
+            if matches!(task.rule, TriggerRule::Once { .. }) && task.catch_up_since.is_none() {
                 return TriggerDecision::Missed {
                     scheduled_at: pending.scheduled_at,
                     next_at: None,
@@ -416,9 +454,25 @@ pub fn evaluate_trigger(task: &ScheduleTask, now_secs: u64) -> TriggerDecision {
             };
         }
     }
+    if let Some(since) = task.catch_up_since
+        && let Some(latest) = latest_today(&task.rule, now_secs)
+        && latest >= since.max(task.created_at)
+        && task.last_scheduled_at.is_none_or(|last| {
+            latest > last
+                && (!matches!(task.rule, TriggerRule::Cron { .. })
+                    || latest - last >= CRON_MIN_COOLDOWN_SECS)
+        })
+    {
+        return TriggerDecision::Due {
+            scheduled_at: latest,
+            effective_at: latest,
+        };
+    }
     // 从宽限窗口起点回看，避免程序在计划点后数分钟内启动或唤醒时漏掉补跑；
     // 同时严格跳过 `<= last_scheduled_at` 的计划点防止重复触发；Cron 额外施加 5 分钟最小冷却。
-    let grace_start = now_secs.saturating_sub(GRACE_WINDOW_SECS);
+    let grace_start = now_secs
+        .saturating_sub(GRACE_WINDOW_SECS)
+        .max(task.catch_up_since.unwrap_or(0));
     let mut search_after = match task.last_scheduled_at {
         Some(last) if last >= grace_start => last,
         _ => grace_start,
@@ -457,7 +511,9 @@ pub fn evaluate_trigger(task: &ScheduleTask, now_secs: u64) -> TriggerDecision {
             TriggerDecision::Waiting {
                 next_at: Some(target),
             }
-        } else if now_secs.saturating_sub(target) <= GRACE_WINDOW_SECS {
+        } else if target >= task.catch_up_since.unwrap_or(0)
+            && now_secs.saturating_sub(target) <= GRACE_WINDOW_SECS
+        {
             TriggerDecision::Due {
                 scheduled_at: target,
                 effective_at: target,
@@ -610,6 +666,7 @@ mod tests {
             rule,
             jitter: JitterPolicy::default(),
             retry: RetryPolicy::default(),
+            catch_up_since: None,
             created_at: 1_700_000_000,
             last_scheduled_at: None,
             last_run_at: None,
@@ -632,6 +689,74 @@ mod tests {
             second: 0,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn catch_up_is_opt_in_same_day_and_deduplicated() {
+        let at = |h, m| dt_secs(2026, 12, 25, h, m);
+        for rule in [
+            TriggerRule::Daily { hour: 9, minute: 0 },
+            TriggerRule::Weekly {
+                weekdays: vec![4],
+                hour: 9,
+                minute: 0,
+            },
+            TriggerRule::Cron {
+                expr: "0 7,8,9 * * *".into(),
+            },
+            TriggerRule::Interval {
+                minutes: 60,
+                anchor_secs: at(7, 0),
+            },
+            TriggerRule::Once {
+                year: 2026,
+                month: 12,
+                day: 25,
+                hour: 9,
+                minute: 0,
+            },
+        ] {
+            let mut task = sample_task(rule);
+            let now = at(9, 45);
+            assert!(!matches!(
+                evaluate_trigger(&task, now),
+                TriggerDecision::Due { .. }
+            ));
+            task.catch_up_since = Some(at(6, 0));
+            let due = TriggerDecision::Due {
+                scheduled_at: at(9, 0),
+                effective_at: at(9, 0),
+            };
+            assert_eq!(evaluate_trigger(&task, now), due);
+            task.pending_run = Some(PendingRun {
+                scheduled_at: at(9, 0),
+                effective_at: at(9, 5),
+            });
+            assert_eq!(evaluate_trigger(&task, now), due);
+            task.pending_run = None;
+            task.last_scheduled_at = Some(at(9, 0));
+            assert!(!matches!(
+                evaluate_trigger(&task, now),
+                TriggerDecision::Due { .. }
+            ));
+            task.last_scheduled_at = None;
+            task.catch_up_since = Some(at(9, 40));
+            assert!(!matches!(
+                evaluate_trigger(&task, now),
+                TriggerDecision::Due { .. }
+            ));
+        }
+        let mut task = sample_task(TriggerRule::Daily { hour: 9, minute: 0 });
+        task.catch_up_since = Some(at(6, 0));
+        assert!(!matches!(
+            evaluate_trigger(&task, dt_secs(2026, 12, 26, 1, 0)),
+            TriggerDecision::Due { .. }
+        ));
+        task.enabled = false;
+        assert_eq!(
+            evaluate_trigger(&task, at(10, 0)),
+            TriggerDecision::Disabled
+        );
     }
 
     #[test]

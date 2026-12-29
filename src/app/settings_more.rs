@@ -9,8 +9,11 @@ pub(crate) struct More {
     /// 界面外观主题（跟随系统 / 浅色 / 深色）。
     pub theme: crate::core::settings::ThemeChoice,
     pub reminders: bool,
+    pub quota_alert_percent: u8,
     pub reminder_time: String,
     pub autostart: bool,
+    /// 自动检查更新开关。
+    pub auto_check_update: bool,
     /// 「关于与更新」：当前版本、是否在检查与最近一次结果。
     pub update: super::update::View,
 }
@@ -20,8 +23,10 @@ impl App {
         More {
             theme: self.settings.theme,
             reminders: self.settings.reminders,
+            quota_alert_percent: self.settings.quota_alert_percent,
             reminder_time: self.settings.reminder_time.clone(),
             autostart: self.settings.autostart,
+            auto_check_update: self.settings.auto_check_update,
             update: self.update_view(),
         }
     }

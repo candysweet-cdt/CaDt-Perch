@@ -24,6 +24,8 @@ pub(crate) enum MenuKind {
     Installation,
     Picker,
     Manage,
+    /// 主界面底部「更多」打开的菜单：只放平台级全局操作与设置，不针对某个账号。
+    PlatformMore,
     /// 单个账号行最右侧「…」打开的菜单，`account_id` 指明操作对象。
     Account,
 }
@@ -31,6 +33,7 @@ pub(crate) enum MenuKind {
 /// 与具体平台无关的顶层工具页面。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolPage {
+    Overview,
     AutoClaim,
     Analysis,
     Proxy,
@@ -115,6 +118,12 @@ pub(crate) enum UiEvent {
     SetCodexResetMinutes(u64),
     ToggleCodexResetAccount(String),
     RefreshAnalysis,
+    RefreshOverview,
+    SetBudget(u32),
+    SetPrice(String, Option<[u64; 3]>),
+    ExportUsage,
+    ViewAccount(PlatformId, String),
+    SetQuotaAlert(u8),
     ProxyStart,
     ProxyStop,
     ProxySetStrategy(&'static str),
@@ -142,6 +151,7 @@ pub(crate) enum UiEvent {
     TunnelConfirm(bool),
     TunnelStop,
     CheckUpdate,
+    SetAutoCheckUpdate(bool),
     OpenUpdatePage,
     ScheduleAdd,
     ScheduleEdit(String),
@@ -167,7 +177,8 @@ pub(crate) struct UiState {
     pub(super) codex_nav_expanded: bool,
     pub(crate) oauth_input: String,
     pub(crate) tool: Option<ToolPage>,
-    pub(crate) analysis_metric_cost: bool,
+    overview: super::overview_page::State,
+    analysis: analysis_page::State,
     proxy_port_text: String,
     proxy_port_synced: bool,
     schedule_modal: Option<schedule_dialog::ModalState>,
@@ -200,8 +211,9 @@ impl UiState {
             drag: None,
             codex_nav_expanded: true,
             oauth_input: String::new(),
-            tool: None,
-            analysis_metric_cost: true,
+            tool: Some(ToolPage::Overview),
+            overview: Default::default(),
+            analysis: Default::default(),
             proxy_port_text: String::new(),
             proxy_port_synced: false,
             schedule_modal: None,
@@ -288,7 +300,9 @@ impl UiState {
             let wide = rail_visible(screen.width(), screen.height());
             let compact = screen.width() < 640.0 || screen.height() < 480.0;
             let margin = if compact { 16 } else { 24 };
-            let top = if compact { 8 } else { 24 };
+            // 顶部留白与侧栏首行（标题栏下 10 DIP、行高 40 DIP）对齐：内容首行高 36 DIP，
+            // 取 12 DIP 时两者中线同在标题栏下 30 DIP，页面标题不再比左侧导航低一截。
+            let top = if compact { 8 } else { 12 };
             let tool_page = self.tool;
             egui::Panel::top("perch-titlebar")
                 .exact_size(t::TITLEBAR)
@@ -296,13 +310,22 @@ impl UiState {
                 .frame(Frame::new().fill(p.surface.color32()))
                 .show(ui, |ui| self.titlebar(ui, &p, wide));
             let schedule_enabled = app.scheduler_enabled_count();
+            let update_latest = app.update_available().map(str::to_owned);
             if wide {
                 egui::Panel::left("perch-rail")
                     .exact_size(t::RAIL_WIDTH)
                     .resizable(false)
                     .frame(Frame::new().fill(p.canvas.color32()))
                     .show(ui, |ui| {
-                        self.rail(ui, &p, wb, tool_page, schedule_enabled, &mut events)
+                        self.rail(
+                            ui,
+                            &p,
+                            wb,
+                            tool_page,
+                            schedule_enabled,
+                            update_latest.as_deref(),
+                            &mut events,
+                        )
                     });
             }
             egui::CentralPanel::no_frame()
@@ -336,6 +359,14 @@ impl UiState {
                             ui.add_space(t::SPACE[2]);
                         }
                         match page {
+                            ToolPage::Overview => super::overview_page::show(
+                                ui,
+                                &p,
+                                self.fonts,
+                                app,
+                                &mut self.overview,
+                                &mut events,
+                            ),
                             ToolPage::AutoClaim => {
                                 let view = app.scheduler_page_view();
                                 auto_claim_page::show(
@@ -352,10 +383,8 @@ impl UiState {
                                 ui,
                                 &p,
                                 self.fonts,
-                                app.analysis_snapshot(),
-                                app.analysis_loading(),
-                                app.analysis_error(),
-                                &mut self.analysis_metric_cost,
+                                app,
+                                &mut self.analysis,
                                 &mut events,
                             ),
                             ToolPage::Proxy => {
@@ -412,6 +441,12 @@ impl UiState {
                         board::central(ui, &p, wb, self, &mut events, wide, compact)
                     }
                 });
+            if tool_page == Some(ToolPage::Overview)
+                && self.menu.is_none()
+                && ctx.input(|i| i.key_pressed(Key::F5))
+            {
+                events.push(UiEvent::RefreshOverview);
+            }
             if tool_page.is_none()
                 && self.modal.is_none()
                 && self.menu.is_none()
@@ -570,6 +605,7 @@ impl UiState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rail(
         &mut self,
         ui: &mut Ui,
@@ -577,6 +613,7 @@ impl UiState {
         wb: &Workbench,
         tool_page: Option<ToolPage>,
         schedule_enabled: usize,
+        update_latest: Option<&str>,
         events: &mut Vec<UiEvent>,
     ) {
         let fonts = self.fonts;
@@ -599,70 +636,79 @@ impl UiState {
             .auto_shrink([false, false])
             .show(&mut nav_ui, |ui| {
                 ui.add_space(10.0);
-                // 侧栏上方置顶「定时任务」入口，点进定时任务列表页。
-                let auto_active = tool_page == Some(ToolPage::AutoClaim);
-                let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
-                let row_id = ui.make_persistent_id("rail-auto-claim");
-                let resp = ui.interact(rect, row_id, Sense::click());
-                let mut accessible = String::from("定时任务");
-                if schedule_enabled > 0 {
-                    accessible.push_str(&format!("，已启用 {schedule_enabled} 项"));
-                }
-                if auto_active {
-                    accessible.push_str("，当前页面");
-                }
-                resp.widget_info(move || {
-                    WidgetInfo::selected(Role::ListItem, true, auto_active, &accessible)
-                });
-                let body = rect.shrink2(vec2(8.0, 2.0));
-                if auto_active {
-                    ui.painter()
-                        .rect_filled(body, t::RADIUS, p.selected.color32());
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
-                }
-                if auto_active {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            pos2(body.left() + 2.0, rect.center().y - 9.0),
-                            vec2(3.0, 18.0),
-                        ),
-                        2.0,
-                        p.accent.color32(),
-                    );
-                }
-                let ink = if auto_active {
-                    p.accent.color32()
-                } else {
-                    p.text.color32()
-                };
-                widgets::label_at(
-                    ui,
-                    pos2(rect.left() + 24.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "定时任务",
-                    if auto_active {
-                        fonts.strong(t::BODY.size)
+                for (page, title, rail_id, count) in [
+                    (ToolPage::Overview, "总览", "rail-overview", 0),
+                    (
+                        ToolPage::AutoClaim,
+                        "定时任务",
+                        "rail-auto-claim",
+                        schedule_enabled,
+                    ),
+                ] {
+                    let active = tool_page == Some(page);
+                    let (rect, _) = ui.allocate_exact_size(vec2(216.0, 40.0), Sense::hover());
+                    let row_id = ui.make_persistent_id(rail_id);
+                    let resp = ui.interact(rect, row_id, Sense::click());
+                    let mut accessible = String::from(title);
+                    if count > 0 {
+                        accessible.push_str(&format!("，已启用 {count} 项"));
+                    }
+                    if active {
+                        accessible.push_str("，当前页面");
+                    }
+                    resp.widget_info(move || {
+                        WidgetInfo::selected(Role::ListItem, true, active, &accessible)
+                    });
+                    let body = rect.shrink2(vec2(8.0, 2.0));
+                    if active {
+                        ui.painter()
+                            .rect_filled(body, t::RADIUS, p.selected.color32());
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(body, t::RADIUS, p.hover.color32());
+                    }
+                    if active {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                pos2(body.left() + 2.0, rect.center().y - 9.0),
+                                vec2(3.0, 18.0),
+                            ),
+                            2.0,
+                            p.accent.color32(),
+                        );
+                    }
+                    let ink = if active {
+                        p.accent.color32()
                     } else {
-                        fonts.regular(t::BODY.size)
-                    },
-                    ink,
-                );
-                if schedule_enabled > 0 {
-                    let count_text = format!("{schedule_enabled}");
+                        p.text.color32()
+                    };
                     widgets::label_at(
                         ui,
-                        pos2(rect.right() - 22.0, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        &count_text,
-                        fonts.regular(t::CAPTION.size),
-                        p.accent.color32(),
+                        pos2(rect.left() + 24.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        title,
+                        if active {
+                            fonts.strong(t::BODY.size)
+                        } else {
+                            fonts.regular(t::BODY.size)
+                        },
+                        ink,
                     );
-                }
-                if widgets::activated(ui, &resp) {
-                    resp.request_focus();
-                    if !auto_active {
-                        events.push(UiEvent::SelectTool(ToolPage::AutoClaim));
+                    if count > 0 {
+                        let count_text = format!("{count}");
+                        widgets::label_at(
+                            ui,
+                            pos2(rect.right() - 22.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            &count_text,
+                            fonts.regular(t::CAPTION.size),
+                            p.accent.color32(),
+                        );
+                    }
+                    if widgets::activated(ui, &resp) {
+                        resp.request_focus();
+                        if !active {
+                            events.push(UiEvent::SelectTool(page));
+                        }
                     }
                 }
                 ui.add_space(t::SPACE[2]);
@@ -873,18 +919,69 @@ impl UiState {
                     }
                 }
             });
-        // 侧栏底部左侧版本号，右下角齿轮设置入口（与版本号同一行）；窄窗仍可从平台选择菜单进入设置。
+        // 侧栏底部左侧版本号（可点击检查更新），右下角齿轮设置入口，二者之间在有新版本时显示「更新」。
         let settings_rect = settings_button_rect(footer_rect);
         let row_y = settings_rect.center().y;
+        let version_text = concat!("栖木 ", env!("CARGO_PKG_VERSION"));
+        let version_pos = pos2(footer_rect.left() + 24.0, row_y);
+        let version_font = fonts.regular(t::CAPTION.size);
+        let measured = ui.painter().layout_no_wrap(
+            version_text.to_owned(),
+            version_font.clone(),
+            egui::Color32::PLACEHOLDER,
+        );
+        let version_rect =
+            Rect::from_center_size(version_pos, vec2(measured.size().x + 12.0, 28.0));
+        let version_resp = ui.interact(
+            version_rect,
+            ui.make_persistent_id("rail-version-check"),
+            Sense::click(),
+        );
+        let accessible = format!("{version_text}，点击检查更新");
+        version_resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &accessible));
+        let version_ink = if version_resp.hovered() || version_resp.is_pointer_button_down_on() {
+            p.accent.color32()
+        } else {
+            p.secondary.color32()
+        };
         widgets::label_at(
             ui,
-            pos2(footer_rect.left() + 24.0, row_y),
+            version_pos,
             Align2::LEFT_CENTER,
             // 版本号只在 Cargo.toml 维护，避免发版时与界面显示脱节。
-            concat!("栖木 ", env!("CARGO_PKG_VERSION")),
-            fonts.regular(t::CAPTION.size),
-            p.secondary.color32(),
+            version_text,
+            version_font,
+            version_ink,
         );
+        if widgets::focus_ring(&version_resp) {
+            ui.painter().rect_stroke(
+                version_rect,
+                t::RADIUS,
+                egui::Stroke::new(t::FOCUS_WIDTH, p.focus.color32()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if widgets::activated(ui, &version_resp) {
+            version_resp.request_focus();
+            events.push(UiEvent::CheckUpdate);
+        }
+        if let Some(latest) = update_latest {
+            let size = widgets::button_size(ui, fonts, "更新", BtnKind::Primary);
+            let update_rect = update_button_rect(footer_rect, size);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(update_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let update = widgets::button(ui, p, fonts, "更新", BtnKind::Primary, true)
+                        .on_hover_text(format!("更新到 v{latest}"));
+                    if widgets::activated(ui, &update) {
+                        update.request_focus();
+                        events.push(UiEvent::OpenUpdatePage);
+                    }
+                },
+            );
+        }
         if !fonts.has_cjk {
             widgets::label_at(
                 ui,
@@ -942,7 +1039,22 @@ impl UiState {
                 account: None,
             }),
         };
-        let items = menu_items(kind, wb, account_id.as_deref());
+        let mut items = menu_items(kind, wb, account_id.as_deref());
+        if kind == MenuKind::Picker
+            && let Some(tool) = self.tool
+        {
+            let id = match tool {
+                ToolPage::Overview => actions::ID_TOOL_OVERVIEW,
+                ToolPage::AutoClaim => actions::ID_TOOL_AUTO_CLAIM,
+                ToolPage::Analysis => actions::ID_TOOL_ANALYSIS,
+                ToolPage::Proxy => actions::ID_TOOL_PROXY,
+                ToolPage::Settings => actions::ID_TOOL_SETTINGS,
+                ToolPage::CodexConfig => actions::ID_TOOL_CODEX_CONFIG,
+            };
+            for item in &mut items {
+                item.selected = item.id == id;
+            }
+        }
         let fonts = self.fonts;
         let window = ctx.content_rect();
         let outcome = menu::show(ctx, p, fonts, &mut open.state, &items, window, keys);
@@ -956,7 +1068,9 @@ impl UiState {
             menu::Outcome::Choose(id) => {
                 self.menu = None;
                 if kind == MenuKind::Picker {
-                    if id == actions::ID_TOOL_AUTO_CLAIM {
+                    if id == actions::ID_TOOL_OVERVIEW {
+                        events.push(UiEvent::SelectTool(ToolPage::Overview));
+                    } else if id == actions::ID_TOOL_AUTO_CLAIM {
                         events.push(UiEvent::SelectTool(ToolPage::AutoClaim));
                     } else if id == actions::ID_TOOL_ANALYSIS {
                         events.push(UiEvent::SelectTool(ToolPage::Analysis));
@@ -1018,6 +1132,15 @@ impl UiState {
             UiEvent::SetCodexResetMinutes(minutes) => app.set_reset_minutes(minutes),
             UiEvent::ToggleCodexResetAccount(id) => app.toggle_reset_account(&id),
             UiEvent::RefreshAnalysis => app.request_analysis(),
+            UiEvent::RefreshOverview => app.refresh_dashboard(),
+            UiEvent::SetBudget(usd) => app.set_monthly_budget(usd),
+            UiEvent::SetPrice(key, price) => app.set_price(key, price),
+            UiEvent::ExportUsage => app.export_usage(),
+            UiEvent::SetQuotaAlert(percent) => app.set_quota_alert(percent),
+            UiEvent::ViewAccount(platform, id) => {
+                self.apply(app, UiEvent::SelectPlatform(platform));
+                app.select_account(Some(&id));
+            }
             UiEvent::CloseHistory => app.close_history(),
             UiEvent::BackupExportBegin => app.backup_export_begin(),
             UiEvent::BackupImportBegin => app.backup_import_begin(),
@@ -1038,6 +1161,7 @@ impl UiState {
             UiEvent::TunnelConfirm(proceed) => app.tunnel_confirm(proceed),
             UiEvent::TunnelStop => app.tunnel_stop(),
             UiEvent::CheckUpdate => app.check_update(),
+            UiEvent::SetAutoCheckUpdate(on) => app.set_auto_check_update(on),
             UiEvent::OpenUpdatePage => app.open_update_page(),
             UiEvent::SetReminders(on) => app.set_reminders(on),
             UiEvent::SetReminderTime(time) => app.set_reminder_time(&time),
@@ -1489,7 +1613,7 @@ impl UiState {
 
 #[cfg(test)]
 #[test]
-fn account_row_menu_includes_former_more_items_for_that_row() {
+fn account_row_menu_is_scoped_to_that_row_only() {
     use crate::app::types::PlatformState;
     use crate::core::model::Account;
     fn collect<'a>(items: &'a [menu::Item], out: &mut Vec<&'a str>) {
@@ -1552,18 +1676,76 @@ fn account_row_menu_includes_former_more_items_for_that_row() {
 
 #[cfg(test)]
 #[test]
+fn platform_global_items_live_in_bottom_more_not_row_menu() {
+    use crate::app::types::PlatformState;
+    use crate::core::model::{Account, Edition};
+    fn collect<'a>(items: &'a [menu::Item], out: &mut Vec<&'a str>) {
+        for item in items {
+            out.push(item.label.as_str());
+            collect(item.children(), out);
+        }
+    }
+    let id = PlatformId::new(PlatformKind::Codex, Edition::International);
+    let wb = Workbench::new([id]);
+    let mut state = PlatformState::default();
+    state.accounts = vec![Account {
+        id: "cdx-desktop".into(),
+        label: "desk".into(),
+        detail: String::new(),
+        current: false,
+        last_started_at: None,
+        source: AccountSource::Desktop,
+        auth_platform: None,
+    }];
+    // 平台级全局项不再塞进账号行的「账号管理」分组。
+    let row = account_menu_items(id, &wb, &state, &state.accounts[0]);
+    let mut row_labels = Vec::new();
+    collect(&row, &mut row_labels);
+    assert!(row.iter().all(|item| item.label != "账号管理"));
+    for hidden in [
+        "导入账号文件…",
+        "导出账号（含凭据）…",
+        "添加 API Key 账户…",
+        "添加独立 CLI 配置…",
+    ] {
+        assert!(
+            !row_labels.contains(&hidden),
+            "账号行菜单不应出现平台级项 {hidden}: {row_labels:?}"
+        );
+    }
+    // 底部「更多」菜单承载平台级全局项，且全部平铺，不再嵌套二级菜单。
+    let more = menu_items(MenuKind::PlatformMore, &wb, None);
+    let mut more_labels = Vec::new();
+    collect(&more, &mut more_labels);
+    for expected in ["导入账号文件…", "导出账号（含凭据）…"] {
+        assert!(
+            more_labels.contains(&expected),
+            "更多菜单缺少 {expected}: {more_labels:?}"
+        );
+    }
+    assert!(
+        more.iter().all(|item| item.children().is_empty()),
+        "平台级项应平铺: {more_labels:?}"
+    );
+    assert!(platform_more_available(&wb, id, &state));
+}
+
+#[cfg(test)]
+#[test]
 fn navigation_picker_restores_the_same_edition_as_the_rail() {
     let mut wb = Workbench::new(crate::app::PLATFORMS);
     let intl = wb.active_editions().unwrap()[1];
     wb.select_platform(intl);
     let items = menu_items(MenuKind::Picker, &wb, None);
-    assert_eq!(items.len(), wb.navigation_ids().len() + 4);
-    assert_eq!(items[0].label, "定时任务");
-    assert_eq!(items[0].id, actions::ID_TOOL_AUTO_CLAIM);
+    assert_eq!(items.len(), wb.navigation_ids().len() + 5);
+    assert_eq!(items[0].label, "总览");
+    assert_eq!(items[0].id, actions::ID_TOOL_OVERVIEW);
+    assert_eq!(items[1].label, "定时任务");
+    assert_eq!(items[1].id, actions::ID_TOOL_AUTO_CLAIM);
     assert_eq!(items.iter().filter(|item| item.selected).count(), 1);
     for (item, platform) in items
         .iter()
-        .skip(1)
+        .skip(2)
         .take(wb.navigation_ids().len())
         .zip(wb.navigation_ids())
     {
@@ -1572,6 +1754,27 @@ fn navigation_picker_restores_the_same_edition_as_the_rail() {
         let index = (item.id - actions::ID_PLATFORM_BASE) as usize;
         assert_eq!(wb.navigation_ids().nth(index), Some(platform));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn update_button_sits_left_of_settings_icon() {
+    let footer = Rect::from_min_max(pos2(0.0, 548.0), pos2(t::RAIL_WIDTH, 600.0));
+    let size = vec2(52.0, 36.0);
+    let update = update_button_rect(footer, size);
+    let settings = settings_button_rect(footer);
+    assert!(
+        update.right() <= settings.left(),
+        "更新按钮应在设置图标左侧"
+    );
+    assert!(
+        (update.center().y - settings.center().y).abs() < 0.01,
+        "应与设置图标垂直居中"
+    );
+    assert!(
+        update.left() > footer.left() + 24.0 + 60.0,
+        "不应压住版本号"
+    );
 }
 
 #[cfg(test)]
@@ -1641,71 +1844,50 @@ fn account_menu_items(
             frozen,
         ),
     ];
+    // 「（默认）」标在平台缺省那一项上：Codex / Claude / Antigravity 缺省跟随系统代理。
+    let default_route = crate::core::settings::default_proxy_route(id);
+    let direct_label = if default_route == crate::core::settings::ProxyRoute::Direct {
+        "直连（默认）"
+    } else {
+        "直连"
+    };
+    let system_label = if default_route == crate::core::settings::ProxyRoute::System {
+        "跟随系统代理（默认）"
+    } else {
+        "跟随系统代理"
+    };
     push_menu_group(
         &mut items,
         "网络",
         vec![
             menu::Item::new(
                 actions::ID_PROXY_DIRECT,
-                "直连（默认）",
+                direct_label,
                 a.manage,
                 route == crate::core::settings::ProxyRoute::Direct,
             ),
             menu::Item::new(
                 actions::ID_PROXY_SYSTEM,
-                "跟随系统代理",
+                system_label,
                 a.manage,
                 route == crate::core::settings::ProxyRoute::System,
             ),
         ],
     );
-    // 原底部「更多」的菜单项按用途分组进入二级菜单，统一按这一行的账号判定可用状态。
+    // 导入/导出账号文件、添加 API Key 账户、添加独立 CLI 配置与自动领取设置都是平台级全局项，
+    // 不依附某一行账号，放在底部「更多」菜单（`platform_more_items`）；账号行菜单只保留对这一个账号的操作。
     let desktop_selected = a.mode == Mode::Accounts
         || (a.mode == Mode::Overlay && account.source == AccountSource::Desktop);
     let profile_selected = a.mode == Mode::Profiles
         || (a.mode == Mode::Overlay && account.source == AccountSource::CliProfile);
-    let mut account_items = Vec::new();
     if profile_selected && official::profile(id).is_some_and(|p| p.can_login()) {
-        account_items.push(menu::Item::new(
+        items.push(menu::Item::new(
             actions::ID_PROFILE_LOGIN,
             "启动官方登录…",
             a.profile_login,
             false,
         ));
     }
-    if a.profile_add {
-        account_items.push(menu::Item::new(
-            actions::ID_PROFILE_ADD,
-            "添加独立 CLI 配置…",
-            true,
-            false,
-        ));
-    }
-    if a.api_add {
-        account_items.push(menu::Item::new(
-            actions::ID_API_ADD,
-            "添加 API Key 账户…",
-            true,
-            false,
-        ));
-    }
-    if a.import_accounts {
-        account_items.push(menu::Item::new(
-            actions::ID_IMPORT_ACCOUNTS,
-            "导入账号文件…",
-            true,
-            false,
-        ));
-    }
-    if a.export {
-        account_items.push(menu::Item::new(
-            actions::ID_EXPORT_ACCOUNTS,
-            "导出账号（含凭据）…",
-            true,
-            false,
-        ));
-    }
-    push_menu_group(&mut items, "账号管理", account_items);
 
     let mut maintenance = Vec::new();
     if a.warmup {
@@ -1733,35 +1915,6 @@ fn account_menu_items(
         ));
     }
     push_menu_group(&mut items, "额度与维护", maintenance);
-
-    if capability::auto_claim(id)
-        && let Some(settings) = wb.claim_settings(id)
-    {
-        let editable =
-            state.global_busy.is_none() && state.oauth.is_none() && state.busy.is_empty();
-        push_menu_group(
-            &mut items,
-            "自动领取",
-            vec![
-                menu::Item::new(
-                    actions::ID_AUTO_CLAIM,
-                    if settings.enabled {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    },
-                    editable,
-                    settings.enabled,
-                ),
-                menu::Item::new(
-                    actions::ID_AUTO_INTERVAL,
-                    &format!("间隔：{} 分钟", settings.interval_minutes),
-                    editable,
-                    false,
-                ),
-            ],
-        );
-    }
 
     let reorder_ready = wb.can_reorder();
     let rows = wb.reorder_rows(state);
@@ -1803,9 +1956,92 @@ fn account_menu_items(
     items
 }
 
+/// 平台级「更多」菜单（主界面底部操作区）：整个平台共用的全局操作与设置，不依赖当前选中/某一行账号。
+fn platform_more_items(
+    id: PlatformId,
+    wb: &Workbench,
+    state: &crate::app::types::PlatformState,
+) -> Vec<menu::Item> {
+    let a = Actions::new(id, state);
+    let mut items = Vec::new();
+    if a.import_accounts {
+        items.push(menu::Item::new(
+            actions::ID_IMPORT_ACCOUNTS,
+            "导入账号文件…",
+            true,
+            false,
+        ));
+    }
+    if a.export {
+        items.push(menu::Item::new(
+            actions::ID_EXPORT_ACCOUNTS,
+            "导出账号（含凭据）…",
+            true,
+            false,
+        ));
+    }
+    if a.api_add {
+        items.push(menu::Item::new(
+            actions::ID_API_ADD,
+            "添加 API Key 账户…",
+            true,
+            false,
+        ));
+    }
+    if a.profile_add {
+        items.push(menu::Item::new(
+            actions::ID_PROFILE_ADD,
+            "添加独立 CLI 配置…",
+            true,
+            false,
+        ));
+    }
+    if capability::auto_claim(id)
+        && let Some(settings) = wb.claim_settings(id)
+    {
+        let editable =
+            state.global_busy.is_none() && state.oauth.is_none() && state.busy.is_empty();
+        items.push(menu::Item::new(
+            actions::ID_AUTO_CLAIM,
+            if settings.enabled {
+                "自动领取：已开启"
+            } else {
+                "自动领取：已关闭"
+            },
+            editable,
+            settings.enabled,
+        ));
+        items.push(menu::Item::new(
+            actions::ID_AUTO_INTERVAL,
+            &format!("自动领取间隔：{} 分钟", settings.interval_minutes),
+            editable,
+            false,
+        ));
+    }
+    items
+}
+
+/// 底部「更多」按钮是否有可用的平台级项目。
+pub(crate) fn platform_more_available(
+    wb: &Workbench,
+    id: PlatformId,
+    state: &crate::app::types::PlatformState,
+) -> bool {
+    let a = Actions::new(id, state);
+    a.import_accounts
+        || a.export
+        || a.api_add
+        || a.profile_add
+        || (capability::auto_claim(id) && wb.claim_settings(id).is_some())
+}
+
 fn menu_items(kind: MenuKind, wb: &Workbench, account_id: Option<&str>) -> Vec<menu::Item> {
     let id = wb.active();
     match kind {
+        MenuKind::PlatformMore => match wb.active_state() {
+            Some(state) => platform_more_items(id, wb, state),
+            None => Vec::new(),
+        },
         MenuKind::Account => {
             let Some(state) = wb.active_state() else {
                 return Vec::new();
@@ -1818,12 +2054,10 @@ fn menu_items(kind: MenuKind, wb: &Workbench, account_id: Option<&str>) -> Vec<m
             account_menu_items(id, wb, state, account)
         }
         MenuKind::Picker => {
-            let mut items: Vec<menu::Item> = vec![menu::Item::new(
-                actions::ID_TOOL_AUTO_CLAIM,
-                "定时任务",
-                true,
-                false,
-            )];
+            let mut items: Vec<menu::Item> = vec![
+                menu::Item::new(actions::ID_TOOL_OVERVIEW, "总览", true, false),
+                menu::Item::new(actions::ID_TOOL_AUTO_CLAIM, "定时任务", true, false),
+            ];
             items.extend(wb.navigation_ids().enumerate().map(|(i, p)| {
                 menu::Item::new(
                     actions::ID_PLATFORM_BASE + i as u32,
@@ -1943,6 +2177,18 @@ fn settings_button_rect(footer: Rect) -> Rect {
             footer.bottom() - t::SPACE[2] - side,
         ),
         vec2(side, side),
+    )
+}
+
+/// 有新版本时在设置图标左侧显示的「更新」按钮命中区；右缘紧邻设置图标留白。
+fn update_button_rect(footer: Rect, size: egui::Vec2) -> Rect {
+    let settings = settings_button_rect(footer);
+    Rect::from_min_size(
+        pos2(
+            settings.left() - t::SPACE[2] - size.x,
+            settings.center().y - size.y / 2.0,
+        ),
+        size,
     )
 }
 

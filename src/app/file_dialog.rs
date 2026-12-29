@@ -90,6 +90,15 @@ fn open_file(dialog_title: &str, pattern: &str) -> Result<Option<PathBuf>, Platf
     finish(&buffer, error)
 }
 
+pub(crate) fn save_usage() -> Result<Option<PathBuf>, PlatformError> {
+    save_file(
+        "导出每日用量",
+        "每日用量 (*.csv)\0*.csv\0\0",
+        "perch-usage.csv",
+        "csv",
+    )
+}
+
 pub(crate) fn save_json(default_name: &str) -> Result<Option<PathBuf>, PlatformError> {
     save_file("导出账号文件", JSON_FILTER, default_name, "json")
 }

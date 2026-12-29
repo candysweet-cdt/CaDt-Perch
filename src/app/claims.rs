@@ -267,8 +267,9 @@ impl App {
                 NoticeKind::Warning,
                 "当前没有可领取的活动套餐，正在刷新该账号状态。".into(),
             );
-            // 单账号领取没有可领礼包时只刷新这一个账号，不连带刷新整页全部账号。
-            let commands = self.workbench.auto_refresh_status(platform, account_id);
+            // 单账号领取没有可领礼包时只刷新这一个账号，不连带刷新整页全部账号；
+            // 必须拿到领取之后的新读数，所以在途查询也作废重查。
+            let commands = self.workbench.replace_status(platform, account_id);
             self.dispatch(commands);
             return;
         };
@@ -685,6 +686,7 @@ impl App {
             PlatformError::ResetUncertain(_)
             | PlatformError::NotInstalled
             | PlatformError::System
+            | PlatformError::Retry(_, _)
             | PlatformError::Message(_) => {
                 let message = error.to_string();
                 let single_message = message.clone();
@@ -1020,6 +1022,7 @@ mod tests {
             codex_auto_warmup_refresh_pending: None,
             codex_warmup_anchors: BTreeMap::new(),
             reset: Default::default(),
+            codex_warmup_last_tick: None,
             codex_warmup_accounts_retry_at: None,
             preserve_status: None,
             history: None,

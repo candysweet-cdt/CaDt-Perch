@@ -582,6 +582,33 @@ fn send(
     })
 }
 
+/// 从上游错误响应中提取简短原因（只读 JSON 的 message/detail 一类文本字段，限长压成单行）。
+/// 读不到就返回 None，不回显原始 HTML、整段正文或凭据；供用户判断是哪个参数被拒。
+pub fn error_detail(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw = value
+        .pointer("/error/message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("detail").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            value
+                .pointer("/error/detail")
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| value.get("msg").and_then(serde_json::Value::as_str))?;
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut text: String = cleaned.chars().take(160).collect();
+    if cleaned.chars().count() > 160 {
+        text.push('…');
+    }
+    Some(text)
+}
+
 /// 读取一个字符串响应头；不存在或读取失败时返回 None。
 fn header_text(request: *mut core::ffi::c_void, query: u32) -> Option<String> {
     let mut bytes: u32 = 0;

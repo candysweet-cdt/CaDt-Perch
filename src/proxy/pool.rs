@@ -115,6 +115,26 @@ fn rank(account_id: &str, state: &PoolState) -> Option<(f64, f64)> {
         .and_then(|windows| remaining_key(windows))
 }
 
+/// 「按余量」排序：free 计划优先，再比一周窗口剩余，再比 5 小时窗口剩余，最后按别名；
+/// 没有额度快照的账号排最后。顺序与 codex-tools 的候选比较一致。
+fn compare_quota(
+    left: &ProxyAccount,
+    right: &ProxyAccount,
+    state: &PoolState,
+) -> std::cmp::Ordering {
+    let plan_rank =
+        |candidate: &ProxyAccount| usize::from(!candidate.plan_type.eq_ignore_ascii_case("free"));
+    plan_rank(left)
+        .cmp(&plan_rank(right))
+        .then_with(|| match (rank(&left.id, state), rank(&right.id, state)) {
+            (Some(a), Some(b)) => b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+        .then_with(|| left.label.cmp(&right.label))
+}
+
 /// 返回候选下标顺序；不修改 affinity 绑定，绑定在成功响应后由 [`bind`] 完成。
 /// 冷却中的账号这一轮先不用；全都在冷却时退回全体，不让请求无账号可用。
 pub(crate) fn ordered(
@@ -141,13 +161,10 @@ pub(crate) fn ordered(
     }
     let position = |id: &str| order.iter().position(|index| candidates[*index].id == id);
     match strategy {
-        // 余量多的排前面：先比最长窗口（通常是一周），再比次长窗口；没有额度快照的排最后。
-        "quota" => order.sort_by(|left, right| {
-            let key = |index: usize| rank(&candidates[index].id, state);
-            key(*right)
-                .partial_cmp(&key(*left))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
+        // 余量多的排前面：free 计划优先，再比最长窗口（通常是一周），再比次长窗口；
+        // 没有额度快照的排最后。
+        "quota" => order
+            .sort_by(|left, right| compare_quota(&candidates[*left], &candidates[*right], state)),
         "balanced" => {
             let start = state.round_robin % order.len();
             state.round_robin = state.round_robin.wrapping_add(1);
@@ -437,6 +454,17 @@ mod tests {
         assert_eq!(view[0].short, Some(95.0));
         assert_eq!(view[0].long, Some(90.0));
         assert_eq!(view[2].short, None);
+        // free 计划优先（codex-tools 口径）：即使余量更少也排在其他计划前面。
+        let mut free = candidate("f");
+        free.plan_type = "free".into();
+        let with_free = vec![candidate("a"), free];
+        let mut state = PoolState::default();
+        note_quota(&mut state, "a", &windows(100.0, 100.0));
+        note_quota(&mut state, "f", &windows(1.0, 1.0));
+        assert_eq!(
+            ordered(&with_free, "quota", None, &mut state, now),
+            vec![1, 0]
+        );
     }
 
     #[test]

@@ -2,15 +2,14 @@
 //! 是否真正发送请求由平台层 `warmup` 的额度窗口规则决定（窗口已活跃或周额度用尽时跳过）。
 
 use super::{
-    App, AppEvent, run_shared,
+    App, AppEvent, exclusive_account,
     scheduler::{TaskRow, TaskSource},
-    types::{Command, JobResult},
 };
 use crate::{
     core::{
         clock,
         model::{CreditsState, Edition, PlatformId, PlatformKind},
-        platform::PlatformError,
+        platform::{PlatformError, RetryReason},
         schedule::{JitterPolicy, RetryPolicy, TriggerRule, platform_display_name},
         settings,
     },
@@ -21,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub(super) const CODEX: PlatformId = PlatformId::new(PlatformKind::Codex, Edition::International);
 /// 列表中的内置预热任务 ID：只用于渲染与事件归属，不写入 schedules.json。
 const CODEX_TASK_ID: &str = "codex-auto-warmup";
-/// 预热失败后的最小重试间隔：避免短间隔设置下频繁打官方接口。
+/// 常规退避的最小重试间隔：避免短间隔设置下频繁打官方接口。
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(600);
 /// 连续失败后的退避上限（用户设置的间隔本身更长时以间隔为准）。
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -40,12 +39,65 @@ pub(super) struct Inflight {
     since: Instant,
 }
 
+impl Inflight {
+    pub(super) fn for_account(&self, id: &str) -> bool {
+        self.account_id == id
+    }
+    fn matches(&self, id: &str, since: Instant) -> bool {
+        self.account_id == id && self.since == since
+    }
+}
+
 /// 失败后的下次重试延迟：从 `max(间隔, 10 分钟)` 起按连续失败次数翻倍，封顶 6 小时。
 fn failure_delay(interval: Duration, failures: u32) -> Duration {
     let base = interval.max(FAILURE_COOLDOWN);
     let factor = 1u32 << failures.saturating_sub(1).min(6);
     base.saturating_mul(factor)
         .min(interval.max(FAILURE_BACKOFF_MAX))
+}
+
+const QUICK_RETRY_MINUTES: [u64; 3] = [1, 3, 5];
+
+/// 每个账号独立计数，网络与窗口未确认交替发生也不能无限刷新快速重试次数。
+#[derive(Default)]
+pub(super) struct RetryState {
+    quick: usize,
+    backoff: u32,
+    offline_since: Option<SystemTime>,
+}
+
+impl RetryState {
+    fn schedule(&mut self, error: &PlatformError, interval: Duration, now: SystemTime) -> Duration {
+        self.offline_since =
+            matches!(error, PlatformError::Retry(RetryReason::Network, _)).then_some(now);
+        if matches!(error, PlatformError::Retry(..))
+            && self.backoff == 0
+            && let Some(minutes) = QUICK_RETRY_MINUTES.get(self.quick)
+        {
+            self.quick += 1;
+            return Duration::from_secs(minutes * 60);
+        }
+        // 快速重试耗尽后，普通额度刷新不能再绕开退避。
+        self.offline_since = None;
+        self.backoff = self.backoff.saturating_add(1).min(8);
+        failure_delay(interval, self.backoff)
+    }
+
+    // 只采信故障发生后取得的新额度读数；不重置次数，避免偶发断网反复触发首轮重试。
+    pub(super) fn recovered(&mut self, observed: SystemTime) -> bool {
+        if self.offline_since.is_some_and(|since| observed > since) {
+            self.offline_since = None;
+            return true;
+        }
+        false
+    }
+}
+
+// 恢复休眠或主循环长时间停顿后重新核对窗口，不依赖页面刷新。
+fn resumed(previous: Option<SystemTime>, now: SystemTime) -> bool {
+    previous
+        .and_then(|last| now.duration_since(last).ok())
+        .is_some_and(|gap| gap >= Duration::from_secs(300))
 }
 
 /// 账号是否参与自动预热：未配置过（`None`）时全部参与；显式列表里一个都没勾时不预热任何账号。
@@ -320,7 +372,7 @@ impl App {
             && participants.is_empty()
             && needs_login_selected > 0
         {
-            "选中账号均需重新登录".to_owned()
+            "等待重新登录，定期复查额度".to_owned()
         } else if enabled
             && !inflight
             && !accounts_loading
@@ -356,6 +408,7 @@ impl App {
             rule_text: rule_summary(interval_minutes, schedule, start, end),
             account_ids: None,
             account_scope_text,
+            catch_up: false,
             jitter: JitterPolicy {
                 enabled: false,
                 max_secs: 0,
@@ -377,6 +430,16 @@ impl App {
             self.codex_warmup_accounts_retry_at = None;
             return;
         }
+        let wall = SystemTime::now();
+        if resumed(self.codex_warmup_last_tick.replace(wall), wall) {
+            self.codex_auto_warmup_next.retain(|id, _| {
+                self.codex_auto_warmup_failures.contains_key(id)
+                    || self
+                        .codex_auto_warmup_inflight
+                        .as_ref()
+                        .is_some_and(|job| job.account_id == *id)
+            });
+        }
         if let Some(inflight) = &self.codex_auto_warmup_inflight {
             if inflight.since.elapsed() < INFLIGHT_TIMEOUT {
                 return;
@@ -385,12 +448,12 @@ impl App {
             // 避免任务永久卡在“正在预热…”。
             let account_id = inflight.account_id.clone();
             let anchor = self.codex_warmup_anchors.get(&account_id).copied();
-            self.codex_auto_warmup_inflight = None;
             self.codex_auto_warmup_finished(
-                CODEX,
+                inflight.since,
                 account_id,
-                Err(PlatformError::Message(
-                    "等待预热结果超时，稍后重试。".into(),
+                Err(PlatformError::Retry(
+                    RetryReason::WarmupUncertain,
+                    "等待预热结果超时，将先复查额度。".into(),
                 )),
                 anchor,
             );
@@ -431,13 +494,12 @@ impl App {
         let Some(state) = self.workbench.state(CODEX) else {
             return;
         };
-        // 用户正在切换、添加、领取或正在查额度时先不抢共享平台锁。
+        // 额度查询由平台读写锁串行化，其他账号持续刷新不应阻止预热排队。
         // 打开重置卡/添加账号弹窗只是等待用户输入、不占平台锁，不再无限期挡住自动预热。
         if state.global_busy.is_some()
             || !state.busy.is_empty()
             || state.accounts_loading
             || state.accounts_error.is_some()
-            || state.statuses.values().any(|status| status.loading)
         {
             return;
         }
@@ -449,6 +511,28 @@ impl App {
                 * 60,
         );
         let selected = self.settings.codex_auto_warmup_accounts.as_deref();
+        // 登录暂停时只探测额度。关闭常规后台刷新后也能发现重新登录。
+        if let Some(id) = state
+            .accounts
+            .iter()
+            .map(|a| &a.id)
+            .find(|id| {
+                self.codex_auto_warmup_needs_login.contains(*id)
+                    && warmup_account_selected(selected, id)
+                    && !self.workbench.is_frozen(CODEX, id)
+                    && self
+                        .codex_auto_warmup_next
+                        .get(*id)
+                        .is_none_or(|at| now >= *at)
+            })
+            .cloned()
+        {
+            self.codex_auto_warmup_next
+                .insert(id.clone(), now + interval.max(FAILURE_COOLDOWN));
+            let commands = self.workbench.auto_refresh_status(CODEX, &id);
+            self.dispatch(commands);
+            return;
+        }
         // 已查询到的额度里若 5 小时窗口还在使用中，把下一轮排期提前到它重置之后：
         // 固定间隔会让重置后最多多等一个间隔，看起来像「只有手动刷新才预热」。
         let now_wall = SystemTime::now();
@@ -460,6 +544,7 @@ impl App {
                     && warmup_account_selected(selected, &account.id)
                     && !self.codex_auto_warmup_needs_login.contains(&account.id)
                     && !self.workbench.is_frozen(CODEX, &account.id)
+                    && !self.codex_auto_warmup_failures.contains_key(&account.id)
                     && self.codex_auto_warmup_next.contains_key(&account.id)
             })
             .filter_map(|account| {
@@ -496,19 +581,19 @@ impl App {
         });
         let worker_account = account_id.clone();
         let spawned = self.queue.spawn(move |sink| {
-            let command = Command::Warmup {
-                platform: CODEX,
-                request: 0,
-                account_id: worker_account.clone(),
-            };
-            let result = match run_shared(&slot, &command) {
-                JobResult::WarmedUp { result, .. } => result,
-                _ => Err(PlatformError::Unavailable),
-            };
+            let result = exclusive_account(&slot, &worker_account, |platform| {
+                // 过期任务即便终于拿到平台锁，也不能在冷却期补发写请求。
+                if now.elapsed() >= INFLIGHT_TIMEOUT {
+                    return Err(PlatformError::Message(
+                        "等待预热排队超时，未发送请求。".into(),
+                    ));
+                }
+                platform.warmup(&worker_account)
+            });
             // 预热记录已在平台层落盘；在后台线程读取锚点，界面帧不再读账号库。
             let anchor = codex::last_warmup_anchor(&worker_account);
             sink.send(AppEvent::CodexAutoWarmup {
-                platform: CODEX,
+                since: now,
                 account_id: worker_account,
                 result,
                 anchor,
@@ -551,17 +636,21 @@ impl App {
 
     pub(super) fn codex_auto_warmup_finished(
         &mut self,
-        platform: PlatformId,
+        since: Instant,
         account_id: String,
         result: Result<String, PlatformError>,
         anchor: Option<codex::WarmupAnchor>,
     ) {
-        if self
+        if !self
             .codex_auto_warmup_inflight
             .as_ref()
-            .is_some_and(|inflight| inflight.account_id == account_id)
+            .is_some_and(|job| job.matches(&account_id, since))
         {
-            self.codex_auto_warmup_inflight = None;
+            return;
+        }
+        self.codex_auto_warmup_inflight = None;
+        if !self.settings.codex_auto_warmup {
+            return;
         }
         // 同步排期锚点缓存：有成功记录就记时刻，记录失效或失败则去掉旧锚点。
         match anchor {
@@ -574,7 +663,7 @@ impl App {
         }
         let label = self
             .workbench
-            .state(platform)
+            .state(CODEX)
             .and_then(|state| state.accounts.iter().find(|a| a.id == account_id))
             .map(|account| account.label.trim().to_owned())
             .filter(|label| !label.is_empty())
@@ -594,11 +683,12 @@ impl App {
                 // 凭据已失效：暂停该账号的自动预热，直到重新登录（额度恢复可读或手动预热成功）。
                 self.codex_auto_warmup_needs_login
                     .insert(account_id.clone());
-                self.codex_auto_warmup_next.remove(&account_id);
+                self.codex_auto_warmup_next
+                    .insert(account_id.clone(), Instant::now() + FAILURE_COOLDOWN);
                 self.codex_auto_warmup_failures.remove(&account_id);
                 let error = PlatformError::NotLoggedIn;
                 self.codex_auto_warmup_status = Some(format!(
-                    "上次自动预热 {stamp} · {label} 未完成：{error}（已暂停该账号，重新登录后恢复）"
+                    "上次自动预热 {stamp} · {label} 未完成：{error}（已暂停预热，定期复查登录状态）"
                 ));
             }
             Err(error) => {
@@ -608,18 +698,21 @@ impl App {
                         .clamp(5, 1440)
                         * 60,
                 );
-                let delay = {
-                    let failures = self
-                        .codex_auto_warmup_failures
-                        .entry(account_id.clone())
-                        .or_insert(0);
-                    *failures = failures.saturating_add(1).min(8);
-                    failure_delay(interval, *failures)
+                let retry = self
+                    .codex_auto_warmup_failures
+                    .entry(account_id.clone())
+                    .or_default();
+                let delay = retry.schedule(&error, interval, SystemTime::now());
+                let action = match error {
+                    PlatformError::Retry(RetryReason::WarmupIdle, _) => "重试",
+                    _ => "复查",
                 };
-                let next = Instant::now() + delay;
-                self.codex_auto_warmup_next.insert(account_id, next);
-                self.codex_auto_warmup_status =
-                    Some(format!("上次自动预热 {stamp} · {label} 未完成：{error}"));
+                self.codex_auto_warmup_next
+                    .insert(account_id, Instant::now() + delay);
+                self.codex_auto_warmup_status = Some(format!(
+                    "上次自动预热 {stamp} · {label} 未完成：{error}（{}后{action}）",
+                    interval_text(delay.as_secs() / 60)
+                ));
             }
         }
     }
@@ -885,6 +978,79 @@ mod tests {
         let now = Instant::now();
         let scheduled = now + Duration::from_secs(1_800);
         assert_eq!(earlier_wake(now, Duration::MAX, scheduled), scheduled);
+    }
+
+    #[test]
+    fn late_reply_cannot_finish_another_attempt() {
+        let since = Instant::now();
+        let job = Inflight {
+            account_id: "cxa-a".into(),
+            since,
+        };
+        assert!(job.matches("cxa-a", since));
+        assert!(!job.matches("cxa-b", since));
+        assert!(!job.matches("cxa-a", since + INFLIGHT_TIMEOUT));
+    }
+
+    #[test]
+    fn recovery_only_after_long_tick_gap() {
+        let now = SystemTime::now();
+        assert!(!resumed(None, now));
+        assert!(!resumed(Some(now), now + Duration::from_secs(299)));
+        assert!(resumed(Some(now), now + Duration::from_secs(300)));
+        assert!(!resumed(Some(now), now - Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn three_fast_checks_then_original_backoff_per_account() {
+        let now = SystemTime::now();
+        let interval = Duration::from_secs(1800);
+        let mut retry = RetryState::default();
+        let idle = PlatformError::Retry(RetryReason::WarmupIdle, String::new());
+        for minutes in [1, 3, 5, 30, 60, 120, 240, 360, 360] {
+            assert_eq!(
+                retry.schedule(&idle, interval, now),
+                Duration::from_secs(minutes * 60)
+            );
+        }
+        let mut other = RetryState::default();
+        assert_eq!(
+            other.schedule(&idle, interval, now),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            other.schedule(&PlatformError::RateLimited, interval, now),
+            interval
+        );
+        assert_eq!(other.schedule(&idle, interval, now), interval * 2);
+    }
+
+    #[test]
+    fn fresh_usage_wakes_only_network_failures_once() {
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(1);
+        let mut retry = RetryState::default();
+        let interval = Duration::from_secs(1800);
+        let network = PlatformError::Retry(RetryReason::Network, String::new());
+        let unknown = PlatformError::Retry(RetryReason::WarmupUncertain, String::new());
+        assert_eq!(
+            retry.schedule(&network, interval, now),
+            Duration::from_secs(60)
+        );
+        assert!(!retry.recovered(now));
+        assert!(retry.recovered(later));
+        assert!(!retry.recovered(later));
+        assert_eq!(
+            retry.schedule(&unknown, interval, later),
+            Duration::from_secs(180)
+        );
+        assert!(!retry.recovered(later + Duration::from_secs(1)));
+        assert_eq!(
+            retry.schedule(&network, interval, later),
+            Duration::from_secs(300)
+        );
+        assert_eq!(retry.schedule(&network, interval, later), interval);
+        assert!(!retry.recovered(later + Duration::from_secs(2)));
     }
 
     #[test]

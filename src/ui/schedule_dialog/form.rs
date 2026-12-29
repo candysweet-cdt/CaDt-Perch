@@ -28,6 +28,7 @@ pub(crate) struct FormState {
     pub interval_unit_hours: bool,
     pub interval_anchor_secs: u64,
     pub cron_expr: String,
+    pub catch_up: bool,
     pub jitter_enabled: bool,
     pub jitter_value: String,
     pub jitter_unit_secs: bool,
@@ -64,6 +65,7 @@ impl FormState {
             interval_anchor_secs: now_secs,
             cron_expr: "0 21 * * 5".into(),
             // 默认策略：随机波动默认开启（5 分钟），失败重试默认关闭（勾选后 3 次 / 3 分钟）。
+            catch_up: false,
             jitter_enabled: true,
             jitter_value: "5".into(),
             jitter_unit_secs: false,
@@ -128,6 +130,7 @@ impl FormState {
                 form.cron_expr = expr.clone();
             }
         }
+        form.catch_up = task.catch_up;
         form.jitter_enabled = task.jitter.enabled;
         if task.jitter.max_secs >= 60 && task.jitter.max_secs.is_multiple_of(60) {
             form.jitter_value = (task.jitter.max_secs / 60).to_string();
@@ -291,6 +294,7 @@ impl FormState {
             account_ids,
             enabled: self.enabled,
             rule,
+            catch_up: self.catch_up,
             jitter,
             retry,
         })
@@ -355,6 +359,7 @@ mod tests {
             interval_unit_hours: true,
             interval_anchor_secs: 1_700_000_000,
             cron_expr: "0 21 * * 5".into(),
+            catch_up: false,
             jitter_enabled: true,
             jitter_value: "5".into(),
             jitter_unit_secs: false,

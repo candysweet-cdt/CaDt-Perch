@@ -346,6 +346,11 @@ impl Workbench {
             });
         if !commands.is_empty() {
             self.select_account(Some(account_id));
+            self.set_notice(
+                self.active,
+                NoticeKind::Info,
+                "正在核实 5 小时窗口，满额时会间隔 8 秒复查，请勿重复点击。",
+            );
         }
         commands
     }

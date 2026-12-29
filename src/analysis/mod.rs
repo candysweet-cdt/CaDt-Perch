@@ -2,6 +2,7 @@
 //! 以文件指纹做增量缓存，输出费用估算、星期×小时分布、会话与项目汇总。
 //! 估算口径与来源在界面与文档中标注；日志内容不离开本机，不保存对话正文。
 
+pub mod insights;
 pub mod pricing;
 
 use crate::core::{clock, secret};
@@ -87,6 +88,7 @@ pub struct SourceTotal {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub report: insights::Report,
     pub generated_at: u64,
     pub total_cost: f64,
     pub total_tokens: u64,
@@ -495,22 +497,24 @@ fn collect_events(home: &Path) -> Vec<Event> {
         .join(".cadt-perch")
         .join("analysis")
         .join("events-cache.json");
-    let cache = CacheDoc::load(&cache_path);
+    let mut cache = CacheDoc::load(&cache_path);
     let mut next_files: BTreeMap<String, CacheEntry> = BTreeMap::new();
-    let mut events = Vec::new();
-
+    // 总览会周期扫描。移动已解析的事件，避免同时持有旧缓存、新缓存和第三份事件。
+    let mut changed = false;
     let mut handle = |path: &Path, parser: &dyn Fn(&Path) -> Vec<Event>| {
         let key = path.to_string_lossy().into_owned();
         let (mtime_ms, len) = file_fingerprint(path);
-        let entry = match cache.files.get(&key) {
-            Some(cached) if cached.mtime_ms == mtime_ms && cached.len == len => cached.clone(),
-            _ => CacheEntry {
-                mtime_ms,
-                len,
-                events: parser(path),
-            },
+        let entry = match cache.files.remove(&key) {
+            Some(cached) if cached.mtime_ms == mtime_ms && cached.len == len => cached,
+            _ => {
+                changed = true;
+                CacheEntry {
+                    mtime_ms,
+                    len,
+                    events: parser(path),
+                }
+            }
         };
-        events.extend(entry.events.iter().cloned());
         next_files.insert(key, entry);
     };
 
@@ -549,41 +553,40 @@ fn collect_events(home: &Path) -> Vec<Event> {
         version: 1,
         files: next_files,
     };
-    if let Ok(bytes) = serde_json::to_vec(&doc) {
-        let _ = secret::write_atomic(&cache_path, &bytes);
+    if (changed || !cache.files.is_empty())
+        && let Ok(bytes) = serde_json::to_vec(&doc)
+    {
+        let _ = secret::write_with_backup(&cache_path, &bytes, 1);
     }
-    events
+    doc.files.into_values().flat_map(|f| f.events).collect()
 }
 
 /// 从事件聚合出界面快照；纯函数便于单测。
-pub fn aggregate(events: &[Event], now: SystemTime) -> Snapshot {
+fn aggregate(events: &[Event], now: SystemTime, prices: &pricing::Prices) -> Snapshot {
     let mut snapshot = Snapshot {
         generated_at: unix_secs(now),
         ..Default::default()
     };
     let mut sessions: BTreeMap<(Source, String), SessionRow> = BTreeMap::new();
     let mut projects: BTreeMap<String, ProjectRow> = BTreeMap::new();
-    let mut source_sessions: BTreeMap<Source, BTreeSet<String>> = BTreeMap::new();
+    let mut project_sessions: BTreeMap<&str, BTreeSet<(Source, &str)>> = BTreeMap::new();
+    let mut source_sessions: BTreeMap<Source, BTreeSet<&str>> = BTreeMap::new();
     let mut source_totals: BTreeMap<Source, SourceTotal> = BTreeMap::new();
 
+    let mut report = insights::Builder::new(snapshot.generated_at);
     for event in events {
         let tokens = event.tokens();
         if tokens == 0 {
             continue;
         }
-        let cost = pricing::estimate(
-            &event.model,
-            event.ts,
-            event.uncached,
-            event.cached,
-            event.output,
-        );
+        let cost = report.record(event, prices);
         if cost.is_none() {
             snapshot.unpriced_events += 1;
         }
+        let priced = cost.is_some();
         let cost = cost.unwrap_or(0.0);
         snapshot.total_cost += cost;
-        snapshot.total_tokens += tokens;
+        snapshot.total_tokens = snapshot.total_tokens.saturating_add(tokens);
 
         if let Some((weekday, hour)) =
             clock::from_unix_secs(event.ts).and_then(clock::local_weekday_hour)
@@ -591,49 +594,56 @@ pub fn aggregate(events: &[Event], now: SystemTime) -> Snapshot {
             let w = weekday as usize % 7;
             let h = hour as usize % 24;
             snapshot.heatmap_cost[w][h] += cost;
-            snapshot.heatmap_tokens[w][h] += tokens;
+            snapshot.heatmap_tokens[w][h] = snapshot.heatmap_tokens[w][h].saturating_add(tokens);
         }
 
         let project = if event.project.trim().is_empty() {
-            "未标记项目".to_owned()
+            "未标记项目"
         } else {
-            event.project.trim().to_owned()
+            event.project.trim()
         };
         let key = (event.source, event.session.clone());
-        let row = sessions.entry(key).or_default();
-        row.source = event.source;
-        row.id = event.session.clone();
+        let row = sessions.entry(key).or_insert_with(|| SessionRow {
+            source: event.source,
+            id: event.session.clone(),
+            priced: true,
+            ..Default::default()
+        });
         if row.project.is_empty() && project != "未标记项目" {
-            row.project = project.clone();
+            row.project = project.to_owned();
         }
-        if !event.model.is_empty() {
-            row.model = event.model.clone();
+        if !event.model.is_empty() && event.ts >= row.last_ts {
+            row.model.clone_from(&event.model);
         }
-        row.tokens += tokens;
+        row.tokens = row.tokens.saturating_add(tokens);
         row.cost_usd += cost;
         row.last_ts = row.last_ts.max(event.ts);
-        row.priced = true;
-        let row_project = if row.project.is_empty() {
-            "未标记项目".to_owned()
-        } else {
-            row.project.clone()
-        };
-
-        let entry = projects.entry(project).or_default();
-        entry.project.clone_from(&row_project);
-        entry.tokens += tokens;
+        row.priced &= priced;
+        // 同一个会话可跨项目工作，每条用量归属它自己的工作目录。
+        project_sessions
+            .entry(project)
+            .or_default()
+            .insert((event.source, &event.session));
+        let entry = projects
+            .entry(project.to_owned())
+            .or_insert_with(|| ProjectRow {
+                project: project.to_owned(),
+                ..Default::default()
+            });
+        entry.tokens = entry.tokens.saturating_add(tokens);
         entry.cost_usd += cost;
 
         source_sessions
             .entry(event.source)
             .or_default()
-            .insert(event.session.clone());
+            .insert(&event.session);
         let source_total = source_totals.entry(event.source).or_default();
         source_total.source = event.source;
-        source_total.tokens += tokens;
+        source_total.tokens = source_total.tokens.saturating_add(tokens);
         source_total.cost_usd += cost;
     }
 
+    snapshot.report = report.finish();
     snapshot.sessions = sessions.into_values().collect();
     snapshot.sessions.sort_by(|a, b| {
         b.cost_usd
@@ -654,32 +664,18 @@ pub fn aggregate(events: &[Event], now: SystemTime) -> Snapshot {
             .map(BTreeSet::len)
             .unwrap_or(0);
     }
-    // 用会话表修正每个项目的会话数（按会话所属项目计数）。
-    let mut project_sessions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for row in &snapshot.sessions {
-        let project = if row.project.is_empty() {
-            "未标记项目".to_owned()
-        } else {
-            row.project.clone()
-        };
-        project_sessions
-            .entry(project)
-            .or_default()
-            .insert(format!("{}:{}", row.source as u8, row.id));
-    }
     for project in &mut snapshot.projects {
         project.sessions = project_sessions
-            .get(&project.project)
-            .map(BTreeSet::len)
-            .unwrap_or(0);
+            .get(project.project.as_str())
+            .map_or(0, BTreeSet::len);
     }
     snapshot
 }
 
 /// 扫描 `home` 下的本机会话日志并返回聚合快照。
-pub fn collect(home: &Path, now: SystemTime) -> Snapshot {
+pub fn collect(home: &Path, now: SystemTime, prices: &pricing::Prices) -> Snapshot {
     let events = collect_events(home);
-    aggregate(&events, now)
+    aggregate(&events, now, prices)
 }
 
 #[cfg(test)]
@@ -730,7 +726,7 @@ mod tests {
             ],
         );
 
-        let snapshot = collect(&root, SystemTime::now());
+        let snapshot = collect(&root, SystemTime::now(), &Default::default());
         assert_eq!(snapshot.session_count, 3);
         // Codex 1100 + 600，Claude 600+50+40，Antigravity 300+100+20。
         assert_eq!(snapshot.total_tokens, 1700 + 690 + 420);
@@ -771,13 +767,13 @@ mod tests {
             "not-json\n{\"type\":\"assistant\",\"timestamp\":\"2026-12-18T02:00:00Z\",\"message\":{\"model\":\"claude-haiku-4\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
         )
         .unwrap();
-        let first = collect(&root, SystemTime::now());
+        let first = collect(&root, SystemTime::now(), &Default::default());
         assert_eq!(first.total_tokens, 15);
         assert!(
             root.join(".cadt-perch/analysis/events-cache.json")
                 .is_file()
         );
-        let second = collect(&root, SystemTime::now());
+        let second = collect(&root, SystemTime::now(), &Default::default());
         assert_eq!(second.total_tokens, 15);
         let _ = fs::remove_dir_all(&root);
     }

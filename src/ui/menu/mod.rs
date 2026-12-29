@@ -244,6 +244,7 @@ fn show_popup(
     let main_builder = popup_builder(main_origin, main_size, state.revealed, true);
     let main_id = ViewportId::from_hash_of("perch-menu-popup");
     let mut outcome = Outcome::Stay;
+    let mut main_focused: Option<bool> = None;
     ctx.show_viewport_immediate(main_id, main_builder, |ui, _class| {
         let child = ui.ctx().clone();
         let mut keys = main_keys;
@@ -262,8 +263,7 @@ fn show_popup(
         if focused == Some(true) {
             state.was_focused = true;
         }
-        // 点到别的程序（弹窗失去焦点）收起菜单，避免弹窗一直浮在别处窗口上。
-        let lost_focus = state.was_focused && focused == Some(false);
+        main_focused = focused;
         ui.painter()
             .rect_filled(ui.ctx().content_rect(), 0.0, p.surface.color32());
         let local = Rect::from_min_size(pos2(0.0, 0.0), main_size);
@@ -286,9 +286,6 @@ fn show_popup(
             child.send_viewport_cmd_to(main_id, ViewportCommand::Visible(true));
             child.send_viewport_cmd_to(main_id, ViewportCommand::Focus);
         }
-        if lost_focus && matches!(outcome, Outcome::Stay) {
-            outcome = Outcome::Dismiss;
-        }
     });
     // 主菜单交互后重新布局，拿到当前展开的二级菜单（悬停/键盘刚展开也能同帧显示）。
     let sub_layout = layout_menu(ctx, fonts, state, items, work_area, anchor);
@@ -302,6 +299,7 @@ fn show_popup(
         .as_ref()
         .filter(|sub| state.open == Some(sub.index));
     let mut sub_outcome = Outcome::Stay;
+    let mut sub_focused = false;
     if let Some(sub) = sub {
         let sub_origin = sub.rect.min;
         let sub_size = sub.metrics.size();
@@ -310,6 +308,7 @@ fn show_popup(
         let sub_id = ViewportId::from_hash_of(("perch-submenu-popup", sub.index));
         ctx.show_viewport_immediate(sub_id, sub_builder, |ui, _class| {
             let child = ui.ctx().clone();
+            sub_focused = child.input(|i| i.viewport().focused == Some(true));
             ui.painter()
                 .rect_filled(ui.ctx().content_rect(), 0.0, p.surface.color32());
             let local = Rect::from_min_size(pos2(0.0, 0.0), sub_size);
@@ -341,7 +340,19 @@ fn show_popup(
         Outcome::Dismiss => return Outcome::Dismiss,
         Outcome::Stay => {}
     }
+    // 点到别的程序（主弹窗失去焦点且焦点没落在二级菜单弹窗上）才收起菜单，避免浮在别处窗口上。
+    // 点在二级菜单项上时焦点先转到二级菜单弹窗，不能当成点到外面，否则按下那一刻菜单就被收起。
+    if dismiss_on_focus_loss(state.was_focused, main_focused, sub_focused)
+        && matches!(outcome, Outcome::Stay)
+    {
+        return Outcome::Dismiss;
+    }
     outcome
+}
+
+/// 主弹窗失焦是否收起整个菜单：二级菜单弹窗持有焦点时不算失去焦点。
+fn dismiss_on_focus_loss(was_focused: bool, main_focused: Option<bool>, sub_focused: bool) -> bool {
+    was_focused && main_focused == Some(false) && !sub_focused
 }
 
 fn work_area_points(ppp: f32) -> Option<Rect> {

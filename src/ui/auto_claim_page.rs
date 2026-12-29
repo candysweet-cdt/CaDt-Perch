@@ -456,6 +456,7 @@ mod tests {
                 rule_text: "每周五 21:00".into(),
                 account_ids: None,
                 account_scope_text: "全部桌面账号".into(),
+                catch_up: false,
                 jitter: JitterPolicy::default(),
                 retry: RetryPolicy::default(),
                 policy_text: "随机 +0–5 分 · 准点执行".into(),

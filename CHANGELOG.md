@@ -2,6 +2,25 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.8] - 2026-12-30
+
+### 新增
+
+- **自动检查更新**：设置页「关于与更新」新增「自动检查更新」开关（默认开启）；应用启动或开启开关时检查一次，之后每 6 小时自动检查一次。侧栏底部版本号可点击手动检查更新；发现新版本时在设置图标左侧显示「更新」按钮，点击打开发布页。
+- 默认首页「总览」汇总跨平台待办、当前额度、桌面账号和本机今日用量，可直接定位账号。重置日历支持按本地日期筛选。
+- 设置页可开启低额度与预计提前用尽的托盘预警，沿用已有查询读数。
+- 五种定时领取规则均可按任务开启当天补执行，错过多次只核对最近一次，执行记录区分定时、手动和补执行。
+- 用量分析新增日周月趋势、周报、模型占比、缓存命中率及节省估算、月预算提醒、自定义单价与每日汇总 CSV。命令行 `usage --json` 同步输出周期、模型和缓存统计。
+
+### 变更
+
+- **账号行网络出口徽标只标非缺省档**：Codex / Claude / Antigravity 缺省跟随系统代理，不再显示「系统代理」徽标，只有显式改成直连才标「直连」；其余缺省直连的平台反过来，只有显式开启系统代理才标「系统代理」。与平台缺省相同的出口不挂徽标（窄窗退回说明行的规则不变）。
+
+### 修复
+
+- **总览、定时任务等页面顶部空出一截**：融合标题栏从 72 DIP 收到 60 DIP（品牌图标上下各留 12 DIP），内容区顶部留白从 24 DIP 改为 12 DIP，页面标题行与侧栏第一行中线对齐，不再比左侧导航低一截。
+- **Codex 预热被上游以 HTTP 400 拒绝**：预热请求仍按旧的“标准 Responses”形态发送（显式 `service_tier: default`、不带 Responses Lite 内部头），而官方目录已把 `gpt-5.6-sol` 标为 Lite 模型，上游只接受 Lite 改写后的请求体与 `x-openai-internal-codex-responses-lite: true` 成对出现。预热现在复用反代的请求归一（Lite 改写、`include`、剔除显式 `default` 速度档），并按模型是否为 Lite 决定是否带该内部头；被拒时在提示里附上上游错误 JSON 的简短原因（单行、最多 160 字符），不再只显示笼统的「请求参数被拒绝（HTTP 400）」。随后实测上游已不再支持 `gpt-5.6-sol` 用于 ChatGPT 账号，预热模型改为最便宜的 Luna / Terra 候选 `gpt-5.6-luna` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-6.1-terra`，仅在错误明确指向模型不支持或不存在时切换到下一个；反代未指定模型时的默认值同步改为 `gpt-5.6-luna`。预热与自动预热的网络出口判定未变，仍按账号设置走系统代理或直连。
+
 ## [0.3.5] - 2026-12-27
 
 ### 新增
@@ -131,7 +150,8 @@
 - 仅 Windows；切换、领取、添加、解绑的写流程只在合成夹具上测试，尚未在真实客户端验证。
 - 真实屏幕上的键鼠、读屏、输入法与跨屏 DPI 行为未测。
 
-[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.2.5...main
+[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.3.8...main
+[0.3.8]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.8
 [0.2.5]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.5
 [0.2.0]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0
 [0.1.0]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.1.0

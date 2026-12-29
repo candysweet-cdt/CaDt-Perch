@@ -46,6 +46,7 @@ pub(crate) struct TaskRow {
     pub rule_text: String,
     pub account_ids: Option<Vec<String>>,
     pub account_scope_text: String,
+    pub catch_up: bool,
     pub jitter: JitterPolicy,
     pub retry: RetryPolicy,
     pub policy_text: String,
@@ -187,9 +188,14 @@ impl Scheduler {
             rule_text: task.rule.describe_zh(),
             account_ids: task.account_ids.clone(),
             account_scope_text,
+            catch_up: task.catch_up_since.is_some(),
             jitter: task.jitter,
             retry: task.retry,
-            policy_text: policy_summary(task.jitter, task.retry),
+            policy_text: if task.catch_up_since.is_some() {
+                format!("当天补执行 · {}", policy_summary(task.jitter, task.retry))
+            } else {
+                policy_summary(task.jitter, task.retry)
+            },
             next_run_text,
             active_status,
             last_run_text,

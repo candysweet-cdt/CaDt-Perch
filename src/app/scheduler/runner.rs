@@ -129,7 +129,14 @@ pub(super) fn run_daily_account(
                         needs_login: true,
                     };
                 }
-                Ok(CheckinState::Available | CheckinState::Unknown) | Err(_) => {}
+                Ok(CheckinState::Available) => {}
+                Ok(CheckinState::Unknown) => {
+                    return AccountOutcome::Skipped {
+                        reason: "未能确认可领，已跳过".into(),
+                        needs_login: false,
+                    };
+                }
+                Err(error) => return classify_daily_error(error),
             }
         }
         match platform.claim_daily(account_id) {
@@ -321,13 +328,15 @@ fn classify_daily_error(error: PlatformError) -> AccountOutcome {
             reason: error.to_string(),
             needs_login: false,
         },
-        PlatformError::ResetUncertain(_) | PlatformError::System => AccountOutcome::Failed {
-            reason: error.to_string(),
-            retryable: false,
-            rate_limited: false,
-            uncertain: true,
-            needs_login: false,
-        },
+        PlatformError::Retry(_, _) | PlatformError::ResetUncertain(_) | PlatformError::System => {
+            AccountOutcome::Failed {
+                reason: error.to_string(),
+                retryable: false,
+                rate_limited: false,
+                uncertain: true,
+                needs_login: false,
+            }
+        }
         PlatformError::Message(text) => {
             let retryable = text.contains("未送达") || text.contains("网络");
             let uncertain = text.contains("未送达") || text.contains("超时");
@@ -377,6 +386,7 @@ pub(super) fn summarize_run(
 pub(super) fn trigger_label(trigger: RunTrigger) -> &'static str {
     match trigger {
         RunTrigger::Scheduled => "定时",
+        RunTrigger::CatchUp => "补执行",
         RunTrigger::Manual => "手动",
     }
 }

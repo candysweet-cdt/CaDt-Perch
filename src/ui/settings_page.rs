@@ -251,6 +251,7 @@ mod tests {
             "导出整库备份…",
             "从备份恢复…",
             "检查更新",
+            "自动检查更新",
         ] {
             assert!(
                 texts.iter().any(|text| text == needle),

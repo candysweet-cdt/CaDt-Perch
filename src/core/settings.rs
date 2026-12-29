@@ -30,13 +30,50 @@ pub fn frozen_account_key(platform: PlatformId, account_id: &str) -> String {
     format!("{}|{account_id}", platform.key())
 }
 
-/// 读取指定账号的网络出口；未单独配置时默认直连。
+/// 平台缺省网络出口：Codex、Claude、Antigravity 三个境外平台默认跟随系统代理，
+/// 其余平台默认直连。显式写入 `account_proxy` 的账号设置优先。
+pub fn default_proxy_route(platform: PlatformId) -> ProxyRoute {
+    use crate::core::model::PlatformKind;
+    match platform.kind {
+        PlatformKind::Codex | PlatformKind::Claude | PlatformKind::Antigravity => {
+            ProxyRoute::System
+        }
+        _ => ProxyRoute::Direct,
+    }
+}
+
+/// 读取指定账号的网络出口；未单独配置时按平台缺省。
 pub fn account_proxy_route(platform: PlatformId, account_id: &str) -> ProxyRoute {
     load()
         .account_proxy
         .get(&account_proxy_key(platform, account_id))
         .copied()
-        .unwrap_or_default()
+        .unwrap_or_else(|| default_proxy_route(platform))
+}
+
+fn oauth_route_in(settings: &Settings, platform: PlatformId) -> ProxyRoute {
+    let prefix = format!("{}|", platform.key());
+    let mut configured = false;
+    for (key, route) in &settings.account_proxy {
+        if key.starts_with(&prefix) {
+            configured = true;
+            if *route == ProxyRoute::System {
+                return ProxyRoute::System;
+            }
+        }
+    }
+    // 有账号实例却都显式选了直连时跟随它们；还没有任何设置时按平台缺省。
+    if configured {
+        ProxyRoute::Direct
+    } else {
+        default_proxy_route(platform)
+    }
+}
+
+/// 添加账号（OAuth）时还没有账号 id 可查：该平台任一账号配了系统代理，就同样走系统代理，
+/// 避免浏览器能登录、程序换取令牌却因直连被上游拒绝而失败。
+pub fn platform_oauth_route(platform: PlatformId) -> ProxyRoute {
+    oauth_route_in(&load(), platform)
 }
 
 fn default_true() -> bool {
@@ -126,18 +163,28 @@ pub struct Settings {
     /// 活动提醒：每天在 `reminder_time` 提醒可领项，并对临近结束的活动套餐提醒；默认关闭。
     #[serde(default)]
     pub reminders: bool,
+    /// 0 关闭。仅应用于可读的剩余百分比。
+    #[serde(default)]
+    pub quota_alert_percent: u8,
+    #[serde(default)]
+    pub monthly_budget_usd: u32,
+    #[serde(default)]
+    pub model_prices: crate::analysis::pricing::Prices,
     /// 每日提醒的本地时间（"HH:MM"）。
     #[serde(default = "default_reminder_time")]
     pub reminder_time: String,
     /// 后台刷新全部平台额度的间隔（分钟）：0 关闭，否则 15–360；供托盘摘要与提醒使用。
     #[serde(default = "default_background_refresh")]
     pub background_refresh_minutes: u64,
-    /// 逐账号网络出口：键为 `"<平台键>|<账号 id>"`，缺省直连；只保存显式设为跟随系统代理的账号。
+    /// 逐账号网络出口：键为 `"<平台键>|<账号 id>"`；只保存与平台缺省（见 `default_proxy_route`）不同的选择。
     #[serde(default)]
     pub account_proxy: BTreeMap<String, ProxyRoute>,
     /// 已冻结账号：键为 `"<平台键>|<账号 id>"`；冻结后跳过自动刷新、自动领取与反代。
     #[serde(default)]
     pub frozen_accounts: BTreeSet<String>,
+    /// 自动检查更新：启动或开启时检查一次，之后定期检查（默认开启）。
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
 }
 
 /// 解析 "H:MM" 或 "HH:MM"；只认 24 小时制的纯数字。
@@ -171,6 +218,7 @@ impl Settings {
         if self.background_refresh_minutes != 0 {
             self.background_refresh_minutes = self.background_refresh_minutes.clamp(15, 360);
         }
+        self.quota_alert_percent = self.quota_alert_percent.min(100);
         self.reminder_time = parse_clock(&self.reminder_time)
             .map(|(hour, minute)| format!("{hour:02}:{minute:02}"))
             .unwrap_or_else(default_reminder_time);
@@ -248,10 +296,14 @@ impl Default for Settings {
             workbuddy_preserve_sessions: false,
             autostart: false,
             reminders: false,
+            quota_alert_percent: 0,
+            monthly_budget_usd: 0,
+            model_prices: Default::default(),
             reminder_time: default_reminder_time(),
             background_refresh_minutes: default_background_refresh(),
             account_proxy: BTreeMap::new(),
             frozen_accounts: BTreeSet::new(),
+            auto_check_update: true,
         }
     }
 }
@@ -485,6 +537,7 @@ mod tests {
         assert!(!settings.codex_auto_warmup);
         assert_eq!(settings.codex_auto_warmup_interval_minutes, 30);
         assert!(!settings.workbuddy_preserve_sessions);
+        assert!(settings.auto_check_update);
         let bytes = serde_json::to_vec_pretty(&settings).unwrap();
         let back: Settings = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, settings);
@@ -507,6 +560,7 @@ mod tests {
         assert!(!legacy.codex_auto_warmup);
         assert_eq!(legacy.codex_auto_warmup_interval_minutes, 30);
         assert!(!legacy.workbuddy_preserve_sessions);
+        assert!(legacy.auto_check_update);
         // 未知字段仍视为损坏配置。
         let unknown: Result<Settings, _> =
             serde_json::from_slice(br#"{"version":1,"mask_contacts":true,"other":true}"#);
@@ -551,6 +605,54 @@ mod tests {
             serde_json::to_string(&ProxyRoute::System).unwrap(),
             "\"system\""
         );
+    }
+
+    #[test]
+    fn default_route_is_system_for_overseas_platforms_only() {
+        use crate::core::model::{Edition, PlatformId, PlatformKind};
+        let codex = PlatformId::new(PlatformKind::Codex, Edition::International);
+        let claude = PlatformId::new(PlatformKind::Claude, Edition::International);
+        let antigravity = PlatformId::new(PlatformKind::Antigravity, Edition::International);
+        let zcode = PlatformId::new(PlatformKind::ZCode, Edition::China);
+        assert_eq!(default_proxy_route(codex), ProxyRoute::System);
+        assert_eq!(default_proxy_route(claude), ProxyRoute::System);
+        assert_eq!(default_proxy_route(antigravity), ProxyRoute::System);
+        assert_eq!(default_proxy_route(zcode), ProxyRoute::Direct);
+    }
+
+    #[test]
+    fn oauth_route_follows_platform_default_or_explicit_routes() {
+        use crate::core::model::{Edition, PlatformId, PlatformKind};
+        let codex = PlatformId::new(PlatformKind::Codex, Edition::International);
+        let zcode = PlatformId::new(PlatformKind::ZCode, Edition::China);
+        // 没有账号设置时按平台缺省：Codex 默认系统代理，国内平台默认直连。
+        assert_eq!(
+            oauth_route_in(&Settings::default(), codex),
+            ProxyRoute::System
+        );
+        assert_eq!(
+            oauth_route_in(&Settings::default(), zcode),
+            ProxyRoute::Direct
+        );
+        let settings = Settings {
+            account_proxy: BTreeMap::from([
+                (account_proxy_key(codex, "cxa-1"), ProxyRoute::System),
+                (account_proxy_key(codex, "cxa-2"), ProxyRoute::Direct),
+            ]),
+            ..Settings::default()
+        };
+        assert_eq!(oauth_route_in(&settings, codex), ProxyRoute::System);
+        // 显式把该平台账号设成直连时，添加账号也跟随直连。
+        let direct = Settings {
+            account_proxy: BTreeMap::from([(
+                account_proxy_key(codex, "cxa-1"),
+                ProxyRoute::Direct,
+            )]),
+            ..Settings::default()
+        };
+        assert_eq!(oauth_route_in(&direct, codex), ProxyRoute::Direct);
+        // 其它平台的系统代理不串用。
+        assert_eq!(oauth_route_in(&settings, zcode), ProxyRoute::Direct);
     }
 
     #[test]

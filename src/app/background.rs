@@ -13,8 +13,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// 启动后先等首个平台刷新完，再开始后台刷新。
-const FIRST_REFRESH_DELAY: Duration = Duration::from_secs(15);
 /// 活动套餐结束前多久开始提醒。
 const ENDING_SOON: Duration = Duration::from_secs(30 * 60);
 /// 托盘提示上限 128 个 UTF-16 单元，这里留出余量。
@@ -26,6 +24,10 @@ const REMINDER_PLATFORMS: usize = 3;
 #[derive(Default)]
 pub(crate) struct State {
     next_refresh: Option<Instant>,
+    pub(super) reports: super::reports::State,
+    pub(super) alerts: super::overview::Alerts,
+    pub(super) budget_notified: Option<(u16, u8)>,
+    pub(super) next_analysis: Option<Instant>,
     last_tip: String,
     last_badge: Option<Badge>,
     /// 最近一次发出每日提醒的本地日期。
@@ -269,6 +271,7 @@ impl App {
     /// 每帧调用：后台刷新、托盘摘要、提醒与反代账号池状态。任何一步失败都不影响账号操作。
     pub(super) fn tick_background(&mut self) {
         self.tick_refresh(Instant::now());
+        self.tick_analysis(Instant::now());
         self.tick_summary(SystemTime::now());
         self.tick_reminders(SystemTime::now());
         self.tick_proxy_pool();
@@ -281,12 +284,7 @@ impl App {
             self.background.next_refresh = None;
             return;
         }
-        let next = self
-            .background
-            .next_refresh
-            .unwrap_or(now + FIRST_REFRESH_DELAY);
-        self.background.next_refresh = Some(next);
-        if now < next {
+        if self.background.next_refresh.is_some_and(|next| now < next) {
             return;
         }
         self.background.next_refresh = Some(now + Duration::from_secs(minutes * 60));
@@ -294,7 +292,7 @@ impl App {
     }
 
     /// 对每个空闲的平台发起一轮刷新；忙碌的平台这一轮跳过。
-    fn refresh_all(&mut self) {
+    pub(super) fn refresh_all(&mut self) {
         let commands: Vec<_> = PLATFORMS
             .iter()
             .flat_map(|platform| self.workbench.refresh_in_background(*platform))

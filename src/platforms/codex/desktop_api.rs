@@ -26,7 +26,14 @@ const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const RESET_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CONSUME_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-const WARMUP_MODEL: &str = "gpt-5.6-sol";
+/// 预热候选模型：只选最便宜的 Luna / Terra 档（预热只为开启 5 小时窗口，不消耗旗舰模型额度）。
+/// 遇到「该模型不适用于 ChatGPT 账号」的 400 时依次换下一个。
+const WARMUP_MODELS: &[&str] = &[
+    "gpt-5.6-luna",
+    "gpt-6-luna",
+    "gpt-5.6-terra",
+    "gpt-6.1-terra",
+];
 const USER_AGENT: &str = "codex_cli_rs";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -87,9 +94,31 @@ fn request(
     }
 }
 
+// 同一邮箱可以属于不同工作区，同一工作区也可能有多位用户。
 fn same_identity(left: &Identity, right: &Identity) -> bool {
-    (!left.account_id.is_empty() && left.account_id.eq_ignore_ascii_case(&right.account_id))
-        || (!left.email.is_empty() && left.email.eq_ignore_ascii_case(&right.email))
+    !left.account_id.is_empty()
+        && left.account_id == right.account_id
+        && !left.user_id.is_empty()
+        && left.user_id == right.user_id
+}
+
+// 即使两份都快过期，也应使用较新一份的刷新凭据，后续仍会检查有效期。
+fn newer_login(saved: &Identity, live: &Identity) -> bool {
+    same_identity(saved, live) && live.exp.is_some_and(|exp| exp > saved.exp.unwrap_or(0))
+}
+
+// 托盘运行期间客户端可能已自行续期或重新登录，账号列表却一直没有重载。
+// 只借用可核对的更新登录态，读取额度时不把本机文件覆盖到账号库。
+fn read_login(store: &AccountStore, id: &str) -> Result<(Identity, Value), PlatformError> {
+    let (_, saved, auth) = store.read_account(id)?;
+    if let Ok(Some((current, live))) = store.live_auth()
+        && newer_login(&saved, &live)
+        && !auth_json::refresh_token(&current).is_empty()
+        && !auth_json::access_token(&current).is_empty()
+    {
+        return Ok((live, current));
+    }
+    Ok((saved, auth))
 }
 
 /// 用 refresh_token 刷新并立即写回快照；本机当前登录正是该账号时一并写回。
@@ -117,7 +146,13 @@ pub(crate) fn refresh(
         Some(body.as_bytes()),
         TIMEOUT,
     )
-    .map_err(|_| PlatformError::Message("刷新登录态失败，请检查网络后重试。".into()))?;
+    .map_err(|error| match error {
+        http::HttpError::Transport => PlatformError::Retry(
+            crate::core::platform::RetryReason::Network,
+            "刷新登录态时网络中断或超时。".into(),
+        ),
+        _ => PlatformError::Message("刷新登录态失败，请检查网络后重试。".into()),
+    })?;
     if matches!(response.status, 400 | 401 | 403) {
         return Err(PlatformError::NotLoggedIn);
     }
@@ -131,8 +166,9 @@ pub(crate) fn refresh(
     auth_json::apply_refresh(auth, &value)?;
     store.update_auth(id, auth)?;
     let identity = auth_json::identity(auth);
-    if let Ok(Some((_, live))) = store.live_auth()
+    if let Ok(Some((current, live))) = store.live_auth()
         && same_identity(&live, &identity)
+        && auth_json::refresh_token(&current) == refresh_token
     {
         let _ = store.write_live(auth);
     }
@@ -140,7 +176,7 @@ pub(crate) fn refresh(
 }
 
 fn fresh_auth(store: &AccountStore, id: &str) -> Result<Value, PlatformError> {
-    let (_, identity, mut auth) = store.read_account(id)?;
+    let (identity, mut auth) = read_login(store, id)?;
     let soon = identity
         .exp
         .is_some_and(|exp| exp <= clock::unix_secs(SystemTime::now()).saturating_add(60));
@@ -191,6 +227,8 @@ fn parse_usage(value: &Value) -> Result<UsageSummary, FetchError> {
     if let Some(rate_limit) = value.get("rate_limit") {
         collect_windows(rate_limit, &mut windows);
     }
+    // 附加模型额度仅供展示，不能据此判断主窗口已启动。
+    let main_count = windows.len();
     if let Some(extra) = value
         .get("additional_rate_limits")
         .and_then(Value::as_array)
@@ -226,7 +264,7 @@ fn parse_usage(value: &Value) -> Result<UsageSummary, FetchError> {
         return Err(FetchError::Format);
     }
     let closest = |target: u64| -> Option<Window> {
-        windows
+        windows[..main_count]
             .iter()
             .copied()
             .filter(|w| super::window_near(w.window_seconds, target))
@@ -252,6 +290,32 @@ fn query_json(auth: &Value, url: &str) -> Result<Value, FetchError> {
 
 fn query_usage_raw(auth: &Value) -> Result<UsageSummary, FetchError> {
     parse_usage(&query_json(auth, USAGE_URL)?)
+}
+
+/// 瞬时失败重试前的短暂等待：覆盖一次连接重置/网关抖动，又不明显拖慢行内查询。
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(600);
+
+/// 只读用量查询遇到这些错误算瞬时：连接失败/超时、上游 5xx、限流 408/429 与非 JSON 拦截页。
+/// 401/403 交给调用方刷新令牌，不在这一层重试。
+fn transient_failure(error: &FetchError) -> bool {
+    match error {
+        FetchError::Transport | FetchError::Format => true,
+        FetchError::Status(status) => {
+            *status == 408 || *status == 429 || (500..600).contains(status)
+        }
+        FetchError::Unauthorized => false,
+    }
+}
+
+/// 查询用量摘要：瞬时失败自动重试一次，减少一次网络抖动在界面上留下「暂不可用」的概率；
+/// 重试后仍是 401 时由调用方刷新令牌。
+fn query_usage_retrying(auth: &Value) -> Result<UsageSummary, FetchError> {
+    let first = query_usage_raw(auth);
+    if first.as_ref().err().is_some_and(transient_failure) {
+        std::thread::sleep(TRANSIENT_RETRY_DELAY);
+        return query_usage_raw(auth);
+    }
+    first
 }
 
 /// 不复用展示用的近似窗口匹配、附加限额或百分比截断。
@@ -401,7 +465,7 @@ pub(crate) fn refresh_credits(
     store: &AccountStore,
     id: &str,
 ) -> Result<CreditsState, PlatformError> {
-    let (_, identity, mut auth) = store.read_account(id)?;
+    let (identity, mut auth) = read_login(store, id)?;
     let soon = identity
         .exp
         .is_some_and(|exp| exp <= clock::unix_secs(SystemTime::now()).saturating_add(60));
@@ -410,15 +474,19 @@ pub(crate) fn refresh_credits(
             "登录令牌已过期，刷新失败；请重新登录该账号。".into(),
         ));
     }
-    let mut result = query_usage_raw(&auth);
+    let mut result = query_usage_retrying(&auth);
     if matches!(result, Err(FetchError::Unauthorized)) {
         if refresh(store, id, &mut auth).is_err() {
             return Ok(CreditsState::NeedsLogin);
         }
-        result = query_usage_raw(&auth);
+        result = query_usage_retrying(&auth);
     }
     Ok(match result {
-        Ok(summary) => credits_from_summary(summary, SystemTime::now()),
+        Ok(summary) => {
+            let now = SystemTime::now();
+            let record = store.warmup_record(id);
+            warmup::display_credits(summary, record.as_ref(), now)
+        }
         Err(FetchError::Unauthorized) => CreditsState::NeedsLogin,
         Err(_) => CreditsState::Unavailable("额度接口暂时不可用，请稍后重试。".into()),
     })
@@ -618,118 +686,37 @@ fn warmup_completed(text: &str) -> bool {
         && !text.contains("response.failed")
 }
 
-/// 手动预热：先核对窗口状态，再发送固定最小请求；可能真实消耗额度。
-pub(crate) fn warmup(store: &AccountStore, id: &str) -> Result<String, PlatformError> {
-    let mut auth = fresh_auth(store, id)?;
-    let mut usage = query_usage_raw(&auth);
-    if matches!(usage, Err(FetchError::Unauthorized)) {
-        refresh(store, id, &mut auth)?;
-        usage = query_usage_raw(&auth);
-    }
-    let summary = match usage {
-        Ok(summary) => summary,
-        // 刷新后仍被拒绝：凭据已失效，标记需重新登录，避免自动预热反复重试。
-        Err(FetchError::Unauthorized) => return Err(PlatformError::NotLoggedIn),
-        Err(_) => {
-            return Err(PlatformError::Message(
-                "无法确认当前额度窗口，未发送预热请求。".into(),
-            ));
-        }
-    };
-    let now_secs = clock::unix_secs(SystemTime::now());
-    // 上一次预热真正开启的窗口即使用量低到 0%（剩余仍 100%），也已经在计时，不能再发一次。
-    let anchor = store
-        .warmup_record(id)
-        .as_ref()
-        .and_then(super::WarmupAnchor::from_record);
-    if let Some(window) = summary.five_hour
-        && window.reset_at > now_secs
-        && (window.used_percent > 0.0
-            || clock::from_unix_secs(window.reset_at).is_some_and(|resets_at| {
-                anchor.is_some_and(|anchor| anchor.matches_reset(resets_at))
-            }))
-    {
-        return Ok("5 小时窗口已在使用中，无需预热。".into());
-    }
-    if let Some(week) = summary.week
-        && week.used_percent >= 100.0
-        && (week.reset_at == 0 || week.reset_at > now_secs)
-    {
-        return Ok("本周额度已用尽，未发送预热请求。".into());
-    }
-    let session = secret_session()?;
-    let body = warmup_body();
-    let version = install::VERSION;
-    let headers = warmup_headers(&auth, version, session);
-    let outcome = http::request(
-        "POST",
-        RESPONSES_URL,
-        &headers
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect::<Vec<_>>(),
-        Some(body.as_bytes()),
-        Duration::from_secs(90),
-    );
-    let succeeded = match outcome {
-        Ok(response) if (200..300).contains(&response.status) => {
-            warmup_completed(&String::from_utf8_lossy(&response.body))
-        }
-        _ => false,
-    };
-    let opened_reset_at = if succeeded {
-        // 预热完成后立刻再查一次额度，记下这次实际开启窗口的 reset_at；
-        // 之后的“窗口是否在用”直接与它比对，不再依赖本地时钟或响应耗时。
-        query_usage_raw(&auth)
-            .ok()
-            .and_then(|after| after.five_hour)
-            .map(|window| window.reset_at)
-            .filter(|reset_at| *reset_at > 0)
-    } else {
-        None
-    };
-    store.record_warmup(id, succeeded, opened_reset_at);
-    if succeeded {
-        Ok("已发送预热请求，5 小时窗口已开始计时。".into())
-    } else {
-        Err(PlatformError::Message(
-            "预热请求未确认完成，请稍后查看额度。".into(),
-        ))
-    }
+mod warmup;
+pub(crate) use warmup::warmup;
+
+/// 预热请求体：`input` 必须是 Responses 列表项（字符串会被上游以 400 拒绝）。
+/// 统一交给反代的 `warmup_payload` 归一：`gpt-5.6-luna` 这类 Lite 模型会被改写成
+/// `additional_tools` 前置、`reasoning.context=all_turns`、`parallel_tool_calls=false`
+/// 并补上 `include`，同时剔除上游不接受的显式 `service_tier: default`。
+fn warmup_body(model: &str) -> Option<String> {
+    crate::proxy::warmup_payload(model).ok()
 }
 
-/// 预热请求体：`input` 必须是 Responses 列表项（字符串会被上游以 400 拒绝），
-/// 且不能带 `x-openai-internal-codex-responses-lite` 头（该内部协议要求
-/// `reasoning.context=all_turns`、`parallel_tool_calls=false` 等专用约束）。
-fn warmup_body() -> String {
-    json!({
-        "model": WARMUP_MODEL,
-        "input": [{
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "hello"}],
-        }],
-        "stream": true,
-        "store": false,
-        "reasoning": {"effort": "none", "summary": "auto"},
-        "text": {"verbosity": "low"},
-        "service_tier": "default",
-    })
-    .to_string()
-}
-
-fn warmup_headers(auth: &Value, version: &str, session: String) -> Vec<(&'static str, String)> {
-    headers_for(
-        auth,
-        &[
-            ("Accept", "text/event-stream".to_owned()),
-            ("Content-Type", "application/json".to_owned()),
-            ("User-Agent", format!("{USER_AGENT}/{version}")),
-            ("Originator", USER_AGENT.to_owned()),
-            ("Version", version.to_owned()),
-            ("session-id", session),
-        ],
-    )
+fn warmup_headers(
+    auth: &Value,
+    version: &str,
+    session: String,
+    uses_lite: bool,
+) -> Vec<(&'static str, String)> {
+    let mut extra = vec![
+        ("Accept", "text/event-stream".to_owned()),
+        ("Content-Type", "application/json".to_owned()),
+        ("User-Agent", format!("{USER_AGENT}/{version}")),
+        ("Originator", USER_AGENT.to_owned()),
+        ("Version", version.to_owned()),
+        ("session-id", session),
+    ];
+    if uses_lite {
+        // 该内部头必须与 convert::normalize_lite 改写后的请求体成对出现，只带一半会被上游 400 拒绝；
+        // 经典 Responses 模型则不能带。
+        extra.push(("x-openai-internal-codex-responses-lite", "true".to_owned()));
+    }
+    headers_for(auth, &extra)
 }
 
 fn secret_session() -> Result<String, PlatformError> {
@@ -850,7 +837,8 @@ pub(crate) fn oauth_complete(
         && state != pending.state
     {
         return Err(PlatformError::Message(
-            "授权状态不匹配，请重新开始添加账号。".into(),
+            "授权状态不匹配：这个回调地址来自更早一次的授权页。请用当前弹窗里的链接重新登录后再粘贴。"
+                .into(),
         ));
     }
     let body = form_encode(&[
@@ -872,9 +860,26 @@ pub(crate) fn oauth_complete(
     )
     .map_err(|_| PlatformError::Message("换取登录令牌失败，请检查网络后重试。".into()))?;
     if !(200..300).contains(&response.status) {
-        return Err(PlatformError::Message(
-            "授权未通过，请重新开始添加账号。".into(),
-        ));
+        // 带上状态码与上游错误码（只取安全字符），方便区分网络出口被拒与授权码失效。
+        let code = serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .map(|text| {
+                        text.chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                            .take(40)
+                            .collect::<String>()
+                    })
+                    .filter(|text| !text.is_empty())
+            });
+        let detail = code.map(|code| format!("，{code}")).unwrap_or_default();
+        return Err(PlatformError::Message(format!(
+            "授权未通过（HTTP {}{detail}），请重新开始添加账号。",
+            response.status
+        )));
     }
     let value: Value = serde_json::from_slice(&response.body)
         .map_err(|_| PlatformError::Message("授权响应异常，请重新授权。".into()))?;
@@ -909,6 +914,30 @@ pub(crate) fn oauth_complete(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn newer_login_requires_both_user_and_workspace_and_later_expiry() {
+        let saved = Identity {
+            account_id: "a".into(),
+            user_id: "u".into(),
+            exp: Some(500),
+            ..Default::default()
+        };
+        let mut live = Identity {
+            exp: Some(900),
+            ..saved.clone()
+        };
+        assert!(newer_login(&saved, &live));
+        assert!(!newer_login(&saved, &saved));
+        assert!(!newer_login(&live, &saved));
+        live.account_id = "b".into();
+        assert!(!newer_login(&saved, &live));
+        live.account_id = "a".into();
+        live.user_id = "other".into();
+        assert!(!newer_login(&saved, &live));
+        live.user_id.clear();
+        assert!(!newer_login(&saved, &live));
+    }
 
     #[test]
     fn parses_usage_windows_and_marks_exhaustion_and_lines() {
@@ -1080,6 +1109,27 @@ mod tests {
     }
 
     #[test]
+    fn transient_usage_failures_retry_once_but_auth_errors_do_not() {
+        for error in [
+            FetchError::Transport,
+            FetchError::Format,
+            FetchError::Status(408),
+            FetchError::Status(429),
+            FetchError::Status(500),
+            FetchError::Status(503),
+        ] {
+            assert!(transient_failure(&error), "{error:?} 应视为瞬时错误并重试");
+        }
+        for error in [
+            FetchError::Unauthorized,
+            FetchError::Status(400),
+            FetchError::Status(404),
+        ] {
+            assert!(!transient_failure(&error), "{error:?} 不应重试");
+        }
+    }
+
+    #[test]
     fn extracts_oauth_code_and_checks_warmup_completion_markers() {
         let (code, state) =
             extract_code_state("http://localhost:1455/auth/callback?code=abc%2Fdef&state=xyz");
@@ -1105,21 +1155,50 @@ mod tests {
     }
 
     #[test]
-    fn warmup_request_uses_input_list_without_responses_lite_header() {
-        let body: Value = serde_json::from_str(&warmup_body()).unwrap();
-        assert_eq!(body["model"], WARMUP_MODEL);
-        assert!(body["input"].is_array(), "预热 input 必须是列表项");
-        assert_eq!(body["input"][0]["type"], "message");
-        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+    fn warmup_request_matches_responses_lite_protocol() {
+        let model = WARMUP_MODELS[0];
+        assert!(
+            crate::proxy::is_lite_model(model),
+            "预热首选模型属于 Responses Lite"
+        );
+        let body: Value = serde_json::from_str(&warmup_body(model).unwrap()).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["reasoning"]["context"], "all_turns");
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert!(
+            body.get("service_tier").is_none(),
+            "上游不接受显式的 default 速度档"
+        );
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert!(input[0]["tools"].is_array());
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["content"][0]["type"], "input_text");
+
         let auth = json!({"tokens": {"access_token": "tok", "account_id": "acct"}});
-        let headers = warmup_headers(&auth, "0.0.0-test", "sess".into());
-        let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
+        let lite = warmup_headers(&auth, "0.0.0-test", "sess".into(), true);
+        let names: Vec<&str> = lite.iter().map(|(name, _)| *name).collect();
         assert!(names.contains(&"Authorization") && names.contains(&"ChatGPT-Account-Id"));
         assert!(names.contains(&"session-id"));
         assert!(
-            !names.contains(&"x-openai-internal-codex-responses-lite"),
-            "标准 Responses 预热请求不能带 Responses-Lite 内部头"
+            lite.iter().any(
+                |(name, value)| *name == "x-openai-internal-codex-responses-lite"
+                    && value == "true"
+            ),
+            "Lite 预热请求必须带对应的内部头"
+        );
+        let classic = warmup_headers(&auth, "0.0.0-test", "sess".into(), false);
+        assert!(
+            !classic
+                .iter()
+                .any(|(name, _)| *name == "x-openai-internal-codex-responses-lite"),
+            "经典 Responses 预热请求不能带 Responses-Lite 内部头"
         );
     }
 

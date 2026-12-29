@@ -421,7 +421,7 @@ fn paint_row(
     grip: bool,
     focused: bool,
     separate: bool,
-    proxy_system: bool,
+    proxy_badge: Option<&'static str>,
     frozen: bool,
 ) {
     let col = columns(row.left(), row.width(), row_mode, true);
@@ -524,7 +524,7 @@ fn paint_row(
         let value = widgets::elided(ui, &text, value_font, ink, val_max);
         let value_left = col.value_right - value.size().x;
         name_right = name_right.min(value_left - 12.0);
-        let when = view::timestamp(status);
+        let when = view::credits_time(status);
         if col.narrow {
             painter.galley(
                 pos2(value_left, cy - 8.0 - value.size().y / 2.0),
@@ -597,7 +597,7 @@ fn paint_row(
     } else {
         fonts.regular(t::BODY.size)
     };
-    // 「当前使用」与「系统代理」徽标紧贴名称右侧；空间不够时整块不画，由下方说明行退回完整写法。
+    // 「当前使用」与网络出口徽标紧贴名称右侧；空间不够时整块不画，由下方说明行退回完整写法。
     let mut badges: Vec<&str> = Vec::new();
     if marked {
         badges.push("当前使用");
@@ -605,8 +605,8 @@ fn paint_row(
     if frozen {
         badges.push("已冻结");
     }
-    if proxy_system {
-        badges.push("系统代理");
+    if let Some(proxy) = proxy_badge {
+        badges.push(proxy);
     }
     let badge_widths: Vec<f32> = badges
         .iter()
@@ -708,6 +708,11 @@ fn row_list(
             wb.is_frozen(id, &account.id),
         );
         resp.widget_info(|| WidgetInfo::selected(Role::ListItem, true, selected, &accessible));
+        // 额度查询失败时把原因透到悬停提示里（行内只显示读数或“暂不可用”）。
+        let resp = match view::credits_failure_tip(st.statuses.get(&account.id)) {
+            Some(tip) => resp.on_hover_text(tip),
+            None => resp,
+        };
         row_ids.push(row_id);
         if resp.has_focus() {
             focused = Some(i);
@@ -728,7 +733,10 @@ fn row_list(
             can_reorder,
             resp.has_focus(),
             !next_selected,
-            wb.account_proxy_route(id, &account.id) == crate::core::settings::ProxyRoute::System,
+            proxy_badge(
+                wb.account_proxy_route(id, &account.id),
+                crate::core::settings::default_proxy_route(id),
+            ),
             wb.is_frozen(id, &account.id),
         );
         let col = columns(rect.left(), rect.width(), row_mode, true);

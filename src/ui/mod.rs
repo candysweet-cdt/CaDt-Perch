@@ -12,6 +12,7 @@ mod dialogs;
 mod history_dialog;
 mod menu;
 mod navigation;
+mod overview_page;
 mod proxy_bind_section;
 mod proxy_page;
 mod proxy_pool_section;

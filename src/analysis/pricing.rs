@@ -137,18 +137,29 @@ pub(crate) fn rate_for(model: &str, timestamp: u64) -> Option<Rate> {
     None
 }
 
-pub(crate) fn estimate(
-    model: &str,
-    timestamp: u64,
-    uncached: u64,
-    cached: u64,
-    output: u64,
-) -> Option<f64> {
-    let rate = rate_for(model, timestamp)?;
-    let cost =
-        (uncached as f64 * rate.input + cached as f64 * rate.cached + output as f64 * rate.output)
-            / 1_000_000.0;
-    Some((cost * 1_000_000.0).round() / 1_000_000.0)
+/// 单价按每百万 Token 的微美元保存，避免无效浮点值写入设置。
+pub(crate) type Prices = std::collections::BTreeMap<String, [u64; 3]>;
+
+impl Rate {
+    pub fn from_price(price: &[u64; 3]) -> Self {
+        let [input, cached, output] = price.map(|n| n as f64 / 1_000_000.0);
+        Self {
+            input,
+            cached,
+            output,
+        }
+    }
+    pub fn estimate(self, uncached: u64, cached: u64, output: u64) -> f64 {
+        let micro = uncached as f64 * self.input
+            + cached as f64 * self.cached
+            + output as f64 * self.output;
+        micro.round() / 1_000_000.0
+    }
+}
+
+#[cfg(test)]
+fn estimate(model: &str, timestamp: u64, uncached: u64, cached: u64, output: u64) -> Option<f64> {
+    Some(rate_for(model, timestamp)?.estimate(uncached, cached, output))
 }
 
 #[cfg(test)]

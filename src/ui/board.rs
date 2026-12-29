@@ -17,7 +17,10 @@ use crate::{
         Workbench,
         types::{InstallView, NoticeKind, PlatformState},
     },
-    core::model::{Account, PlatformId},
+    core::{
+        model::{Account, PlatformId},
+        settings::ProxyRoute,
+    },
 };
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Pos2, Rect, Role, ScrollArea, Sense, Stroke, Ui,
@@ -217,11 +220,24 @@ fn usage_meta(
     if let Some(plan) = display.plan.as_deref() {
         parts.push(format!("{plan} 计划"));
     }
-    let updated = view::timestamp(status);
+    let updated = view::credits_meta_time(status);
     if !updated.is_empty() {
-        parts.push(format!("更新于 {updated}"));
+        parts.push(updated);
     }
     parts.join(" · ")
+}
+
+/// 网络出口徽标只标与平台缺省不同的那一档：境外平台（Codex / Claude / Antigravity）
+/// 缺省跟随系统代理，改成直连才标「直连」；其余平台缺省直连，改成系统代理才标「系统代理」。
+/// 与缺省相同不标——默认态不该每个账号都挂一枚徽标。
+pub(super) fn proxy_badge(route: ProxyRoute, default: ProxyRoute) -> Option<&'static str> {
+    if route == default {
+        return None;
+    }
+    Some(match route {
+        ProxyRoute::System => "系统代理",
+        ProxyRoute::Direct => "直连",
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -239,7 +255,7 @@ pub(super) fn paint_person_row(
     // 下一行是选中态时不再画行底分隔线：分隔线会紧贴选中底色，被看成选中块上方凸出的一截。
     separate: bool,
     checkin_enabled: bool,
-    proxy_system: bool,
+    proxy_badge: Option<&'static str>,
     frozen: bool,
 ) {
     let col = columns(row.left(), row.width(), mode, checkin_enabled);
@@ -348,8 +364,8 @@ pub(super) fn paint_person_row(
     if let Some(platform) = view::auth_badge(account) {
         badges.push(platform);
     }
-    if proxy_system {
-        badges.push("系统代理");
+    if let Some(proxy) = proxy_badge {
+        badges.push(proxy);
     }
     let badge_widths: Vec<f32> = badges
         .iter()
@@ -497,7 +513,7 @@ pub(super) fn paint_person_row(
                 checkin_ink,
             );
         } else {
-            let when = view::timestamp(status);
+            let when = view::credits_time(status);
             if !when.is_empty() {
                 widgets::label_at(
                     ui,
@@ -538,7 +554,7 @@ pub(super) fn paint_person_row(
         } else {
             view::color(kind, p).color32()
         };
-        let when = view::timestamp(status);
+        let when = view::credits_time(status);
         let credits_galley = widgets::elided(
             ui,
             &amount,
@@ -1140,6 +1156,11 @@ pub(crate) fn central(
                 resp.widget_info(|| {
                     WidgetInfo::selected(Role::ListItem, true, selected, &accessible)
                 });
+                // 额度查询失败时把原因透到悬停提示里（行内只显示读数或“暂不可用”）。
+                let resp = match view::credits_failure_tip(st.statuses.get(&account.id)) {
+                    Some(tip) => resp.on_hover_text(tip),
+                    None => resp,
+                };
                 row_rects.push(rect);
                 row_ids.push(row_id);
                 if resp.has_focus() {
@@ -1149,8 +1170,10 @@ pub(crate) fn central(
                     .accounts
                     .get(i + 1)
                     .is_some_and(|next| st.selected.as_deref() == Some(next.id.as_str()));
-                let proxy_system = wb.account_proxy_route(id, &account.id)
-                    == crate::core::settings::ProxyRoute::System;
+                let proxy_badge = proxy_badge(
+                    wb.account_proxy_route(id, &account.id),
+                    crate::core::settings::default_proxy_route(id),
+                );
                 let frozen = wb.is_frozen(id, &account.id);
                 paint_person_row(
                     ui,
@@ -1165,7 +1188,7 @@ pub(crate) fn central(
                     can_reorder,
                     !next_selected,
                     checkin_enabled,
-                    proxy_system,
+                    proxy_badge,
                     frozen,
                 );
                 // 行内的列坐标必须按行自身的 left/width 计算，否则「…」会错位到列中间。
@@ -1425,6 +1448,26 @@ pub(crate) fn central(
                     if widgets::activated(ui, &claim) {
                         events.push(UiEvent::Action(ID_CLAIM, target.clone()));
                     }
+                }
+                // 平台级全局设置（导入/导出账号文件、API Key 账户、独立 CLI 配置、自动领取）只在这里，
+                // 不塞进某个账号行的菜单。
+                let more = widgets::button(
+                    ui,
+                    p,
+                    fonts,
+                    "更多",
+                    BtnKind::Menu,
+                    super::workbench::platform_more_available(wb, id, st),
+                );
+                if widgets::activated(ui, &more) {
+                    state.menu = Some(OpenMenu {
+                        kind: MenuKind::PlatformMore,
+                        account_id: None,
+                        state: menu::State {
+                            anchor: more.rect,
+                            ..Default::default()
+                        },
+                    });
                 }
             });
         });

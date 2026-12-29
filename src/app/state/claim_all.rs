@@ -213,6 +213,7 @@ impl Workbench {
         let limited = matches!(result, Err(PlatformError::RateLimited))
             || matches!(credits, Some(Err(PlatformError::RateLimited)));
         let status = state.statuses.entry(key).or_default();
+        status.checkin_at = Some(std::time::SystemTime::now());
         status.checkin = match result {
             Ok(ClaimOutcome::Claimed) => {
                 batch.claimed += 1;
@@ -229,6 +230,7 @@ impl Workbench {
             Err(PlatformError::NotLoggedIn) => {
                 batch.skipped += 1;
                 status.credits = CreditsState::NeedsLogin;
+                status.credits_error = None;
                 CheckinState::Unavailable
             }
             Err(_) => {
@@ -238,7 +240,7 @@ impl Workbench {
             }
         };
         if let Some(credits) = credits {
-            status.credits = credits.unwrap_or_else(|e| CreditsState::Unavailable(e.to_string()));
+            status.apply_credits(credits);
         }
         if !limited && let Some(next) = batch.next() {
             state.global_busy = Some(batch.progress());

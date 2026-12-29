@@ -18,6 +18,9 @@ use crate::{
     },
     platforms::codex::account_store::{AccountStore, ProxyAccount},
 };
+/// 预热复用反代的请求归一与模型协议判定（Lite 头必须与 Lite 改写后的请求体成对出现）。
+pub(crate) use convert::warmup_payload;
+pub(crate) use discovery::is_lite_model;
 pub(crate) use settings::{STRATEGIES, Settings};
 use std::{
     collections::BTreeSet,

@@ -294,7 +294,15 @@ fn meter_row(line: &str, window: &UsageWindow, now: SystemTime) -> Option<UsageM
             let left = at.duration_since(now).unwrap_or_default().as_secs();
             format!("{}后重置", remaining_short(left))
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if line.ends_with("预热待确认") {
+                "预热待确认".into()
+            } else if line.ends_with("窗口未确认") {
+                "窗口未确认".into()
+            } else {
+                String::new()
+            }
+        });
     let tone = if exhausted || remaining < 20.0 {
         MeterTone::Danger
     } else if remaining < 50.0 {
@@ -418,6 +426,58 @@ pub(super) fn timestamp(s: Option<&StatusView>) -> String {
         String::new()
     }
 }
+/// 额度列下方的时间说明：查询中写“正在更新”；最近一次查询失败时写“更新失败”，
+/// 保留旧读数时再附上读数时间，避免旧数字看起来像刚刷新过。
+pub(super) fn credits_time(s: Option<&StatusView>) -> String {
+    let Some(status) = s else {
+        return String::new();
+    };
+    if status.loading {
+        return "正在更新".into();
+    }
+    let updated = match &status.credits {
+        CreditsState::Ready(c) => when(c.updated_at),
+        CreditsState::Usage(u) => when(u.observed_at),
+        _ => String::new(),
+    };
+    if status.credits_error.is_none() {
+        return updated;
+    }
+    if updated.is_empty() || updated == "时间未知" {
+        "更新失败".into()
+    } else {
+        format!("更新失败 · {updated}")
+    }
+}
+/// 额度副信息里的时间片段：正常写“更新于 …”，失败时直接写“更新失败 · 读数时间”。
+pub(super) fn credits_meta_time(s: Option<&StatusView>) -> String {
+    let text = credits_time(s);
+    if text.is_empty() || text.starts_with("更新失败") {
+        text
+    } else {
+        format!("更新于 {text}")
+    }
+}
+/// 额度查询失败时的悬停提示：写明失败原因；仍显示上次读数时标明读数时间。
+pub(super) fn credits_failure_tip(s: Option<&StatusView>) -> Option<String> {
+    let status = s?;
+    let reason = status.credits_error.as_deref()?.trim();
+    let reason = if reason.is_empty() {
+        "原因未知"
+    } else {
+        reason
+    };
+    let reading = match &status.credits {
+        CreditsState::Ready(c) => when(c.updated_at),
+        CreditsState::Usage(u) => when(u.observed_at),
+        _ => String::new(),
+    };
+    if reading.is_empty() || reading == "时间未知" {
+        Some(format!("额度更新失败：{reason}"))
+    } else {
+        Some(format!("额度更新失败：{reason}（仍显示 {reading} 的读数）"))
+    }
+}
 /// 账号副标题的展示文本：适配器给出原文，是否脱敏由设置页开关决定。
 pub(super) fn detail(a: &Account) -> String {
     crate::core::model::detail_text(&a.detail, crate::core::model::masking())
@@ -458,6 +518,9 @@ pub(super) fn accessible_row(
             timestamp(s),
             format!("今日签到 {}", checkin(s)),
         ]);
+        if let Some(tip) = credits_failure_tip(s) {
+            info.push(tip);
+        }
         if let Some(summary) = offer_summary(s) {
             info.push(summary);
         }
@@ -956,6 +1019,21 @@ mod tests {
     }
 
     #[test]
+    fn pending_warmup_is_not_a_countdown() {
+        let window = UsageWindow {
+            remaining_percent: Some(100.0),
+            ..Default::default()
+        };
+        let meter = meter_row(
+            "5 小时窗口：剩余 100% · 预热待确认",
+            &window,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(meter.reset, "预热待确认");
+    }
+
+    #[test]
     fn usage_display_builds_meters_plan_and_tones() {
         use crate::core::model::UsageWindow;
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000);
@@ -1014,6 +1092,71 @@ mod tests {
         let display = usage_display(&used, now);
         assert_eq!(display.meters[0].percent, "45%");
         assert_eq!(display.meters[0].tone, MeterTone::Warning);
+    }
+
+    #[test]
+    fn failure_tip_and_stale_time_keep_last_reading_readable() {
+        use crate::core::model::{Credits, CreditsState};
+        use std::time::SystemTime;
+
+        let mut s = super::StatusView {
+            credits: CreditsState::Ready(Credits {
+                total: 12.5,
+                unlimited: false,
+                updated_at: SystemTime::now(),
+            }),
+            credits_error: Some("额度接口暂时不可用，请稍后重试。".into()),
+            ..Default::default()
+        };
+        // 失败期间行里仍显示上一次可用的积分读数。
+        assert_eq!(super::credits(Some(&s)).0, "12.5");
+        let time = super::credits_time(Some(&s));
+        assert!(time.starts_with("更新失败 · "), "{time}");
+        assert_eq!(
+            super::credits_meta_time(Some(&s)),
+            time,
+            "失败时间行不再重复加“更新于”"
+        );
+        let tip = super::credits_failure_tip(Some(&s)).expect("失败原因应有悬停提示");
+        assert!(
+            tip.contains("额度接口暂时不可用") && tip.contains("仍显示"),
+            "{tip}"
+        );
+        // 查询中仍写“正在更新”；成功后失败提示清空，时间行回到“更新于 …”。
+        s.loading = true;
+        assert_eq!(super::credits_time(Some(&s)), "正在更新");
+        s.loading = false;
+        s.credits_error = None;
+        assert!(super::credits_meta_time(Some(&s)).starts_with("更新于 "));
+        assert!(super::credits_failure_tip(Some(&s)).is_none());
+
+        // 没有旧读数时仍显示“暂不可用”，但悬停与读屏都能拿到具体原因。
+        let s = super::StatusView {
+            credits: CreditsState::Unavailable("离线".into()),
+            credits_error: Some("离线".into()),
+            ..Default::default()
+        };
+        assert_eq!(super::credits(Some(&s)).0, "暂不可用");
+        assert_eq!(super::credits_time(Some(&s)), "更新失败");
+        assert_eq!(
+            super::credits_failure_tip(Some(&s)).as_deref(),
+            Some("额度更新失败：离线")
+        );
+        let account = super::Account {
+            id: "cxa-1".into(),
+            label: "合成账号".into(),
+            detail: String::new(),
+            current: false,
+            last_started_at: None,
+            source: crate::core::model::AccountSource::Desktop,
+            auth_platform: None,
+        };
+        let mode = super::mode(crate::core::model::PlatformId::new(
+            crate::core::model::PlatformKind::Codex,
+            crate::core::model::Edition::International,
+        ));
+        let text = super::accessible_row(mode, &account, Some(&s), None, false);
+        assert!(text.contains("额度更新失败：离线"), "{text}");
     }
 
     #[test]

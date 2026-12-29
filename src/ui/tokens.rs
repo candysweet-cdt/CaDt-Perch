@@ -153,16 +153,17 @@ pub const SPACE: [f32; 7] = [0.0, 4.0, 8.0, 12.0, 16.0, 24.0, 32.0];
 pub const RADIUS: u8 = 8;
 pub const FOCUS_WIDTH: f32 = 2.0;
 pub(super) const GLYPH_STROKE: f32 = 1.5;
-/// 融合标题栏高度：容纳 36 DIP 品牌图标（上下各留 18 DIP，上边距不挤）与 20 DIP 名称。
-pub const TITLEBAR: f32 = 72.0;
+/// 融合标题栏高度：容纳 36 DIP 品牌图标与 20 DIP 名称，上下各留 12 DIP。
+/// 只留必需内边距，避免界面顶部出现一条空带。
+pub const TITLEBAR: f32 = 60.0;
 pub const CAPTION_BUTTON: f32 = 46.0;
-/// 窗控按钮悬停高亮高度：标题栏 72 DIP 内取中间扁条，避免整条高度画成竖长方形。
+/// 窗控按钮悬停高亮高度：标题栏内取中间扁条，避免整条高度画成竖长方形。
 pub const CAPTION_HIGHLIGHT: f32 = 36.0;
 /// 宽窗左侧栏宽度；宽窗时标题栏品牌（图标 + 文字）在这 216 DIP 内水平居中。
 pub const RAIL_WIDTH: f32 = 216.0;
-/// 标题栏品牌图标边长：标题栏高 72 DIP，上下各留 18 DIP，不贴窗口上沿。
+/// 标题栏品牌图标边长：标题栏高 60 DIP，上下各留 12 DIP，不贴窗口上沿。
 pub const BRAND_MARK: f32 = 36.0;
-/// 初始与最小客户区（含 72 DIP 融合标题栏）。
+/// 初始与最小客户区（含 60 DIP 融合标题栏）。
 pub const CLIENT: (f32, f32) = (920.0, 600.0);
 pub const MIN_CLIENT: (f32, f32) = (360.0, 340.0);
 

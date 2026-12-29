@@ -59,6 +59,19 @@ fn about(ui: &mut Ui, p: &Palette, fonts: Fonts, more: &More, events: &mut Vec<U
                 }
             });
         });
+        divider(ui, p);
+        if toggle_row(
+            ui,
+            p,
+            fonts,
+            "自动检查更新",
+            None,
+            None,
+            more.auto_check_update,
+            true,
+        ) {
+            events.push(UiEvent::SetAutoCheckUpdate(!more.auto_check_update));
+        }
         let status = if more.update.checking {
             Some(("正在检查…".to_owned(), p.secondary.color32(), false))
         } else {
@@ -205,6 +218,48 @@ fn reminders(ui: &mut Ui, p: &Palette, fonts: Fonts, more: &More, events: &mut V
         } else {
             ui.ctx()
                 .data_mut(|data| data.remove_temp::<String>(time_draft()));
+        }
+        divider(ui, p);
+        let percent = more.quota_alert_percent;
+        if toggle_row(
+            ui,
+            p,
+            fonts,
+            "额度预警",
+            None,
+            Some(("余量偏低或预计提前用尽", p.secondary.color32())),
+            percent > 0,
+            true,
+        ) {
+            events.push(UiEvent::SetQuotaAlert(if percent == 0 { 20 } else { 0 }));
+        }
+        if percent > 0 {
+            divider(ui, p);
+            rows::content_row(ui, 48.0, |ui| {
+                let name = ui.label(widgets::rich(
+                    "剩余不超过",
+                    fonts.regular(t::BODY.size),
+                    p.text.color32(),
+                ));
+                let id = ui.make_persistent_id("quota-percent-draft");
+                let mut value = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(percent);
+                let edit = ui
+                    .add(
+                        egui::DragValue::new(&mut value)
+                            .range(1..=100)
+                            .suffix("%")
+                            .update_while_editing(false),
+                    )
+                    .labelled_by(name.id);
+                if edit.dragged() {
+                    ui.data_mut(|d| d.insert_temp(id, value));
+                } else {
+                    ui.data_mut(|d| d.remove_temp::<u8>(id));
+                    if (edit.drag_stopped() || edit.changed()) && value != percent {
+                        events.push(UiEvent::SetQuotaAlert(value));
+                    }
+                }
+            });
         }
     });
 }

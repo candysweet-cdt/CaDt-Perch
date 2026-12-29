@@ -233,6 +233,21 @@ fn finish_payload(
     Ok(payload)
 }
 
+/// 预热请求体：复用反代的同一套归一（Lite 改写、`include`、剔除显式 `default` 速度档），
+/// 让预热与反代发往上游的请求保持同形，避免上游协议收紧后其中一处先失效。
+pub(crate) fn warmup_payload(model: &str) -> Result<String, ApiError> {
+    let payload = json!({
+        "model": model,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+        }],
+        "text": {"verbosity": "low"},
+    });
+    finish_payload(payload, model, "low", "default").map(|value| value.to_string())
+}
+
 /// Responses Lite：把 tools / instructions 收进 input 前缀，并标记 reasoning.context=all_turns。
 /// 新版 Codex 模型（除 gpt-5.5 一类经典模型）在携带 Lite 头时只接受这种请求体。
 fn normalize_lite(payload: &mut Value) -> Result<(), ApiError> {

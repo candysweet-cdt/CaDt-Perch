@@ -92,6 +92,28 @@ impl CronExpr {
         (self.minutes & (1u64 << minute)) != 0
     }
 
+    /// 休眠恢复只取今天最后一次匹配，不枚举全天每分钟的触发时间。
+    pub(crate) fn latest_today(&self, now: LocalDateTime) -> Option<LocalDateTime> {
+        if !self.matches_month(now.month) || !self.matches_day(now.day, now.weekday) {
+            return None;
+        }
+        (0..=now.hour)
+            .rev()
+            .filter(|&h| self.matches_hour(h))
+            .find_map(|hour| {
+                let end = if hour == now.hour { now.minute } else { 59 };
+                (0..=end)
+                    .rev()
+                    .find(|&m| self.matches_minute(m))
+                    .map(|minute| LocalDateTime {
+                        hour,
+                        minute,
+                        second: 0,
+                        ..now
+                    })
+            })
+    }
+
     /// 求严格晚于（或 `inclusive=true` 时含当前分钟）的下一次触发本地时间。
     pub(crate) fn next_after(
         &self,

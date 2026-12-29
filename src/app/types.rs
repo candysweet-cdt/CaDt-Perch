@@ -432,10 +432,40 @@ pub enum InstallView {
 pub struct StatusView {
     pub credits: CreditsState,
     pub checkin: CheckinState,
+    pub checkin_at: Option<std::time::SystemTime>,
     /// 当前可领取或即将开始的活动套餐（按服务端优先级排序）。
     pub offers: Vec<ClaimOffer>,
     pub offers_error: Option<String>,
     pub loading: bool,
+    /// 最近一次额度查询失败的原因；查询成功后清空。
+    /// 失败期间 `credits` 保留上一次可用读数，界面据此在悬停与读屏里说明原因。
+    pub credits_error: Option<String>,
+}
+
+impl StatusView {
+    /// 写入一次额度查询结果。
+    ///
+    /// 瞬时失败（适配器返回 `Unavailable` 或直接报错）不擦掉上一次可用的积分/额度读数，
+    /// 只记下失败原因，行里继续显示上次读数；「需重新登录」等明确状态照常覆盖。
+    pub fn apply_credits(&mut self, result: Result<CreditsState, PlatformError>) {
+        let reason = match result {
+            Ok(CreditsState::Unavailable(reason)) => reason,
+            Ok(value) => {
+                self.credits = value;
+                self.credits_error = None;
+                return;
+            }
+            Err(error) => error.to_string(),
+        };
+        // 只有真实读数（积分/用量）值得保留；之前也是暂不可用等状态时照常换成新的失败提示。
+        if !matches!(
+            self.credits,
+            CreditsState::Ready(_) | CreditsState::Usage(_)
+        ) {
+            self.credits = CreditsState::Unavailable(reason.clone());
+        }
+        self.credits_error = Some(reason);
+    }
 }
 
 /// 账号级独占操作（同一账号同一时间只允许一个）。
@@ -500,6 +530,7 @@ pub struct PlatformState {
     pub(super) list_request: u64,
     /// 本次列表刷新只为重算展示副标题（如切换脱敏设置），结果到达后不自动发起状态查询。
     pub(super) relist_only: bool,
+    pub(super) overview_only: bool,
     pub(super) status_requests: BTreeMap<String, u64>,
     pub(super) op_requests: BTreeMap<String, u64>,
     pub(super) global_request: u64,
