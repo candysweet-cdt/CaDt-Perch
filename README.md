@@ -9,7 +9,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg" alt="License: MITNC-1.1"></a>
     <a href="#系统要求"><img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows" alt="Platform"></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024_edition-000000?logo=rust" alt="Rust"></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.8-green" alt="Version"></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.9-green" alt="Version"></a>
   </p>
   <p>
     <a href="https://perch.candysweet.top"><b>官网</b></a> ·

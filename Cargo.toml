@@ -1,6 +1,6 @@
 [package]
 name = "cadt-perch"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2024"
 description = "CaDt-Perch（栖木）：多平台 AI 账号切换与每日积分领取（Windows 原生桌面端）"
 authors = ["CandySweet"]

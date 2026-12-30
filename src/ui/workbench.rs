@@ -11,13 +11,15 @@ use super::{
 };
 use crate::{
     app::{App, Workbench, official},
-    core::model::{AccountSource, PlatformId, PlatformKind},
+    core::{
+        model::{AccountSource, PlatformId, PlatformKind},
+        window_drag::{Edge, WindowDrag},
+    },
 };
 use eframe::egui::{
     self, Align, Align2, Frame, Key, Layout, Margin, Pos2, Rect, Role, Sense, TextureHandle,
     TextureOptions, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
-use eframe::egui::{ResizeDirection, ViewportCommand as Cmd};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MenuKind {
@@ -185,6 +187,9 @@ pub(crate) struct UiState {
     schedule_notice: Option<String>,
     schedule_history_expanded: bool,
     last_poll: std::time::Instant,
+    /// 主窗口句柄（0 表示未知）：标题栏拖动与贴边缩放直接向它投递系统消息。
+    hwnd: isize,
+    frame_drag: WindowDrag,
 }
 
 impl UiState {
@@ -220,7 +225,14 @@ impl UiState {
             schedule_notice: None,
             schedule_history_expanded: false,
             last_poll: std::time::Instant::now(),
+            hwnd: 0,
+            frame_drag: WindowDrag::default(),
         }
+    }
+
+    /// 登记主窗口句柄，供自绘标题栏的原生拖动 / 缩放使用。
+    pub(crate) fn attach_window(&mut self, hwnd: isize) {
+        self.hwnd = hwnd;
     }
 
     pub(crate) fn icon_id(&self) -> Option<egui::TextureId> {
@@ -233,6 +245,13 @@ impl UiState {
 
     pub(crate) fn show(&mut self, app: &mut App, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // 原生移动 / 缩放循环会吞掉左键松开：左键已抬而 egui 仍认为按着时补发一次释放。
+        if self
+            .frame_drag
+            .sync(self.hwnd, ctx.input(|i| i.pointer.primary_down()))
+        {
+            ctx.request_repaint();
+        }
         // 用户可在设置里固定浅色 / 深色；跟随系统时按系统应用主题解析，高对比度优先。
         let choice = match app.theme_preference() {
             crate::core::settings::ThemeChoice::System => t::Theme::System,
@@ -262,8 +281,9 @@ impl UiState {
             && self.schedule_modal.is_none()
             && self.menu.is_none()
             && !oauth_active
+            && let Some(edge) = resize_edge(&ctx)
         {
-            handle_resize(&ctx);
+            self.frame_drag.resize(self.hwnd, edge);
         }
         let mut events: Vec<UiEvent> = Vec::new();
         // 菜单打开时先消费导航/确认键，避免仍持有焦点的背景按钮先抢到 Enter/空格。
@@ -568,8 +588,8 @@ impl UiState {
             ui.make_persistent_id("perch-titlebar-drag"),
             Sense::click_and_drag(),
         );
-        if drag.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        if drag.drag_started_by(egui::PointerButton::Primary) {
+            self.frame_drag.move_window(self.hwnd);
         }
         if drag.double_clicked() {
             let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -2192,16 +2212,15 @@ fn update_button_rect(footer: Rect, size: egui::Vec2) -> Rect {
     )
 }
 
-fn handle_resize(ctx: &egui::Context) {
+/// 按住窗口外圈 4 DIP 时命中的边 / 角；没有按住或落在右上窗控按钮上时为 None。
+fn resize_edge(ctx: &egui::Context) -> Option<Edge> {
     if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-        return;
+        return None;
     }
     if !ctx.input(|i| i.pointer.primary_pressed()) {
-        return;
+        return None;
     }
-    let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else {
-        return;
-    };
+    let pos = ctx.input(|i| i.pointer.interact_pos())?;
     let r = ctx.content_rect();
     let edge = 4.0;
     let left = pos.x < r.left() + edge;
@@ -2209,25 +2228,22 @@ fn handle_resize(ctx: &egui::Context) {
     let top = pos.y < r.top() + edge;
     let bottom = pos.y > r.bottom() - edge;
     if !(left || right || top || bottom) {
-        return;
+        return None;
     }
     // 标题栏右上的窗口按钮不能被窗口缩放区吞掉。
     if top && pos.x > r.right() - 3.0 * t::CAPTION_BUTTON - 8.0 {
-        return;
+        return None;
     }
-    let direction = match (left, right, top, bottom) {
-        (true, _, true, _) => Some(ResizeDirection::NorthWest),
-        (_, true, true, _) => Some(ResizeDirection::NorthEast),
-        (true, _, _, true) => Some(ResizeDirection::SouthWest),
-        (_, true, _, true) => Some(ResizeDirection::SouthEast),
-        (true, _, _, _) => Some(ResizeDirection::West),
-        (_, true, _, _) => Some(ResizeDirection::East),
-        (_, _, true, _) => Some(ResizeDirection::North),
-        (_, _, _, true) => Some(ResizeDirection::South),
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(Edge::NorthWest),
+        (_, true, true, _) => Some(Edge::NorthEast),
+        (true, _, _, true) => Some(Edge::SouthWest),
+        (_, true, _, true) => Some(Edge::SouthEast),
+        (true, _, _, _) => Some(Edge::West),
+        (_, true, _, _) => Some(Edge::East),
+        (_, _, true, _) => Some(Edge::North),
+        (_, _, _, true) => Some(Edge::South),
         _ => None,
-    };
-    if let Some(direction) = direction {
-        ctx.send_viewport_cmd(Cmd::BeginResize(direction));
     }
 }
 

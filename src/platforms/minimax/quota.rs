@@ -7,13 +7,16 @@ use super::{
     auth::{self, Grant, Live},
     desktop_store::DesktopStore,
     oauth::{self, RefreshError},
+    paths::{local_entry, local_file, read_small},
 };
 use crate::core::{
     crypto,
     model::{CheckinState, ClaimOutcome, CreditsState, Usage, UsageWindow},
+    secret,
 };
 use serde_json::Value;
 use std::{
+    sync::OnceLock,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,6 +26,9 @@ const USAGE_VALID: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// 账户网关请求签名：md5(时间戳 + 盐 + 请求体原文)。
 const SIGNIN_HEADERS_CHANNEL: &str = "desktop";
+/// 签到查询参数里的客户端版本，与官方桌面端 3.1.24 实际请求一致。
+const DESKTOP_VERSION: &str = "3.1.24";
+const VERSION_CODE: &str = "22201";
 
 pub(super) enum TokenOutcome {
     Ready(String),
@@ -399,32 +405,100 @@ pub(super) fn refresh_credits(
     ))
 }
 
-/// 账户网关签名请求：完整桌面端查询参数 + `yy`（URL 与时间摘要）+ `x-timestamp` / `x-signature`。
+/// 官方桌面端签到时携带的客户端标识：`uuid` 按本机安装固定，`device_id` 按会话随机。
+struct ClientIds {
+    uuid: String,
+    device_id: String,
+}
+
+fn valid_client_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// 首次签到时生成并保存本机 `uuid`，之后沿用；读写失败只退回本次生成的随机值，不阻断领取。
+fn client_uuid(store: &DesktopStore) -> String {
+    let path = store.root().join("client-uuid");
+    if let Ok(true) = local_file(&path)
+        && let Ok(bytes) = read_small(&path, 64)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        let text = text.trim().to_owned();
+        if valid_client_uuid(&text) {
+            return text;
+        }
+    }
+    let generated =
+        auth::new_login_epoch().unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".into());
+    let root = store.root();
+    if !root.exists() {
+        let _ = std::fs::create_dir_all(root);
+    }
+    if matches!(local_entry(root, true), Ok(true)) {
+        let _ = secret::write_with_backup(&path, generated.as_bytes(), 1);
+    }
+    generated
+}
+
+/// 同一进程内固定，避免每次请求都换一个设备号。
+fn session_device_id() -> String {
+    static DEVICE_ID: OnceLock<String> = OnceLock::new();
+    DEVICE_ID
+        .get_or_init(|| {
+            secret::random_u32()
+                .map(|value| 10_000_000 + value % 90_000_000)
+                .unwrap_or(0)
+                .to_string()
+        })
+        .clone()
+}
+
+fn client_ids(store: &DesktopStore) -> ClientIds {
+    ClientIds {
+        uuid: client_uuid(store),
+        device_id: session_device_id(),
+    }
+}
+
+/// 账户网关签名请求：完整官方桌面端查询参数 + `yy`（URL 与时间摘要）+ `x-timestamp` / `x-signature`。
 /// 只走本模块固定的官方 https 域名；查询串按固定顺序生成并参与签名。
+/// 桌面端标记与 `device_platform=web` 等参数缺一不可——参数不像桌面端时，领取接口仍返回成功，
+/// 但既不入账也不改签到状态（2026-12-30 实测），所以这里按官方桌面端 3.1.24 生成。
 fn signed_account_request_at(
     edition: Edition,
     path: &str,
     token: &str,
     uid: &str,
+    client: &ClientIds,
     body: Option<&str>,
     now_ms: u64,
 ) -> Result<(String, Vec<(String, String)>), PlatformError> {
     let unix = now_ms.to_string();
     let timestamp = (now_ms / 1000).to_string();
     let query = [
-        ("device_platform", "mcode"),
+        ("device_platform", "web"),
         ("biz_id", "3"),
         ("app_id", "3001"),
-        ("version_code", "22201"),
+        ("version_code", VERSION_CODE),
         ("unix", unix.as_str()),
         ("timezone_offset", "28800"),
+        ("is_desktop", "1"),
+        ("desktop_version", DESKTOP_VERSION),
         ("sys_language", "zh"),
         ("lang", "zh"),
-        ("device_id", "0"),
-        ("os_name", "win32"),
-        ("browser_name", "mcode"),
+        ("uuid", client.uuid.as_str()),
+        ("device_id", client.device_id.as_str()),
+        ("os_name", "Windows"),
+        ("browser_name", "Chrome"),
         ("user_id", uid),
-        ("client", "mcode"),
+        ("client", "desktop"),
     ]
     .iter()
     .map(|(key, value)| format!("{}={}", auth::query_value(key), auth::query_value(value)))
@@ -455,9 +529,10 @@ fn signed_account_request(
     path: &str,
     token: &str,
     uid: &str,
+    client: &ClientIds,
     body: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), PlatformError> {
-    signed_account_request_at(edition, path, token, uid, body, auth::now_ms())
+    signed_account_request_at(edition, path, token, uid, client, body, auth::now_ms())
 }
 
 fn account_uid(edition: Edition, token: &str) -> String {
@@ -482,11 +557,13 @@ pub(super) fn refresh_checkin(
         TokenOutcome::Unavailable(_) => return Ok(CheckinState::Unavailable),
     };
     let uid = account_uid(store.edition, &token);
+    let client = client_ids(store);
     let (url, headers) = signed_account_request(
         store.edition,
         "/minimax-cloud/api/v1/signin/status",
         &token,
         &uid,
+        &client,
         None,
     )?;
     let pairs = as_pairs(&headers);
@@ -546,12 +623,14 @@ pub(super) fn claim_daily(
         TokenOutcome::Unavailable(reason) => return Err(PlatformError::Message(reason)),
     };
     let uid = account_uid(store.edition, &token);
+    let client = client_ids(store);
     let body_text = "{}";
     let (url, headers) = signed_account_request(
         store.edition,
         "/minimax-cloud/api/v1/signin/claim",
         &token,
         &uid,
+        &client,
         Some(body_text),
     )?;
     let pairs = as_pairs(&headers);
@@ -701,16 +780,21 @@ mod tests {
     #[test]
     fn signed_account_request_matches_desktop_signature_scheme() {
         let now_ms: u64 = 1_700_000_000_000;
+        let client = ClientIds {
+            uuid: "7f508b67-d324-4764-91e5-cd88f4e43325".into(),
+            device_id: "76036972".into(),
+        };
         let (url, headers) = signed_account_request_at(
             Edition::China,
             "/minimax-cloud/api/v1/signin/claim",
             "tok",
             "42",
+            &client,
             Some("{}"),
             now_ms,
         )
         .unwrap();
-        let at = "/minimax-cloud/api/v1/signin/claim?device_platform=mcode&biz_id=3&app_id=3001&version_code=22201&unix=1700000000000&timezone_offset=28800&sys_language=zh&lang=zh&device_id=0&os_name=win32&browser_name=mcode&user_id=42&client=mcode";
+        let at = "/minimax-cloud/api/v1/signin/claim?device_platform=web&biz_id=3&app_id=3001&version_code=22201&unix=1700000000000&timezone_offset=28800&is_desktop=1&desktop_version=3.1.24&sys_language=zh&lang=zh&uuid=7f508b67-d324-4764-91e5-cd88f4e43325&device_id=76036972&os_name=Windows&browser_name=Chrome&user_id=42&client=desktop";
         assert_eq!(url, format!("https://agent.minimax.cn{at}"));
         assert!(!url.contains("tok"));
         let get = |name: &str| {
@@ -738,6 +822,7 @@ mod tests {
             "/minimax-cloud/api/v1/signin/status",
             "tok",
             "42",
+            &client,
             None,
             now_ms,
         )
@@ -751,6 +836,14 @@ mod tests {
             get_signature,
             crypto::md5_hex(format!("1700000000{}", auth::SIGN_SALT).as_bytes()).unwrap()
         );
+    }
+
+    #[test]
+    fn client_uuid_shape_is_checked_before_reuse() {
+        assert!(valid_client_uuid("7f508b67-d324-4764-91e5-cd88f4e43325"));
+        assert!(!valid_client_uuid(""));
+        assert!(!valid_client_uuid("7f508b67d324-4764-91e5-cd88f4e43325"));
+        assert!(!valid_client_uuid("7f508b67-d324-4764-91e5-cd88f4e4332g"));
     }
 
     #[test]

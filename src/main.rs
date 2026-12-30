@@ -189,7 +189,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             app.attach(move || ctx.request_repaint());
-            let ui = UiState::new(&cc.egui_ctx);
+            let mut ui = UiState::new(&cc.egui_ctx);
             let hwnd = cc
                 .window_handle()
                 .ok()
@@ -197,6 +197,8 @@ fn main() -> eframe::Result {
                     RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
                     _ => None,
                 });
+            // 自绘标题栏的移动与贴边缩放直接向主窗口投递系统消息。
+            ui.attach_window(hwnd.unwrap_or(0));
             // 托盘创建失败时保持原有关闭行为，不让窗口藏到无法恢复的地方。
             let wake_ctx = cc.egui_ctx.clone();
             // 角标颜色来自界面令牌：浅色 warning 在明暗任务栏上都能认出圆点。

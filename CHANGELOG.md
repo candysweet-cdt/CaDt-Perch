@@ -2,6 +2,13 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.9] - 2026-12-30
+
+### 修复
+
+- **MiniMax 国内版签到「领取成功」却不到账**：签到请求此前使用旧的桌面参数（`device_platform=mcode`、`device_id=0` 等），服务端虽然返回成功、界面也短暂显示「已领取」，但不会入账，刷新后今日签到又变回「可领取」。现按官方桌面端 3.1.24 的查询参数（`device_platform=web`、`is_desktop=1`、`desktop_version`、本机固定 `uuid`、会话随机 `device_id` 等）请求，领取后积分明细与签到状态都会在服务端持久化。
+- **标题栏拖动与窗口边缘缩放用一段时间后全部失效**：自绘标题栏此前走 winit 的拖动 / 缩放接口；若左键在系统进入移动 / 缩放循环前已经松开（快速点击或甩动落在边框上等），winit 的防重入标志会永久卡住，之后整个进程里拖不动标题栏、四条边也不能缩放。现由 `core::window_drag` 自己投递 `WM_NCLBUTTONDOWN`，并按左键实际状态判断循环结束，不再卡死。
+
 ## [0.3.8] - 2026-12-30
 
 ### 新增
@@ -150,7 +157,8 @@
 - 仅 Windows；切换、领取、添加、解绑的写流程只在合成夹具上测试，尚未在真实客户端验证。
 - 真实屏幕上的键鼠、读屏、输入法与跨屏 DPI 行为未测。
 
-[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.3.8...main
+[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.3.9...main
+[0.3.9]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.9
 [0.3.8]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.8
 [0.2.5]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.5
 [0.2.0]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.0

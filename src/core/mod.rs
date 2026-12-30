@@ -26,6 +26,7 @@ pub mod tray;
 pub(crate) mod tray_badge;
 pub mod update;
 pub(crate) mod verified_image;
+pub(crate) mod window_drag;
 
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
