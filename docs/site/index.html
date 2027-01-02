@@ -22,7 +22,7 @@
   <div class="notice">
     <div class="wrap notice-inner">
       <span class="notice-dot" aria-hidden="true"></span>
-      <span>v0.4.1 已发布：界面在显示环境变化后不再冻结（渲染后端改用 wgpu）、MiniMax Code 安装识别与账号切换修复</span>
+      <span>v0.4.2 已发布：修复关闭窗口在特定情况下直接退出而非收进托盘（「莫名闪退」），新增运行记录便于排查</span>
       <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/CHANGELOG.md">查看更新日志 <span aria-hidden="true">→</span></a>
       <button class="notice-close" type="button" aria-label="关闭公告" title="关闭">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
@@ -89,7 +89,7 @@
                 </a>
               </div>
             </div>
-            <span class="cta-tag">最新版 · v0.4.1</span>
+            <span class="cta-tag">最新版 · v0.4.2</span>
           </div>
           <a class="cta-sub" href="#features">看看能做什么</a>
         </div>
@@ -268,7 +268,7 @@
               <span aria-hidden="true">·</span>
               <a href="https://github.com/candysweet-cdt/CaDt-Perch/blob/main/README.md">使用说明</a>
               <span aria-hidden="true">·</span>
-              <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.4.1">v0.4.1 发行版</a>
+              <a href="https://github.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.4.2">v0.4.2 发行版</a>
             </p>
           </div>
           <div class="download-side">
@@ -348,7 +348,7 @@
             <div class="project-notes">
               <h3>版本与许可</h3>
               <ul class="facts">
-                <li><strong>当前版本</strong> v0.4.1（2027-01-02）</li>
+                <li><strong>当前版本</strong> v0.4.2（2027-01-02）</li>
                 <li><strong>运行环境</strong> Windows 10 / 11（x64）</li>
                 <li><strong>许可协议</strong> MIT + No Capture License（MITNC-1.1）</li>
                 <li><strong>维护</strong> OraSkyC · CandySweet</li>
@@ -402,7 +402,7 @@
     </div>
     <div class="wrap footer-base">
       <span>Copyright © 2026 OraSkyC · CandySweet</span>
-      <span>MITNC-1.1 · v0.4.1</span>
+      <span>MITNC-1.1 · v0.4.2</span>
       <a class="to-top" href="#top">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6m0 0-5 5m5-5 5 5"/></svg>
         返回顶部
@@ -553,7 +553,7 @@
       const notice = document.querySelector('.notice');
       const close = document.querySelector('.notice-close');
       if (!notice || !close) return;
-      const key = 'perch-notice-v0.4.1';
+      const key = 'perch-notice-v0.4.2';
       try { if (window.localStorage.getItem(key) === '1') notice.hidden = true; } catch (e) {}
       close.addEventListener('click', () => {
         notice.hidden = true;

@@ -62,10 +62,18 @@ struct PerchApp {
     started_hidden: bool,
     /// 临时内存诊断：只有设置 `CADT_PERCH_MEMTRACE` 环境变量时存在（定位完成后删除）。
     memtrace: Option<Rc<RefCell<app::MemTrace>>>,
+    started: Instant,
 }
 
 impl Drop for PerchApp {
     fn drop(&mut self) {
+        // 正常退出与被当成关闭请求的退出都会走到这里；panic 中止不会，据此区分崩溃与退出。
+        let via = if core::tray::exit_requested() {
+            "tray-menu"
+        } else {
+            "close-request"
+        };
+        core::lifecycle::record_exit(via, self.started.elapsed().as_secs());
         self.pulse.take();
         self.app.borrow_mut().detach();
     }
@@ -114,6 +122,7 @@ impl eframe::App for PerchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        self.hide_instead_of_closing(ctx);
         let mut app = self.app.borrow_mut();
         app.drain();
         if let Some(trace) = &self.memtrace {
@@ -126,8 +135,16 @@ impl eframe::App for PerchApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        // 关闭按钮/Alt+F4/任务栏关闭都先收进托盘；只有托盘菜单「退出」才真正结束。
+        self.ui.show(&mut self.app.borrow_mut(), ui);
+    }
+}
+
+impl PerchApp {
+    /// 关闭按钮 / Alt+F4 / 任务栏关闭都先收进托盘；只有托盘菜单「退出」才真正结束。
+    /// 必须在 `logic` 里拦，不能放在 `ui`：eframe 在窗口不可见或重绘超时的帧里只跑 `logic`、
+    /// 不跑 `ui`，而它判定退出的依据恰恰是这一帧有没有发出 `CancelClose`——放在 `ui` 里的话，
+    /// 一次 `WM_CLOSE` 碰上这种帧就会让进程直接退出而不是收进托盘。
+    fn hide_instead_of_closing(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
             && !core::tray::exit_requested()
             && self.tray.is_some()
@@ -136,7 +153,6 @@ impl eframe::App for PerchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             core::tray::notify_hidden();
         }
-        self.ui.show(&mut self.app.borrow_mut(), ui);
     }
 }
 
@@ -232,6 +248,8 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
+    let started = Instant::now();
+    core::lifecycle::record_start();
     let tokens = ui::tokens::CLIENT;
     let minimum = ui::tokens::MIN_CLIENT;
     let viewport = egui::ViewportBuilder::default()
@@ -308,6 +326,7 @@ fn main() -> eframe::Result {
                 tray,
                 started_hidden: hidden,
                 memtrace,
+                started,
             }))
         }),
     )

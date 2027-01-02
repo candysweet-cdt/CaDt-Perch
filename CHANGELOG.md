@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.4.2] - 2027-01-02
+
+### 修复
+
+- **关闭窗口在特定情况下会让程序直接退出，而不是收进托盘**：关闭请求（Alt+F4、任务栏关闭、远程控制工具转发的按键等）此前只在整帧渲染时才被拦下并改为收进托盘；eframe 在重绘超时（界面线程忙碌超过约 250 毫秒）的帧里只执行逻辑、不渲染，这种帧发不出取消指令，进程就会被直接结束——没有崩溃记录，后台任务与 API 反代随之消失，看起来像「莫名其妙闪退」。现在改在逻辑帧里拦截，任何一帧收到关闭请求都先收进托盘；只有托盘菜单「退出」才结束进程。
+- 新增运行记录 `%USERPROFILE%\.cadt-perch\lifecycle.log`：每次启动与退出各写一行（本地时间、进程号、版本、退出途径、运行时长，不含账号信息；超过 64 KB 时只保留最近 200 行）。崩溃不会留下退出行，再遇到闪退时据此即可分清是崩溃还是走了退出路径。
+- **进程列表把「刚退出」的进程当成「无法核实路径的运行中进程」**：枚举进程时，若某个 PID 在快照生成之后立即退出，此前与「进程存在但读不到路径」一样记为路径未知，调用方（判断客户端是否仍在运行、关闭前核对可执行路径）可能把它当成一个无法核实的运行中进程。现在 `OpenProcess` 返回「参数错误」（PID 已不存在）的条目直接不列入结果；进程仍在、只是读取路径被拒绝的条目照旧记为路径未知。
+
 ## [0.4.1] - 2027-01-02
 
 ### 变更
@@ -169,7 +177,8 @@
 - 仅 Windows；切换、领取、添加、解绑的写流程只在合成夹具上测试，尚未在真实客户端验证。
 - 真实屏幕上的键鼠、读屏、输入法与跨屏 DPI 行为未测。
 
-[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.4.1...main
+[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.4.2...main
+[0.4.2]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.4.2
 [0.4.1]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.4.1
 [0.3.9]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.9
 [0.3.8]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.8

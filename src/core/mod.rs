@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod history;
 pub mod http;
 pub mod jobs;
+pub(crate) mod lifecycle;
 pub mod model;
 pub mod platform;
 pub mod process;

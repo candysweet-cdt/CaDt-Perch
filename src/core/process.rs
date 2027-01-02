@@ -9,7 +9,7 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LPARAM},
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE, LPARAM},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -97,11 +97,20 @@ pub fn list_processes() -> Result<Vec<ProcessInfo>, ProcessError> {
             .unwrap_or(entry.szExeFile.len());
         let image_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
         let pid = entry.th32ProcessID;
-        processes.push(ProcessInfo {
-            pid,
-            image_name,
-            executable: executable_of(pid),
-        });
+        match executable_of(pid) {
+            ExecutableQuery::Found(executable) => processes.push(ProcessInfo {
+                pid,
+                image_name,
+                executable: Some(executable),
+            }),
+            ExecutableQuery::Unreadable => processes.push(ProcessInfo {
+                pid,
+                image_name,
+                executable: None,
+            }),
+            // 进程在快照生成之后立即退出：不列入结果，避免调用方把“刚退出”误判成“无法核实的运行中进程”。
+            ExecutableQuery::Gone => {}
+        }
         // SAFETY: 同上，entry 在下一次调用期间保持有效。
         more = unsafe { Process32NextW(snapshot, &mut entry) };
     }
@@ -284,21 +293,39 @@ fn spawn(
     Ok(pid)
 }
 
-fn executable_of(pid: u32) -> Option<PathBuf> {
+/// 查询一个 PID 的完整可执行路径；区分“进程已退出”和“进程存在但读不到路径”。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExecutableQuery {
+    Found(PathBuf),
+    /// PID 已不存在：`OpenProcess` 返回 `ERROR_INVALID_PARAMETER`（典型场景是快照生成后进程刚退出）。
+    Gone,
+    /// 进程仍存在，但当前权限或系统拒绝读取路径。
+    Unreadable,
+}
+
+fn executable_of(pid: u32) -> ExecutableQuery {
     // SAFETY: 只请求查询权限，句柄在本函数结束时关闭。
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {
-        return None;
+        // SAFETY: GetLastError 只读当前线程状态，紧跟在失败的 OpenProcess 之后调用。
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return if error == ERROR_INVALID_PARAMETER {
+            ExecutableQuery::Gone
+        } else {
+            ExecutableQuery::Unreadable
+        };
     }
     let handle = OwnedHandle(raw);
     let mut buffer = vec![0u16; 1024];
-    let mut len = u32::try_from(buffer.len()).ok()?;
+    let Ok(mut len) = u32::try_from(buffer.len()) else {
+        return ExecutableQuery::Unreadable;
+    };
     // SAFETY: 缓冲区长度由 len 说明，函数最多写入 len 个 UTF-16 单元。
     let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut len) };
     if ok == 0 || len == 0 {
-        return None;
+        return ExecutableQuery::Unreadable;
     }
-    Some(PathBuf::from(String::from_utf16_lossy(
+    ExecutableQuery::Found(PathBuf::from(String::from_utf16_lossy(
         &buffer[..len as usize],
     )))
 }
@@ -364,6 +391,17 @@ mod tests {
             launch(&cmd, Some("/c\0whoami"), None).unwrap_err(),
             ProcessError::InvalidPath
         );
+    }
+
+    #[test]
+    fn nonexistent_pid_is_classified_as_gone() {
+        // 不存在的 PID 与“快照后刚退出”走同一条系统错误码，应视为已退出而不是无法核实。
+        assert_eq!(executable_of(0xFFFF_FFE0), ExecutableQuery::Gone);
+        // 自己的进程必须能读到完整路径。
+        assert!(matches!(
+            executable_of(std::process::id()),
+            ExecutableQuery::Found(_)
+        ));
     }
 
     #[test]
