@@ -30,7 +30,10 @@ use windows_sys::Win32::{
 pub(super) struct Locations {
     pub home: PathBuf,
     pub program_files: Option<PathBuf>,
+    /// 账号数据位置被环境改写：桌面账号操作与 CLI 启动都拒绝。
     pub overridden: fn() -> bool,
+    /// 在 overridden 之上还包含只影响 node / CLI 安装的运行时覆盖：仅 CLI 启动拒绝。
+    pub runtime_overridden: fn() -> bool,
     pub pins: &'static Pins,
 }
 
@@ -225,55 +228,73 @@ fn managed_node(text: &str) -> Option<&str> {
     numbers.next().is_none().then_some(folder)
 }
 
+/// 会让官方客户端把账号数据放到别处、或改变区服与鉴权来源的覆盖项。
+/// 桌面账号操作与 CLI 启动都拒绝：栖木只按主目录下的固定布局读写登录文件，不猜环境指向哪里。
+/// 仅判断覆盖项是否存在；禁止记录值或为图省事修改用户的全局环境。
+const DATA_OVERRIDES: &[&str] = &[
+    "MINIMAX_PROFILE",
+    "MINIMAX_DATA_DIR",
+    "MAVIS_DATA_DIR",
+    "MAVIS_PROFILE",
+    "MAVIS_PARENT_DATA_DIR",
+    "MAVIS_RUNTIME_DATA_DIR",
+    "MAVIS_RUNTIME_PROFILE",
+    "MAVIS_ALLOW_LEGACY_RUNTIME_ENV",
+    "MAVIS_MANAGED_BACKEND_LANE",
+    "__MAVIS_RUNTIME_MANAGED",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
+    "MCODE_PROVIDER_API_KEY",
+    "MCODE_AUTH_PROVIDER",
+    "MCODE_RELEASE_PUBLIC_KEY_FILE",
+    "MINIMAX_BASE_URL",
+    "MAVIS_REGION",
+    "MINIMAX_REGION",
+    "MAVIS_BUILD_ENV",
+    "MAVIS_LANE",
+    "MCODE_REGION",
+    "MCODE_ENV",
+];
+
+/// 只影响 CLI 安装位置或 node.exe 运行方式的覆盖项。栖木直接拉起 node 执行 CLI 入口，
+/// 这些项可能改写被加载的代码，所以启动 CLI 配置前拒绝。桌面账号操作不运行 node，
+/// 不读写 CLI 安装目录，不受其影响；官方安装器装到别的目录正需要设置 MCODE_INSTALL_DIR。
+const RUNTIME_OVERRIDES: &[&str] = &[
+    "MCODE_INSTALL_DIR",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_COMPILE_CACHE",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "OPENSSL_CONF",
+];
+
 fn has_override(key: &str) -> bool {
     let name: Vec<_> = key.encode_utf16().chain([0]).collect();
     // SAFETY: 仅请求所需长度，不分配输出，也不读取任何覆盖项的实际值。
     unsafe { GetEnvironmentVariableW(name.as_ptr(), std::ptr::null_mut(), 0) > 0 }
 }
 
-pub(super) fn environment_conflict() -> bool {
+fn any_override(keys: &[&str]) -> bool {
+    keys.iter().any(|key| has_override(key))
+}
+
+fn home_conflict() -> bool {
     let Some(home) = known_folder(&FOLDERID_Profile) else {
         return true;
     };
-    if env::var_os("USERPROFILE").is_none_or(|v| Path::new(&v) != home)
+    env::var_os("USERPROFILE").is_none_or(|v| Path::new(&v) != home)
         || env::var_os("HOME").is_some_and(|v| !v.is_empty() && Path::new(&v) != home)
-    {
-        return true;
-    }
-    // 仅判断覆盖项是否存在；禁止记录值或为图省事修改用户的全局环境。
-    [
-        "MINIMAX_PROFILE",
-        "MINIMAX_DATA_DIR",
-        "MAVIS_DATA_DIR",
-        "MAVIS_PROFILE",
-        "MAVIS_PARENT_DATA_DIR",
-        "MAVIS_RUNTIME_DATA_DIR",
-        "MAVIS_RUNTIME_PROFILE",
-        "MAVIS_ALLOW_LEGACY_RUNTIME_ENV",
-        "MAVIS_MANAGED_BACKEND_LANE",
-        "__MAVIS_RUNTIME_MANAGED",
-        "MCODE_INSTALL_DIR",
-        "MINIMAX_API_KEY",
-        "MINIMAX_CN_API_KEY",
-        "MCODE_PROVIDER_API_KEY",
-        "MCODE_AUTH_PROVIDER",
-        "MCODE_RELEASE_PUBLIC_KEY_FILE",
-        "MINIMAX_BASE_URL",
-        "MAVIS_REGION",
-        "MINIMAX_REGION",
-        "MAVIS_BUILD_ENV",
-        "MAVIS_LANE",
-        "MCODE_REGION",
-        "MCODE_ENV",
-        "NODE_PATH",
-        "NODE_OPTIONS",
-        "NODE_EXTRA_CA_CERTS",
-        "NODE_COMPILE_CACHE",
-        "NODE_REPL_EXTERNAL_MODULE",
-        "OPENSSL_CONF",
-    ]
-    .iter()
-    .any(|key| has_override(key))
+}
+
+/// 账号数据位置可能被环境改写：主目录不符，或存在数据目录 / 区服 / 鉴权覆盖项。
+pub(super) fn data_conflict() -> bool {
+    home_conflict() || any_override(DATA_OVERRIDES)
+}
+
+/// 数据位置冲突，或存在只影响 node 与 CLI 安装的运行时覆盖项。
+pub(super) fn runtime_conflict() -> bool {
+    data_conflict() || any_override(RUNTIME_OVERRIDES)
 }
 
 impl Locations {
@@ -284,7 +305,8 @@ impl Locations {
             home,
             program_files: known_folder(&FOLDERID_ProgramFiles),
             pins: &RELEASES,
-            overridden: environment_conflict,
+            overridden: data_conflict,
+            runtime_overridden: runtime_conflict,
         })
     }
 
@@ -386,7 +408,8 @@ impl Locations {
         if !valid_id(id, edition) {
             return Err(PlatformError::AccountNotFound);
         }
-        if (self.overridden)() {
+        // 数据位置冲突与运行时覆盖都拒绝 CLI 启动；两者分别判断，不依赖一个包含另一个的实现细节。
+        if (self.overridden)() || (self.runtime_overridden)() {
             return Err(PlatformError::Message(
                 "启动环境已指定其他配置、目录或运行选项。请在官方终端核对，未打开默认账号。".into(),
             ));
@@ -428,5 +451,83 @@ impl Locations {
         }
         command.args(["--profile", id]).env("MINIMAX_PROFILE", id);
         Ok(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_tiers_are_disjoint_and_cover_every_former_key() {
+        // 两组不能重叠：Windows 环境变量名不区分大小写，按大写比较。
+        for data in DATA_OVERRIDES {
+            assert!(
+                !RUNTIME_OVERRIDES
+                    .iter()
+                    .any(|runtime| runtime.eq_ignore_ascii_case(data)),
+                "{data} 不应同时属于两组"
+            );
+        }
+        // 拆分前拒绝全部操作的清单；拆分后每一项都必须仍留在某一组里，不得悄悄放行。
+        let former = [
+            "MINIMAX_PROFILE",
+            "MINIMAX_DATA_DIR",
+            "MAVIS_DATA_DIR",
+            "MAVIS_PROFILE",
+            "MAVIS_PARENT_DATA_DIR",
+            "MAVIS_RUNTIME_DATA_DIR",
+            "MAVIS_RUNTIME_PROFILE",
+            "MAVIS_ALLOW_LEGACY_RUNTIME_ENV",
+            "MAVIS_MANAGED_BACKEND_LANE",
+            "__MAVIS_RUNTIME_MANAGED",
+            "MCODE_INSTALL_DIR",
+            "MINIMAX_API_KEY",
+            "MINIMAX_CN_API_KEY",
+            "MCODE_PROVIDER_API_KEY",
+            "MCODE_AUTH_PROVIDER",
+            "MCODE_RELEASE_PUBLIC_KEY_FILE",
+            "MINIMAX_BASE_URL",
+            "MAVIS_REGION",
+            "MINIMAX_REGION",
+            "MAVIS_BUILD_ENV",
+            "MAVIS_LANE",
+            "MCODE_REGION",
+            "MCODE_ENV",
+            "NODE_PATH",
+            "NODE_OPTIONS",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_COMPILE_CACHE",
+            "NODE_REPL_EXTERNAL_MODULE",
+            "OPENSSL_CONF",
+        ];
+        for key in former {
+            assert!(
+                DATA_OVERRIDES.contains(&key) || RUNTIME_OVERRIDES.contains(&key),
+                "{key} 被遗漏"
+            );
+        }
+        assert_eq!(DATA_OVERRIDES.len() + RUNTIME_OVERRIDES.len(), former.len());
+    }
+
+    #[test]
+    fn install_dir_and_node_options_only_block_cli_launch() {
+        // 官方安装器装到别的目录要设置 MCODE_INSTALL_DIR；Node 开发者常驻 NODE_PATH / NODE_OPTIONS。
+        // 它们不改变桌面登录文件的位置，只能进运行时组。
+        for key in ["MCODE_INSTALL_DIR", "NODE_PATH", "NODE_OPTIONS"] {
+            assert!(RUNTIME_OVERRIDES.contains(&key), "{key}");
+            assert!(!DATA_OVERRIDES.contains(&key), "{key}");
+        }
+        // 会改写账号数据位置或鉴权来源的仍是数据组，桌面操作照旧拒绝。
+        for key in [
+            "MINIMAX_DATA_DIR",
+            "MAVIS_DATA_DIR",
+            "MINIMAX_PROFILE",
+            "MCODE_AUTH_PROVIDER",
+            "MINIMAX_BASE_URL",
+        ] {
+            assert!(DATA_OVERRIDES.contains(&key), "{key}");
+            assert!(!RUNTIME_OVERRIDES.contains(&key), "{key}");
+        }
     }
 }

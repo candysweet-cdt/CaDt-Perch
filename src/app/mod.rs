@@ -973,13 +973,18 @@ impl App {
                 }
             }
         }
+        self.tick_tasks();
+        had_events
+    }
+
+    /// 窗口空闲时也由主线程定时器调用。队列结果仍由下一帧处理。
+    pub(crate) fn tick_tasks(&mut self) {
         self.tick_auto_claim();
         self.tick_codex_auto_warmup();
         self.tick_reset();
         self.tick_schedules();
         self.tick_background();
         self.tick_update();
-        had_events
     }
 
     pub fn select_platform(&mut self, platform: PlatformId) {

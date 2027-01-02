@@ -62,6 +62,7 @@ impl Fixture {
             home: self.0.clone(),
             program_files: None,
             overridden: || false,
+            runtime_overridden: || false,
             pins: &FIXTURE_PINS,
         };
         (
@@ -283,7 +284,12 @@ fn missing_or_foreign_region_and_environment_overrides_fail_closed() {
     f.region(&id, "en");
     assert!(m.switch(&id).is_err());
     f.region(&id, "cn");
+    // 数据位置冲突与仅运行时冲突（安装目录 / node 选项）都拒绝 CLI 配置的启动与新建。
     m.paths.overridden = || true;
+    assert!(m.switch(&id).is_err());
+    assert!(m.begin_add_account().is_err());
+    m.paths.overridden = || false;
+    m.paths.runtime_overridden = || true;
     assert!(m.switch(&id).is_err());
     assert!(m.begin_add_account().is_err());
     assert_eq!(m.accounts().unwrap().len(), 1);
@@ -404,6 +410,7 @@ fn fixed_system_runtime_is_not_a_path_search_or_shell() {
         home: f.0.clone(),
         program_files: Some(program_files),
         overridden: || false,
+        runtime_overridden: || false,
         pins: &FIXTURE_PINS,
     };
     write(
@@ -531,6 +538,9 @@ fn malformed_region_conflicting_environment_and_cancelled_retry_never_overwrite_
     m.paths.overridden = || true;
     assert!(m.begin_profile_login(id).is_err());
     m.paths.overridden = || false;
+    m.paths.runtime_overridden = || true;
+    assert!(m.begin_profile_login(id).is_err());
+    m.paths.runtime_overridden = || false;
     assert!(rx.try_recv().is_err());
     m.run = Box::new(|_| Err(io::Error::from(io::ErrorKind::Interrupted)));
     assert!(m.begin_profile_login(id).is_err());
@@ -742,6 +752,52 @@ fn desktop_switch_refuses_running_client_and_close_and_switch_needs_confirmation
         m.close_and_switch("perchcn000000000000000000000000")
             .is_err()
     );
+}
+
+#[test]
+fn runtime_overrides_block_cli_launch_but_not_desktop_accounts() {
+    // 用户把官方 CLI 装到别的目录需要设置 MCODE_INSTALL_DIR；Node 开发者常驻 NODE_PATH / NODE_OPTIONS。
+    // 它们只影响 node 与 CLI 安装，不该再拦住桌面账号的保存、切换与签到。
+    let f = Fixture::new();
+    f.install(false);
+    write_live_login(&f, Edition::China, "epoch-a", "access-a", "refresh-a", 0);
+    let (mut m, rx) = f.platform();
+    m.hooks.desktop = std::cell::RefCell::new(Some(super::desktop::Desktop::fixture()));
+
+    // CLI 独立配置：新建与打开仍被运行时覆盖拒绝，且不启动任何进程。
+    m.paths.runtime_overridden = || true;
+    assert!(m.begin_add_account().is_err());
+    assert!(rx.try_recv().is_err());
+    assert!(m.profiles().load().unwrap().entries.is_empty());
+
+    // 桌面账号：保存当前与切换不再因运行时覆盖而拒绝。
+    let _a = m.import_current().unwrap();
+    let store = super::desktop_store::DesktopStore::new(&f.0, Edition::China);
+    let b = store
+        .add_from_grant(&grant("access-b", "refresh-b", 0), None)
+        .unwrap();
+    m.switch(&b.id).unwrap();
+    assert_eq!(m.hooks.launches.get(), 1);
+
+    // 签到入口：客户端运行中且令牌过期时在联网前就返回“运行中”提示；若仍被环境闸门拦下，
+    // 这里拿到的会是“启动环境已指定其他 MiniMax 配置”。
+    m.hooks.running.set(true);
+    let refused = m.claim_daily(&b.id).unwrap_err().to_string();
+    assert!(refused.contains("正在运行"), "{refused}");
+    match m.refresh_credits(&b.id).unwrap() {
+        CreditsState::Unavailable(reason) => assert!(reason.contains("正在运行"), "{reason}"),
+        other => panic!("应在联网前返回运行中提示，得到 {other:?}"),
+    }
+
+    // 数据目录 / 区服类覆盖仍然同时拒绝桌面操作与 CLI 启动。
+    m.paths.overridden = || true;
+    m.hooks.running.set(false);
+    for outcome in [m.switch(&b.id).map(|_| ()), m.import_current().map(|_| ())] {
+        assert!(outcome.unwrap_err().to_string().contains("启动环境已指定"));
+    }
+    let refused = m.claim_daily(&b.id).unwrap_err().to_string();
+    assert!(refused.contains("启动环境已指定"), "{refused}");
+    assert_eq!(m.hooks.launches.get(), 1);
 }
 
 #[test]

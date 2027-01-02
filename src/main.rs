@@ -13,7 +13,13 @@ pub mod ui;
 
 use app::App;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{ptr, sync::Arc};
+use std::{
+    cell::RefCell,
+    ptr,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use ui::workbench::UiState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
@@ -48,18 +54,20 @@ fn startup_error(message: &str) {
 }
 
 struct PerchApp {
-    app: App,
+    app: Rc<RefCell<App>>,
+    pulse: Option<core::pulse::Pulse>,
     ui: UiState,
     tray: Option<core::tray::Tray>,
     /// 以 `--tray` 启动：窗口创建时就不显示。托盘没建起来时首帧改为显示，避免藏到找不回。
     started_hidden: bool,
     /// 临时内存诊断：只有设置 `CADT_PERCH_MEMTRACE` 环境变量时存在（定位完成后删除）。
-    memtrace: Option<app::MemTrace>,
+    memtrace: Option<Rc<RefCell<app::MemTrace>>>,
 }
 
 impl Drop for PerchApp {
     fn drop(&mut self) {
-        self.app.detach();
+        self.pulse.take();
+        self.app.borrow_mut().detach();
     }
 }
 
@@ -83,7 +91,7 @@ impl eframe::App for PerchApp {
                 .take()
                 .is_some_and(|until| std::time::Instant::now() <= until);
             if !skip {
-                self.app.resume_client_login();
+                self.app.borrow_mut().resume_client_login();
             }
         }
         core::clipboard::translate_shortcuts(&mut raw_input.events);
@@ -106,13 +114,15 @@ impl eframe::App for PerchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        // 收进托盘或最小化后 eframe 只调用 logic、不再调用 ui：自动预热、定时领取与后台刷新
-        // 全靠 drain 的帧 tick，放在这里才不会随窗口隐藏停摆（托盘「显示主窗口」也由这里恢复）。
-        let _ = self.app.drain();
-        if let Some(trace) = &mut self.memtrace {
-            trace.tick(ctx, &self.app);
+        let mut app = self.app.borrow_mut();
+        app.drain();
+        if let Some(trace) = &self.memtrace {
+            trace.borrow_mut().tick(ctx, &app);
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        // 定时器不可用时保留原有调度路径，隐藏窗口也能运行任务。
+        if self.pulse.is_none() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -126,7 +136,7 @@ impl eframe::App for PerchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             core::tray::notify_hidden();
         }
-        self.ui.show(&mut self.app, ui);
+        self.ui.show(&mut self.app.borrow_mut(), ui);
     }
 }
 
@@ -141,6 +151,62 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
                 height: rgba.height(),
             })
         })
+}
+
+/// 两分钟内取帧失败这么多次才提醒；单次的 `Outdated` / `Lost` 重建表面后就能恢复，不打扰。
+const SURFACE_FAILURE_THRESHOLD: u32 = 3;
+const SURFACE_FAILURE_WINDOW: Duration = Duration::from_secs(120);
+const SURFACE_FAILURE_NOTICE_EVERY: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct SurfaceFailures {
+    window_start: Option<Instant>,
+    count: u32,
+    last_notice: Option<Instant>,
+}
+
+/// 取帧失败的处理与提醒。动作沿用 egui-wgpu 的默认值（`Outdated` 重新配置、`Lost` 重建表面、其余跳帧），
+/// 这里只补上“持续失败时出声”：显卡设备丢失这类重建也救不回来的情况，只会一帧帧跳过——
+/// 画面停住而后台与反代照常，却没有任何提示。被其它窗口遮住（`Occluded`）是正常状态，不计入。
+fn surface_status_policy() -> Arc<
+    dyn Fn(&eframe::wgpu::CurrentSurfaceTexture) -> eframe::egui_wgpu::SurfaceErrorAction
+        + Send
+        + Sync,
+> {
+    use eframe::wgpu::CurrentSurfaceTexture as Status;
+    let failures = Mutex::new(SurfaceFailures::default());
+    Arc::new(move |status| {
+        if !matches!(status, Status::Occluded) {
+            let mut failures = failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            if failures
+                .window_start
+                .is_none_or(|at| at.elapsed() > SURFACE_FAILURE_WINDOW)
+            {
+                failures.window_start = Some(now);
+                failures.count = 0;
+            }
+            failures.count += 1;
+            if failures.count >= SURFACE_FAILURE_THRESHOLD
+                && failures
+                    .last_notice
+                    .is_none_or(|at| at.elapsed() > SURFACE_FAILURE_NOTICE_EVERY)
+            {
+                failures.last_notice = Some(now);
+                core::tray::notify(
+                    "栖木界面渲染失败",
+                    "画面可能已停止更新，后台任务与 API 反代仍在运行。请从托盘菜单退出后重新打开栖木。",
+                );
+            }
+        }
+        match status {
+            Status::Outdated => eframe::egui_wgpu::SurfaceErrorAction::Reconfigure,
+            Status::Lost => eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface,
+            _ => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
+        }
+    })
 }
 
 fn main() -> eframe::Result {
@@ -181,6 +247,10 @@ fn main() -> eframe::Result {
         viewport,
         // 交给 core::clipboard 处理：否则 egui-winit 吞掉 Ctrl+C/V/X 却只用进程内剪贴板兜底。
         clipboard_shortcuts: false,
+        wgpu_options: eframe::WgpuConfiguration {
+            on_surface_status: surface_status_policy(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(
@@ -209,9 +279,31 @@ fn main() -> eframe::Result {
             let tray = hwnd.and_then(|hwnd| {
                 core::tray::install(hwnd, Box::new(move || wake_ctx.request_repaint()), badge)
             });
-            let memtrace = app::MemTrace::from_env();
+            let memtrace = app::MemTrace::from_env().map(|trace| Rc::new(RefCell::new(trace)));
+            let timer_trace = memtrace.clone();
+            let app = Rc::new(RefCell::new(app));
+            let weak = Rc::downgrade(&app);
+            let wake = cc.egui_ctx.clone();
+            let pulse = core::pulse::Pulse::install(move || {
+                // 系统对话框和窗口拖动可能嵌套派发消息。帧内已有调度，跳过重入。
+                if let Some(app) = weak.upgrade()
+                    && let Ok(mut app) = app.try_borrow_mut()
+                {
+                    app.tick_tasks();
+                    // 空闲时仍按原间隔采样，不为诊断强制提交画面。
+                    if let Some(trace) = &timer_trace
+                        && wake.cumulative_pass_nr() > 0
+                    {
+                        trace.borrow_mut().tick(&wake, &app);
+                    }
+                    if ui::system::refresh_if_changed() {
+                        wake.request_repaint();
+                    }
+                }
+            });
             Ok(Box::new(PerchApp {
                 app,
+                pulse,
                 ui,
                 tray,
                 started_hidden: hidden,

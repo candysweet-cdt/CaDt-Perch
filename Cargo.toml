@@ -1,6 +1,6 @@
 [package]
 name = "cadt-perch"
-version = "0.3.9"
+version = "0.4.1"
 edition = "2024"
 description = "CaDt-Perch（栖木）：多平台 AI 账号切换与每日积分领取（Windows 原生桌面端）"
 authors = ["CandySweet"]
@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 # 不开 eframe 的 clipboard 特性：它会经 egui-winit 拉入 arboard（连带 image 解码器）。
 # 栖木只需要纯文本剪贴板，由 core::clipboard 直接用 clipboard-win 读写。
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+# 渲染后端用 wgpu 而不是 glow：glow 在显示拓扑变化（虚拟显示器重启、远程桌面重连）后可能
+# 呈现静默失效，窗口永远停在最后一帧而逻辑照常；wgpu 会把这类情况报成表面错误并重建。
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
 clipboard-win = "5.5"
 egui = "0.38.1"
 image = { version = "0.25", default-features = false, features = ["png"] }

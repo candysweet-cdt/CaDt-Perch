@@ -17,7 +17,7 @@ use windows_sys::Win32::System::{
 };
 
 const INTERVAL: Duration = Duration::from_secs(15);
-const HEADER: &str = "time,private_mb,working_mb,handles,atlas_w,atlas_h,atlas_fill,galleys,accounts,statuses,status_requests,analysis_sessions,proxy_pool";
+const HEADER: &str = "time,private_mb,working_mb,handles,atlas_w,atlas_h,atlas_fill,galleys,accounts,statuses,status_requests,analysis_sessions,proxy_pool,egui_passes";
 
 pub(crate) struct MemTrace {
     path: PathBuf,
@@ -67,8 +67,9 @@ impl MemTrace {
         let time = crate::core::clock::local_hms(SystemTime::now()).unwrap_or_default();
         let _ = writeln!(
             file,
-            "{time},{private},{working},{handles},{atlas_w},{atlas_h},{fill:.3},{galleys},{}",
-            app.trace_counts()
+            "{time},{private},{working},{handles},{atlas_w},{atlas_h},{fill:.3},{galleys},{},{}",
+            app.trace_counts(),
+            ctx.cumulative_pass_nr()
         );
     }
 }

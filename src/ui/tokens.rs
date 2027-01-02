@@ -37,7 +37,7 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub canvas: Ink,
     pub surface: Ink,

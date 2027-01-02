@@ -2,7 +2,7 @@
 use super::tokens::{Ink, Palette, Theme, resolve};
 use std::{cell::Cell, mem::size_of, ptr};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Appearance {
     pub palette: Palette,
     pub motion: bool,
@@ -69,6 +69,14 @@ pub(crate) fn motion() -> bool {
 /// 让下一次 [`appearance`] 重新读取系统主题、高对比度与动画开关。
 pub(crate) fn refresh() {
     ACTIVE.set(None);
+}
+
+pub(crate) fn refresh_if_changed() -> bool {
+    let Some((theme, previous)) = ACTIVE.get() else {
+        return false;
+    };
+    refresh();
+    appearance(theme) != previous
 }
 
 fn power_saver() -> bool {

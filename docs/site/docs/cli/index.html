@@ -53,7 +53,7 @@
         <p class="pill-tag">文档 · 命令行 · CLI</p>
         <h1 id="page-title">命令行<span class="latin">CLI</span></h1>
         <p class="docs-deck"><code>cadt-perch.exe &lt;子命令&gt;</code> 直接调用平台适配器，不打开界面。结果走标准输出，提示走标准错误；只读查询支持 <code>--json</code>。参数严格解析：拼错的选项会报错，不会被悄悄忽略。</p>
-        <p class="docs-meta"><span>对应 v0.3.9</span><span class="sep" aria-hidden="true">·</span><span>8 个子命令 + account 分组</span><span class="sep" aria-hidden="true">·</span><span>退出码 0 / 1 / 2 / 3</span></p>
+        <p class="docs-meta"><span>对应 v0.4.1</span><span class="sep" aria-hidden="true">·</span><span>8 个子命令 + account 分组</span><span class="sep" aria-hidden="true">·</span><span>退出码 0 / 1 / 2 / 3</span></p>
       </div>
     </section>
 
@@ -96,7 +96,7 @@
           <div class="callout">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
             <div>
-              <p>本页以 <strong>v0.3.9</strong> 的命令行为准。v0.3.0 发行版只有 <code>list</code> / <code>status</code> / <code>claim</code> / <code>switch</code> / <code>tui</code>，参数也更简单。拿不准时以你手上的 <code>cadt-perch.exe --help</code> 为准。</p>
+              <p>本页以 <strong>v0.4.1</strong> 的命令行为准。v0.3.0 发行版只有 <code>list</code> / <code>status</code> / <code>claim</code> / <code>switch</code> / <code>tui</code>，参数也更简单。拿不准时以你手上的 <code>cadt-perch.exe --help</code> 为准。</p>
             </div>
           </div>
           <div class="code">
@@ -108,7 +108,7 @@ cadt-perch.exe list</code></pre>
             <li>在终端里运行。<code>cadt-perch.exe</code> 是图形子系统程序，带子命令从终端启动时会接入当前终端的控制台；从资源管理器带参数启动（比如快捷方式）时会新开一个控制台窗口，输出不至于丢失。</li>
             <li><strong>结果走标准输出，提示、诊断与风险警告走标准错误。</strong><code>cadt-perch.exe list &gt; accounts.txt</code> 拿到的只有结果。输出被重定向到文件或管道时按 UTF-8 写入。</li>
             <li><code>--help</code> / <code>-h</code> 看总览；<code>help &lt;子命令&gt;</code> 或 <code>&lt;子命令&gt; --help</code> 看单个子命令的用法；<code>cadt-perch.exe account</code> 不带动作会列出 <code>account</code> 全部动作。</li>
-            <li><code>--version</code> / <code>-V</code> 输出版本号，形如 <code>CaDt-Perch 0.3.9</code>。</li>
+            <li><code>--version</code> / <code>-V</code> 输出版本号，形如 <code>CaDt-Perch 0.4.1</code>。</li>
             <li><code>--tray</code> 启动图形界面并直接收进托盘。它是启动参数，不是子命令。</li>
             <li><code>list</code> 也可以写成 <code>ls</code>。</li>
           </ul>

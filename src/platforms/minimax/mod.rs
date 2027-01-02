@@ -13,6 +13,7 @@ mod oauth;
 mod paths;
 mod profile;
 mod quota;
+mod registry;
 mod switch;
 #[cfg(test)]
 mod tests;

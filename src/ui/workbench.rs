@@ -306,6 +306,12 @@ impl UiState {
         };
         // 反代页显示期间读取 Codex 配置的绑定状态；快照在下面以只读方式传给页面。
         let on_proxy = self.tool == Some(ToolPage::Proxy);
+        // 普通额度倒计时只显示到分钟，授权码过期时间显示到秒。
+        ctx.request_repaint_after(std::time::Duration::from_secs(if oauth_active {
+            1
+        } else {
+            60
+        }));
         if on_proxy {
             app.request_bindings();
         }
@@ -389,6 +395,13 @@ impl UiState {
                             ),
                             ToolPage::AutoClaim => {
                                 let view = app.scheduler_page_view();
+                                if view
+                                    .tasks
+                                    .iter()
+                                    .any(|t| t.running || t.active_status.is_some())
+                                {
+                                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                                }
                                 auto_claim_page::show(
                                     ui,
                                     &p,
@@ -409,6 +422,12 @@ impl UiState {
                             ),
                             ToolPage::Proxy => {
                                 let view = app.proxy_view();
+                                // 空闲时只需按绑定快照的检查周期唤醒。
+                                let live = view.running
+                                    || tunnel_view.as_ref().is_some_and(|v| v.phase.is_some());
+                                ctx.request_repaint_after(std::time::Duration::from_secs(
+                                    if live { 1 } else { 10 },
+                                ));
                                 if let (Some(bindings), Some(tunnel)) =
                                     (bind_snapshot, tunnel_view.as_ref())
                                 {

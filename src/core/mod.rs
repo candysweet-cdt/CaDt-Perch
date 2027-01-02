@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod model;
 pub mod platform;
 pub mod process;
+pub(crate) mod pulse;
 pub mod schedule;
 pub(crate) mod screen;
 pub mod secret;

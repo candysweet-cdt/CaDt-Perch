@@ -114,11 +114,17 @@ impl Desktop {
         }
         let mut command = Command::new(&self.path);
         command.current_dir(self.path.parent().ok_or_else(invalid)?);
+        // 桌面账号操作不再因 node / CLI 安装相关的环境变量而拒绝，拉起桌面版时统一清除这些
+        // 可能改变子进程加载代码或信任配置的项，保持与此前相同的启动环境。
         for key in [
             "ELECTRON_RUN_AS_NODE",
+            "ELECTRON_EXTRA_LAUNCH_ARGS",
             "NODE_OPTIONS",
             "NODE_PATH",
-            "ELECTRON_EXTRA_LAUNCH_ARGS",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_COMPILE_CACHE",
+            "NODE_REPL_EXTERNAL_MODULE",
+            "OPENSSL_CONF",
         ] {
             command.env_remove(key);
         }
@@ -129,7 +135,8 @@ impl Desktop {
     }
 }
 
-/// 只访问系统已知目录和各固定盘下的安装相对路径，不遍历文件树，不搜索 PATH 或当前目录。
+/// 候选位置只访问系统已知目录、各固定盘下的安装相对路径和卸载登记，不遍历文件树，不搜索 PATH 或当前目录。
+/// 卸载登记覆盖用户自选目录的安装，排在固定位置之前；登记只提供线索，核验仍由 verify 完成。
 fn candidates() -> Vec<PathBuf> {
     let mut roots: Vec<_> = [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86]
         .iter()
@@ -151,10 +158,18 @@ fn candidates() -> Vec<PathBuf> {
             }
         }
     }
-    roots
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for path in super::registry::install_dirs()
         .into_iter()
-        .map(|base| base.join(PRODUCT).join(EXE))
-        .collect()
+        .map(|dir| dir.join(EXE))
+        .chain(roots.into_iter().map(|base| base.join(PRODUCT).join(EXE)))
+    {
+        // 登记可能在多个视图下重复，或与固定位置重合；每个位置只核验一次。
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    candidates
 }
 
 pub(super) fn find(manual: Option<&Path>) -> Result<Option<Desktop>, PlatformError> {
@@ -185,6 +200,21 @@ mod tests {
         let desktop = find(None).unwrap().expect("未找到已核验的桌面版");
         assert!(desktop.path.ends_with(EXE));
         println!("MiniMax Code: {}", desktop.version);
-        assert_eq!(find(Some(&desktop.path)).unwrap(), Some(desktop));
+        assert_eq!(find(Some(&desktop.path)).unwrap(), Some(desktop.clone()));
+        // 已安装时，卸载登记应给出同一位置作为候选（固定位置之外的安装靠它发现）。
+        let registered: Vec<_> = super::super::registry::install_dirs()
+            .into_iter()
+            .map(|dir| dir.join(EXE))
+            .collect();
+        assert!(
+            registered.contains(&desktop.path),
+            "卸载登记 {} 未包含 {}",
+            registered
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+            desktop.path.display()
+        );
     }
 }

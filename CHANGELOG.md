@@ -2,6 +2,18 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.4.1] - 2027-01-02
+
+### 变更
+
+- **界面渲染后端由 glow 改为 wgpu**：glow（OpenGL）在显示环境变动后可能呈现静默失效——窗口永远停在最后一帧，而后台任务与 API 反代照常运行，点击也被处理却看不到任何变化（Windows 仍判定窗口「未挂起」；本机一次复现发生在主显示器为 GameViewer 虚拟显示器、`GameViewerServer` 两次挂起重启之后）。wgpu 把表面过期 / 丢失报为可处理的取帧状态，自动重新配置或重建表面；渲染错误只记日志，不再退出进程。取帧持续失败（两分钟内三次以上，被其它窗口遮住不算）时发送托盘通知提示重启，不再无声冻结。release 体积约从 8.3 MB 增至 11.7 MB，首次全量 release 构建约多两分半钟。已在 GameViewer 虚拟显示器（D3D12 后端）上验证渲染、最小化 / 恢复、改窗口尺寸与跨显示器移动均正常；GameViewer 重启后能否自动恢复尚未复现验证。
+- **空闲时不再每秒重绘**：自动领取、预热、后台刷新等任务的推进改由主线程定时器负责（`core::pulse`），不再只为调度而每秒向 GPU 提交相同画面；界面只在有输入、状态变化或需要倒计时时重绘——普通页面 60 秒一次，反代运行中、隧道进行中或授权码倒计时显示期间 1 秒一次，反代页空闲 10 秒一次；定时器不可用时退回每秒重绘。收进托盘或最小化时任务照常运行。
+
+### 修复
+
+- **MiniMax Code 桌面版装在非默认目录时识别不到**：自动发现此前只查各盘 `Program Files` / `Program Files (x86)` 与 `%LOCALAPPDATA%` 下的固定位置。现先读 Windows 卸载登记（`HKCU` / `HKLM` 两个视图），按 `MiniMax Code` 的产品名与发布者取安装目录，再查固定位置；登记只是候选位置，仍须通过产品信息与离线签名核验，核验失败不影响其他候选。
+- **手动选好位置后仍无法切换账号、签到领积分**：切换与签到共用的环境检查把 `MCODE_INSTALL_DIR`（把官方 CLI 装到别的目录的必设项）和 `NODE_PATH` / `NODE_OPTIONS` 等 node 运行时变量一并当作「环境冲突」，直接拒绝所有桌面账号操作。这些变量只影响 CLI 安装位置与 node.exe 的运行方式，并不改变桌面登录文件的位置；现在它们只拦 CLI 独立配置的启动，桌面账号的保存、切换、额度、签到与导入导出不再被拦。会改写数据目录、区服或鉴权来源的变量（`MINIMAX_DATA_DIR`、`MAVIS_*`、`MINIMAX_PROFILE`、`*_REGION`、`*_API_KEY` 等）与主目录不符的行为不变，桌面与 CLI 仍一并拒绝；拉起桌面版时统一从子进程环境清除上述 node 变量。
+
 ## [0.3.9] - 2026-12-30
 
 ### 修复
@@ -157,7 +169,8 @@
 - 仅 Windows；切换、领取、添加、解绑的写流程只在合成夹具上测试，尚未在真实客户端验证。
 - 真实屏幕上的键鼠、读屏、输入法与跨屏 DPI 行为未测。
 
-[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.3.9...main
+[未发布]: https://gitee.com/candysweet-cdt/CaDt-Perch/compare/v0.4.1...main
+[0.4.1]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.4.1
 [0.3.9]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.9
 [0.3.8]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.3.8
 [0.2.5]: https://gitee.com/candysweet-cdt/CaDt-Perch/releases/tag/v0.2.5
